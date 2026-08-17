@@ -38,7 +38,7 @@ async function refreshFBStatus() {
   try {
     const s = await api('/api/fb/status');
     chip.className = 'chip' + (s.connected ? ' ok' : ' warn');
-    chip.textContent = s.connected ? `Connected ✓ · ${esc(s.page.name)}` : 'Connected nahi — token paste karo';
+    chip.textContent = s.connected ? `Connected ✓ · ${esc(s.page.name)}` : 'Not connected — paste token';
   } catch (e) { chip.className = 'chip err'; chip.textContent = e.message; }
 }
 
@@ -66,7 +66,7 @@ async function refreshQueue() {
   try {
     const { rows } = await api('/api/queue');
     $('queueCount').textContent = rows.filter(r => r.status === 'queued').length + ' pending';
-    $('queueList').innerHTML = rows.length ? rows.map(rowHtml).join('') : '<p class="sub">Koi videos nahi — folder drop karo.</p>';
+    $('queueList').innerHTML = rows.length ? rows.map(rowHtml).join('') : '<p class="sub">No videos — drop folder.</p>';
     
     const selectAll = $('selectAll');
     const deleteSelected = $('deleteSelected');
@@ -136,7 +136,7 @@ async function uploadFiles(fileList) {
   const files = [...fileList];
   const meta = files.find(f => /metadata\.json$/i.test(f.name));
   const vids = files.filter(f => /\.mp4$/i.test(f.name));
-  $('uploadMsg').textContent = vids.length ? `Uploading ${vids.length} videos...` : 'Koi .mp4 video nahi mila folder mein.';
+  $('uploadMsg').textContent = vids.length ? `Uploading ${vids.length} videos...` : 'No .mp4 videos found in folder.';
   $('uploadMsg').className = 'chip warn';
   const fd = new FormData();
   vids.forEach(f => fd.append('files', f, f.name));
@@ -147,7 +147,7 @@ async function uploadFiles(fileList) {
     if (r.rows.length) parts.push(`${r.rows.length} queued`);
     if (r.duplicates.length) parts.push(`${r.duplicates.length} duplicate (skip)`);
     if (r.skipped.length) parts.push(`${r.skipped.length} skipped (non-mp4)`);
-    $('uploadMsg').textContent = parts.join(' · ') || 'Kuch nahi hua.';
+    $('uploadMsg').textContent = parts.join(' · ') || 'Nothing happened.';
     $('uploadMsg').className = r.duplicates.length || r.skipped.length ? 'chip warn' : 'chip ok';
     refreshQueue();
   } catch (e) { $('uploadMsg').className = 'chip err'; $('uploadMsg').textContent = e.message; }

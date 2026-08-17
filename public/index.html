@@ -23,10 +23,10 @@
 
     <section class="card" id="uploadCard">
       <h2>2 · Videos Upload</h2>
-      <p class="sub">Extracted ZIP folder drop karo — captions metadata.json se auto aa jayengi.</p>
+      <p class="sub">Drop extracted ZIP folder — captions from metadata.json auto-import.</p>
       <label class="dropzone" id="dropzone">
         <input type="file" id="fileInput" webkitdirectory multiple hidden>
-        <span>📁 Folder drop karo ya click karo</span>
+        <span>📁 Drop folder or click to browse</span>
       </label>
       <div id="uploadMsg" class="chip"></div>
     </section>
@@ -35,9 +35,9 @@
       <div class="row-between">
         <h2>3 · Queue <span id="queueCount" class="chip"></span></h2>
         <div style="display:flex;gap:8px;align-items:center;">
-          <label style="display:flex;align-items:center;gap:4px;font-size:12px;"><input type="checkbox" id="selectAll"> Sab select</label>
+          <label style="display:flex;align-items:center;gap:4px;font-size:12px;"><input type="checkbox" id="selectAll"> Select All</label>
           <button id="deleteSelected" class="secondary" disabled>Delete Selected</button>
-          <button id="postAll" class="primary">Sab Post Karo</button>
+          <button id="postAll" class="primary">Post All</button>
         </div>
       </div>
       <div id="queueList"></div>
@@ -45,12 +45,12 @@
   </main>
 
   <main id="loginPrompt" class="card hidden">
-    <p class="sub">App use karne ke liye login karo.</p>
-    <button id="loginBtn" class="primary">Google se Login</button>
-    <div class="login-divider">ya</div>
+    <p class="sub">Log in to use the app.</p>
+    <button id="loginBtn" class="primary">Login with Google</button>
+    <div class="login-divider">or</div>
     <input type="email" id="loginEmail" placeholder="Email" autocomplete="email">
     <input type="password" id="loginPassword" placeholder="Password" autocomplete="current-password">
-    <button id="loginEmailBtn" class="secondary">Email se Login</button>
+    <button id="loginEmailBtn" class="secondary">Login with Email</button>
     <div id="loginMsg" class="chip"></div>
   </main>
 
