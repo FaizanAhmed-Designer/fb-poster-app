@@ -50,6 +50,7 @@ function rowHtml(r) {
   return `<div class="qrow" data-id="${r.id}">
     <div class="top">
       <input type="checkbox" class="row-check" ${!canDelete ? 'disabled' : ''}>
+      <video class="thumb" src="/uploads/${r.user_id}/${r.id}.mp4#t=0.1" muted preload="metadata"></video>
       <span class="name">${esc(r.file_name)}</span>
       <span class="chip ${st[1]}">${st[0]}</span>
     </div>
@@ -57,6 +58,7 @@ function rowHtml(r) {
     <div class="bottom">
       <input type="datetime-local" data-field="scheduled_for" value="${local}">
       <button data-act="now" class="primary" ${r.status !== 'queued' ? 'disabled' : ''}>Post Now</button>
+      <button data-act="retry" class="secondary" ${r.status !== 'failed' ? 'disabled' : ''}>Retry</button>
       <button data-act="del" class="secondary" ${!canDelete ? 'disabled' : ''}>Delete</button>
       ${r.error ? `<span class="chip err">${esc(r.error)}</span>` : ''}
     </div></div>`;
@@ -97,6 +99,7 @@ async function refreshQueue() {
     document.querySelectorAll('.qrow').forEach(row => {
       const id = row.dataset.id;
       row.querySelector('[data-act=now]').onclick = async () => { await api(`/api/queue/${id}/now`, { method: 'POST' }); refreshQueue(); };
+      row.querySelector('[data-act=retry]').onclick = async () => { await api(`/api/queue/${id}/retry`, { method: 'POST' }); refreshQueue(); };
       row.querySelector('[data-act=del]').onclick = async () => { await api(`/api/queue/${id}`, { method: 'DELETE' }); refreshQueue(); };
       const when = row.querySelector('[data-field=scheduled_for]');
       when.onchange = async () => { await api(`/api/queue/${id}/schedule`, { method: 'PATCH', body: JSON.stringify({ scheduled_for: new Date(when.value).toISOString() }) }); refreshQueue(); };
