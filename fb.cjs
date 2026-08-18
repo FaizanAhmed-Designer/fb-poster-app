@@ -11,13 +11,15 @@ async function resolvePageToken(token) {
   if (me.id.startsWith('Page') || (me.name && /^Page\b/.test(me.name))) {
     const info = await fbGet(`https://graph.facebook.com/v21.0/${me.id}?fields=name,id,access_token&access_token=${encodeURIComponent(token)}`);
     if (info && !info.error && info.access_token) {
-      return { user: null, page: { id: info.id, name: info.name, access_token: info.access_token } };
+      const page = { id: info.id, name: info.name, access_token: info.access_token };
+      return { user: null, page, pages: [page] };
     }
   }
   const accounts = await fbGet(`https://graph.facebook.com/v21.0/me/accounts?access_token=${encodeURIComponent(token)}`);
-  const page = accounts?.data?.[0];
-  if (!page) throw new Error(accounts?.error?.message || 'No pages found for this token');
-  return { user: { id: me.id, name: me.name }, page: { id: page.id, name: page.name, access_token: page.access_token } };
+  const pages = accounts?.data || [];
+  if (!pages.length) throw new Error(accounts?.error?.message || 'No pages found for this token');
+  const page = pages[0];
+  return { user: { id: me.id, name: me.name }, page, pages };
 }
 
 async function publishVideo({ pageId, pageToken, filePath, caption }) {
