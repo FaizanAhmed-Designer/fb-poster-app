@@ -9,6 +9,10 @@ app.use(express.json({ limit: '2mb' }));
 app.get('/privacy', (req, res) => res.sendFile(path.join(__dirname, 'privacy-policy.html')));
 app.get('/terms', (req, res) => res.sendFile(path.join(__dirname, 'terms.html')));
 
+app.get('/health', (req, res) => {
+  res.json({ ok: true, service: 'fb-poster', now: new Date().toISOString() });
+});
+
 app.get('/api/health', (req, res) => {
   res.json({ ok: true, service: 'fb-poster', now: new Date().toISOString() });
 });
