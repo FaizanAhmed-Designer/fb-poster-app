@@ -158,12 +158,16 @@ app.patch('/api/queue/:id/caption', requireUser, async (req, res) => {
 });
 
 app.delete('/api/queue/:id', requireUser, async (req, res) => {
-  const { error } = await admin
+  const { data, error } = await admin
     .from('post_queue')
     .delete()
     .eq('id', req.params.id).eq('user_id', req.user.id)
-    .eq('status', 'queued');
+    .in('status', ['queued', 'failed', 'duplicate'])
+    .select('id');
   if (error) return res.status(500).json({ error: error.message });
+  if (data?.length) {
+    try { fs.unlinkSync(path.join(UPLOAD_ROOT, req.user.id, `${req.params.id}.mp4`)); } catch { /* file already gone */ }
+  }
   res.json({ ok: true });
 });
 
