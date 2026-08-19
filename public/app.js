@@ -262,9 +262,30 @@ async function refreshQueue() {
 
     document.querySelectorAll('.qrow').forEach(row => {
       const id = row.dataset.id;
-      row.querySelector('[data-act=now]').onclick = async () => { await api(`/api/queue/${id}/now`, { method: 'POST' }); refreshQueue(); };
-      row.querySelector('[data-act=retry]').onclick = async () => { await api(`/api/queue/${id}/retry`, { method: 'POST' }); refreshQueue(); };
-      row.querySelector('[data-act=del]').onclick = async () => { await api(`/api/queue/${id}`, { method: 'DELETE' }); refreshQueue(); };
+      const flash = msg => {
+        $('queueMsg').textContent = msg;
+        $('queueMsg').className = 'chip err';
+        setTimeout(() => { $('queueMsg').textContent = ''; }, 4000);
+      };
+      row.querySelector('[data-act=now]').onclick = async () => {
+        const btn = row.querySelector('[data-act=now]');
+        btn.disabled = true;
+        try { await api(`/api/queue/${id}/now`, { method: 'POST' }); }
+        catch (e) { flash(e.message); }
+        refreshQueue();
+      };
+      row.querySelector('[data-act=retry]').onclick = async () => {
+        const btn = row.querySelector('[data-act=retry]');
+        btn.disabled = true;
+        try { await api(`/api/queue/${id}/retry`, { method: 'POST' }); }
+        catch (e) { flash(e.message); }
+        refreshQueue();
+      };
+      row.querySelector('[data-act=del]').onclick = async () => {
+        try { await api(`/api/queue/${id}`, { method: 'DELETE' }); }
+        catch (e) { flash(e.message); }
+        refreshQueue();
+      };
       const when = row.querySelector('[data-field=scheduled_for]');
       when.onchange = async () => { await api(`/api/queue/${id}/schedule`, { method: 'PATCH', body: JSON.stringify({ scheduled_for: new Date(when.value).toISOString() }) }); refreshQueue(); };
       const cap = row.querySelector('[data-field=caption]');

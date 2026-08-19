@@ -215,7 +215,7 @@ app.post('/api/queue/:id/now', async (req, res) => {
     await postNow(req.params.id);
     res.json({ ok: true });
   } catch (e) {
-    res.status(400).json({ error: e.message });
+    res.status(e.message === 'Row is already being processed' ? 409 : 400).json({ error: e.message });
   }
 });
 
@@ -224,7 +224,7 @@ app.post('/api/queue/:id/retry', async (req, res) => {
     await postNow(req.params.id);
     res.json({ ok: true });
   } catch (e) {
-    res.status(400).json({ error: e.message });
+    res.status(e.message === 'Row is already being processed' ? 409 : 400).json({ error: e.message });
   }
 });
 
