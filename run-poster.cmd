@@ -1,4 +1,4 @@
 @echo off
-cd /d "D:\fb-poster-app-clean"
+cd /d "%~dp0"
 set PORT=8081
 node server.cjs
