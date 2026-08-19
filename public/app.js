@@ -18,8 +18,20 @@ refreshFBStatus();
 refreshQueue();
 refreshPreview();
 loadSettings();
+refreshLimits();
 
 let lastQueueSig = '';
+
+// ---------- Daily limit ----------
+
+async function refreshLimits() {
+  try {
+    const l = await api('/api/limits');
+    const chip = $('limitChip');
+    chip.className = 'chip' + (l.used >= l.limit ? ' err' : l.used >= l.blockAt ? ' warn' : '');
+    chip.textContent = `${l.used}/${l.limit} used (24h)`;
+  } catch { /* ignore */ }
+}
 
 // ---------- Facebook ----------
 
@@ -213,12 +225,19 @@ function uploadFiles(fileList) {
 
 function rowHtml(r) {
   const st = { queued: ['Queued', ''], posted: ['Posted ✓', 'ok'], failed: ['Failed', 'err'], duplicate: ['Duplicate', 'warn'], processing: ['Posting...', ''] }[r.status] || [r.status, ''];
+  if (r.status === 'processing' && r.file_size > 0 && r.upload_offset > 0) {
+    st[0] = `Uploading ${Math.min(99, Math.round((r.upload_offset / r.file_size) * 100))}%…`;
+  }
   const when = new Date(r.scheduled_for);
   const local = new Date(when.getTime() - when.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   const canDelete = r.status === 'queued' || r.status === 'failed' || r.status === 'duplicate';
   const postedLink = r.status === 'posted' && r.fb_post_id
     ? `<a class="chip ok" href="https://www.facebook.com/reel/${esc(r.fb_post_id)}" target="_blank">View post ↗</a>`
     : '';
+  const resumePct = r.status === 'failed' && r.upload_video_id && r.upload_offset > 0 && r.file_size > 0
+    ? Math.round((r.upload_offset / r.file_size) * 100)
+    : 0;
+  const retryLabel = resumePct ? `Retry (resume ${resumePct}%)` : 'Retry';
   return `<div class="qrow" data-id="${r.id}">
     <div class="top">
       <input type="checkbox" class="row-check" ${!canDelete ? 'disabled' : ''}>
@@ -230,7 +249,7 @@ function rowHtml(r) {
     <div class="bottom">
       <input type="datetime-local" data-field="scheduled_for" value="${local}">
       <button data-act="now" class="primary" ${r.status !== 'queued' ? 'disabled' : ''}>Post Now</button>
-      <button data-act="retry" class="secondary" ${r.status !== 'failed' ? 'disabled' : ''}>Retry</button>
+      <button data-act="retry" class="secondary" ${r.status !== 'failed' ? 'disabled' : ''}>${retryLabel}</button>
       <button data-act="del" class="secondary" ${!canDelete ? 'disabled' : ''}>Delete</button>
       ${postedLink}
       ${r.error ? `<span class="chip err">${esc(r.error)}</span>` : ''}
@@ -244,7 +263,7 @@ async function refreshQueue() {
     const posted = rows.filter(r => r.status === 'posted').length;
     const failed = rows.filter(r => r.status === 'failed').length;
     $('queueCount').textContent = `${pending} pending · ${posted} posted · ${failed} failed`;
-    const sig = rows.map(r => `${r.id}|${r.status}|${r.scheduled_for}|${r.error}|${r.caption}|${r.fb_post_id}`).join('~');
+    const sig = rows.map(r => `${r.id}|${r.status}|${r.scheduled_for}|${r.error}|${r.caption}|${r.fb_post_id}|${r.upload_offset}|${r.upload_video_id}`).join('~');
     if (sig === lastQueueSig && $('queueList').childElementCount > 0) return;
     lastQueueSig = sig;
     $('queueList').innerHTML = rows.length ? rows.map(rowHtml).join('') : '<p class="sub">No videos — load a folder.</p>';
@@ -279,6 +298,7 @@ async function refreshQueue() {
         try { await api(`/api/queue/${id}/now`, { method: 'POST' }); }
         catch (e) { flash(e.message); }
         refreshQueue();
+        refreshLimits();
       };
       row.querySelector('[data-act=retry]').onclick = async () => {
         const btn = row.querySelector('[data-act=retry]');
@@ -286,6 +306,7 @@ async function refreshQueue() {
         try { await api(`/api/queue/${id}/retry`, { method: 'POST' }); }
         catch (e) { flash(e.message); }
         refreshQueue();
+        refreshLimits();
       };
       row.querySelector('[data-act=del]').onclick = async () => {
         try { await api(`/api/queue/${id}`, { method: 'DELETE' }); }
@@ -302,8 +323,12 @@ async function refreshQueue() {
 
 $('postAll').onclick = async () => {
   const { rows } = await api('/api/queue');
-  for (const r of rows.filter(r => r.status === 'queued')) await api(`/api/queue/${r.id}/now`, { method: 'POST' });
+  for (const r of rows.filter(r => r.status === 'queued')) {
+    try { await api(`/api/queue/${r.id}/now`, { method: 'POST' }); }
+    catch (e) { $('queueMsg').textContent = e.message; $('queueMsg').className = 'chip err'; }
+  }
   refreshQueue();
+  refreshLimits();
 };
 
 // ---------- 7-day schedule preview ----------
@@ -332,3 +357,4 @@ function refreshAll() {
 
 setInterval(refreshQueue, 5000);
 setInterval(refreshPreview, 15000);
+setInterval(refreshLimits, 60000);

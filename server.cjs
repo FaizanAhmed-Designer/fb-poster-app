@@ -43,6 +43,7 @@ const { pool, init } = require('./localdb.cjs');
 const { startScheduler, postNow } = require('./scheduler.cjs');
 
 const { DEFAULT_SETTINGS, mergeSettings, validatePattern, planSchedule } = require('./scheduling.cjs');
+const { getUsage24h, getUsage1h } = require('./limits.cjs');
 
 async function getSettings() {
   const { rows } = await pool.query('select * from settings where user_id = $1', [LOCAL_USER]);
@@ -159,9 +160,9 @@ app.post('/api/folder/load', async (req, res) => {
     const caption = String(captionMap[name] || captionMap[name.toLowerCase()] || '').slice(0, 2200);
     try {
       const { rows } = await pool.query(
-        `insert into queue (user_id, file_path, file_name, file_hash, caption)
-         values ($1,$2,$3,$4,$5) returning id, created_at`,
-        [LOCAL_USER, fp, name, hash, caption]
+        `insert into queue (user_id, file_path, file_name, file_hash, caption, file_size)
+         values ($1,$2,$3,$4,$5,$6) returning id, created_at`,
+        [LOCAL_USER, fp, name, hash, caption, stat.size]
       );
       queued.push(rows[0].id);
     } catch (e) {
@@ -190,6 +191,10 @@ app.get('/api/queue', async (req, res) => {
     [LOCAL_USER]
   );
   res.json({ rows });
+});
+
+app.get('/api/limits', async (req, res) => {
+  res.json(await getUsage24h(pool, LOCAL_USER));
 });
 
 app.get('/api/schedule/preview', async (req, res) => {
@@ -226,7 +231,21 @@ app.get('/api/schedule/preview', async (req, res) => {
   res.json({ days });
 });
 
+async function budgetBlock() {
+  const [u24, u1h] = await Promise.all([getUsage24h(pool, LOCAL_USER), getUsage1h(pool, LOCAL_USER)]);
+  if (u24.used >= u24.limit || u1h.used >= u1h.limit) {
+    return {
+      blocked: true,
+      limits: { daily: u24, hourly: u1h },
+      message: `Posting limit reached (${u24.limit}/24h, ${u1h.limit}/h) — remaining posts move to tomorrow`,
+    };
+  }
+  return { blocked: false, limits: { daily: u24, hourly: u1h } };
+}
+
 app.post('/api/queue/:id/now', async (req, res) => {
+  const b = await budgetBlock();
+  if (b.blocked) return res.status(429).json({ error: b.message, limits: b.limits });
   try {
     await postNow(req.params.id);
     res.json({ ok: true });
@@ -236,6 +255,8 @@ app.post('/api/queue/:id/now', async (req, res) => {
 });
 
 app.post('/api/queue/:id/retry', async (req, res) => {
+  const b = await budgetBlock();
+  if (b.blocked) return res.status(429).json({ error: b.message, limits: b.limits });
   try {
     await postNow(req.params.id);
     res.json({ ok: true });
@@ -298,9 +319,9 @@ app.post('/api/upload', upload.fields([{ name: 'files', maxCount: 200 }, { name:
     const caption = String(captionMap[f.originalname] || captionMap[f.originalname.toLowerCase()] || '').slice(0, 2200);
     try {
       const { rows } = await pool.query(
-        `insert into queue (user_id, file_path, file_name, file_hash, caption)
-         values ($1,$2,$3,$4,$5) returning id`,
-        [LOCAL_USER, f.path, f.originalname, hash, caption]
+        `insert into queue (user_id, file_path, file_name, file_hash, caption, file_size)
+         values ($1,$2,$3,$4,$5,$6) returning id`,
+        [LOCAL_USER, f.path, f.originalname, hash, caption, f.size]
       );
       queued.push(rows[0].id);
     } catch (e) {

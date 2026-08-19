@@ -19,12 +19,16 @@ async function init() {
       file_hash     text not null,
       caption       text not null default '',
       scheduled_for timestamptz not null default now(),
-      status        text not null default 'queued',
-      started_at    timestamptz,
-      fb_post_id    text,
-      error         text,
-      created_at    timestamptz not null default now(),
-      posted_at     timestamptz,
+      status            text not null default 'queued',
+      started_at        timestamptz,
+      fb_post_id        text,
+      error             text,
+      created_at        timestamptz not null default now(),
+      posted_at         timestamptz,
+      upload_video_id   text,
+      upload_offset     bigint not null default 0,
+      upload_session_at timestamptz,
+      file_size         bigint not null default 0,
       unique (user_id, file_hash)
     );
     create index if not exists queue_due_idx on queue (user_id, status, scheduled_for);
@@ -53,6 +57,10 @@ async function init() {
     alter table queue add column if not exists started_at timestamptz;
     alter table queue drop column if exists retry_count;
     alter table settings drop column if exists max_gap_minutes;
+    alter table queue add column if not exists upload_video_id text;
+    alter table queue add column if not exists upload_offset bigint not null default 0;
+    alter table queue add column if not exists upload_session_at timestamptz;
+    alter table queue add column if not exists file_size bigint not null default 0;
   `);
 }
 
