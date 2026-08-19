@@ -19,6 +19,8 @@ refreshQueue();
 refreshPreview();
 loadSettings();
 
+let lastQueueSig = '';
+
 // ---------- Facebook ----------
 
 async function refreshFBStatus() {
@@ -121,7 +123,7 @@ $('learnPattern').onclick = async () => {
     const posted = rows.filter(r => r.status === 'posted' && r.posted_at)
       .map(r => new Date(r.posted_at))
       .sort((a, b) => a - b);
-    if (!posted.length) throw new Error('No posted videos yet - pattern learn nahi ho sakta');
+    if (!posted.length) throw new Error('No posted videos yet — post something first to learn a pattern');
     const pattern = [...new Set(posted.map(d => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`))].slice(0, 4);
     renderPatternInputs(pattern);
     $('settingsMsg').className = 'chip ok';
@@ -242,6 +244,9 @@ async function refreshQueue() {
     const posted = rows.filter(r => r.status === 'posted').length;
     const failed = rows.filter(r => r.status === 'failed').length;
     $('queueCount').textContent = `${pending} pending · ${posted} posted · ${failed} failed`;
+    const sig = rows.map(r => `${r.id}|${r.status}|${r.scheduled_for}|${r.error}|${r.caption}|${r.fb_post_id}`).join('~');
+    if (sig === lastQueueSig && $('queueList').childElementCount > 0) return;
+    lastQueueSig = sig;
     $('queueList').innerHTML = rows.length ? rows.map(rowHtml).join('') : '<p class="sub">No videos — load a folder.</p>';
 
     const selectAll = $('selectAll');

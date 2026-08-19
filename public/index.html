@@ -29,7 +29,7 @@
 
     <section class="card" id="settingsCard">
       <h2>2 · Posting Schedule Settings</h2>
-      <p class="sub">Pattern-seekh kar auto-schedule: har din wohi times par random delay (jitter) ke saath.</p>
+      <p class="sub">Auto-schedule keeps your daily pattern times, adding a random delay (jitter) each day.</p>
       <div class="grid2">
         <label>Reels per day (max 4)
           <select id="reelsPerDay"><option>1</option><option>2</option><option selected>3</option><option>4</option></select>
@@ -57,11 +57,11 @@
 
     <section class="card" id="folderCard">
       <h2>3 · Load Videos</h2>
-      <p class="sub">Folder ka path do (localhost — seedha access hoga, upload ki zaroorat nahi). Captions metadata.json se auto-import.</p>
+      <p class="sub">Give a local folder path (localhost — videos load directly, no upload needed). Captions auto-import from metadata.json.</p>
       <input type="text" id="folderPath" placeholder="D:\videos\batch-1" autocomplete="off">
       <div class="row-between">
         <button id="loadFolder" class="primary">Load Folder</button>
-        <span class="sub" style="margin:0;">ya</span>
+        <span class="sub" style="margin:0;">or</span>
         <label class="dropzone small" id="dropzone">
           <input type="file" id="fileInput" webkitdirectory multiple hidden>
           <span>📁 Drop folder / browse</span>
@@ -85,7 +85,7 @@
 
     <section class="card" id="previewCard">
       <h2>5 · Next 7 Days Plan</h2>
-      <p class="sub">Pattern slots (grey) + assigned videos (blue) — agla hafta ek nazar me.</p>
+      <p class="sub">Pattern slots (grey) + assigned videos (blue) — your next week at a glance.</p>
       <div id="previewGrid"></div>
     </section>
   </main>
