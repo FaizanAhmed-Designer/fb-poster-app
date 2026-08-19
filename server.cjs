@@ -5,29 +5,28 @@ const express = require('express');
 const multer = require('multer');
 require('dotenv').config();
 
+process.on('uncaughtException', (err) => {
+  console.error('[CRASH] Uncaught Exception:', err);
+  process.exit(1);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[CRASH] Unhandled Rejection:', reason);
+  process.exit(1);
+});
+
 const app = express();
 app.use(express.json({ limit: '2mb' }));
+
+const LOCAL_USER = 'local-user';
 
 app.get('/privacy', (req, res) => res.sendFile(path.join(__dirname, 'privacy-policy.html')));
 app.get('/terms', (req, res) => res.sendFile(path.join(__dirname, 'terms.html')));
 app.get('/health', (req, res) => res.json({ ok: true, service: 'fb-poster', now: new Date().toISOString() }));
 app.get('/api/health', (req, res) => res.json({ ok: true, service: 'fb-poster', now: new Date().toISOString() }));
-app.get('/api/config', (req, res) => res.json({ url: process.env.SUPABASE_URL, anon: process.env.SUPABASE_ANON_KEY }));
 
-const { admin } = require('./db.cjs');
 const { resolvePageToken } = require('./fb.cjs');
 const { pool, init } = require('./localdb.cjs');
-
-async function requireUser(req, res, next) {
-  const t = String(req.headers.authorization || '').replace(/^Bearer /i, '');
-  if (!t) return res.status(401).json({ error: 'Missing token' });
-  try {
-    const { data, error } = await admin.auth.getUser(t);
-    if (error || !data?.user) return res.status(401).json({ error: 'Invalid token' });
-    req.user = { id: data.user.id };
-    next();
-  } catch { res.status(401).json({ error: 'Invalid token' }); }
-}
+const { startScheduler, postNow } = require('./scheduler.cjs');
 
 const DEFAULT_SETTINGS = {
   reels_per_day: 3,
@@ -39,10 +38,11 @@ const DEFAULT_SETTINGS = {
   auto_schedule: true,
 };
 
-async function getSettings(userId) {
-  const { rows } = await pool.query('select * from settings where user_id = $1', [userId]);
-  if (!rows.length) return { user_id: userId, ...DEFAULT_SETTINGS };
-  return { ...DEFAULT_SETTINGS, ...rows[0], pattern: Array.isArray(rows[0].pattern) ? rows[0].pattern : DEFAULT_SETTINGS.pattern };
+async function getSettings() {
+  const { rows } = await pool.query('select * from settings where user_id = $1', [LOCAL_USER]);
+  if (!rows.length) return { ...DEFAULT_SETTINGS };
+  const { user_id, ...rest } = rows[0];
+  return { ...DEFAULT_SETTINGS, ...rest, pattern: Array.isArray(rows[0].pattern) ? rows[0].pattern : DEFAULT_SETTINGS.pattern };
 }
 
 function minutesToMs(m) { return m * 60 * 1000; }
@@ -84,7 +84,7 @@ function planSchedule(s, count, now) {
 
 // ---------- Facebook ----------
 
-app.post('/api/fb/connect', requireUser, async (req, res) => {
+app.post('/api/fb/connect', async (req, res) => {
   const token = String(req.body?.token || '').trim();
   if (!token) return res.status(400).json({ error: 'Token required' });
   try {
@@ -99,7 +99,7 @@ app.post('/api/fb/connect', requireUser, async (req, res) => {
          fb_page_name = excluded.fb_page_name,
          fb_pages = excluded.fb_pages,
          token_expires_at = excluded.token_expires_at`,
-      [req.user.id, user ? token : null, page.access_token, page.id, page.name, JSON.stringify(pages)]
+      [LOCAL_USER, user ? token : null, page.access_token, page.id, page.name, JSON.stringify(pages)]
     );
     res.json({ connected: true, page: { id: page.id, name: page.name }, pages: pages.map(p => ({ id: p.id, name: p.name })) });
   } catch (e) {
@@ -107,8 +107,8 @@ app.post('/api/fb/connect', requireUser, async (req, res) => {
   }
 });
 
-app.get('/api/fb/status', requireUser, async (req, res) => {
-  const { rows } = await pool.query('select * from fb_profile where user_id = $1', [req.user.id]);
+app.get('/api/fb/status', async (req, res) => {
+  const { rows } = await pool.query('select * from fb_profile where user_id = $1', [LOCAL_USER]);
   const p = rows[0];
   res.json({
     connected: !!(p?.fb_page_id),
@@ -118,24 +118,29 @@ app.get('/api/fb/status', requireUser, async (req, res) => {
   });
 });
 
-app.post('/api/fb/select', requireUser, async (req, res) => {
+app.post('/api/fb/select', async (req, res) => {
   const pageId = String(req.body?.pageId || '');
-  const { rows } = await pool.query('select fb_pages from fb_profile where user_id = $1', [req.user.id]);
+  const { rows } = await pool.query('select fb_pages from fb_profile where user_id = $1', [LOCAL_USER]);
   const pages = rows[0]?.fb_pages || [];
   const page = pages.find(p => p.id === pageId);
   if (!page) return res.status(400).json({ error: 'Page not found' });
   await pool.query('update fb_profile set fb_page_id = $1, fb_page_name = $2, fb_page_token = $3 where user_id = $4',
-    [page.id, page.name, page.access_token, req.user.id]);
+    [page.id, page.name, page.access_token, LOCAL_USER]);
   res.json({ ok: true, page: { id: page.id, name: page.name } });
+});
+
+app.post('/api/fb/disconnect', async (req, res) => {
+  await pool.query('delete from fb_profile where user_id = $1', [LOCAL_USER]);
+  res.json({ ok: true, connected: false });
 });
 
 // ---------- Settings ----------
 
-app.get('/api/settings', requireUser, async (req, res) => {
-  res.json(await getSettings(req.user.id));
+app.get('/api/settings', async (req, res) => {
+  res.json(await getSettings());
 });
 
-app.post('/api/settings', requireUser, async (req, res) => {
+app.post('/api/settings', async (req, res) => {
   const b = req.body || {};
   const s = {
     reels_per_day: Math.min(4, Math.max(1, Number(b.reels_per_day) || 3)),
@@ -159,14 +164,14 @@ app.post('/api/settings', requireUser, async (req, res) => {
        pattern = excluded.pattern,
        auto_schedule = excluded.auto_schedule,
        updated_at = now()`,
-    [req.user.id, s.reels_per_day, s.min_gap_minutes, s.max_gap_minutes, s.jitter_min, s.jitter_max, JSON.stringify(s.pattern), s.auto_schedule]
+    [LOCAL_USER, s.reels_per_day, s.min_gap_minutes, s.max_gap_minutes, s.jitter_min, s.jitter_max, JSON.stringify(s.pattern), s.auto_schedule]
   );
   res.json({ ok: true });
 });
 
 // ---------- Folder load (direct filesystem access) ----------
 
-app.post('/api/folder/load', requireUser, async (req, res) => {
+app.post('/api/folder/load', async (req, res) => {
   const folder = String(req.body?.path || '').trim();
   if (!folder) return res.status(400).json({ error: 'Folder path required' });
   let entries;
@@ -188,7 +193,7 @@ app.post('/api/folder/load', requireUser, async (req, res) => {
       const { rows } = await pool.query(
         `insert into queue (user_id, file_path, file_name, file_hash, caption)
          values ($1,$2,$3,$4,$5) returning id, created_at`,
-        [req.user.id, fp, name, hash, caption]
+        [LOCAL_USER, fp, name, hash, caption]
       );
       queued.push(rows[0].id);
     } catch (e) {
@@ -197,7 +202,7 @@ app.post('/api/folder/load', requireUser, async (req, res) => {
     }
   }
   let scheduled = 0;
-  const s = await getSettings(req.user.id);
+  const s = await getSettings();
   if (s.auto_schedule && queued.length) {
     const { rows } = await pool.query(`update queue set status = 'queued', scheduled_for = $2::timestamptz where id = $1 returning scheduled_for`, [queued[0], new Date()]);
     const times = planSchedule(s, queued.length, new Date());
@@ -211,21 +216,21 @@ app.post('/api/folder/load', requireUser, async (req, res) => {
 
 // ---------- Queue ----------
 
-app.get('/api/queue', requireUser, async (req, res) => {
+app.get('/api/queue', async (req, res) => {
   const { rows } = await pool.query(
     'select * from queue where user_id = $1 order by created_at desc limit 500',
-    [req.user.id]
+    [LOCAL_USER]
   );
   res.json({ rows });
 });
 
-app.get('/api/schedule/preview', requireUser, async (req, res) => {
-  const s = await getSettings(req.user.id);
+app.get('/api/schedule/preview', async (req, res) => {
+  const s = await getSettings();
   const { rows } = await pool.query(
     `select file_name, scheduled_for, status from queue
      where user_id = $1 and status in ('queued','processing') and scheduled_for is not null
      order by scheduled_for`,
-    [req.user.id]
+    [LOCAL_USER]
   );
   const days = [];
   const start = new Date();
@@ -253,45 +258,47 @@ app.get('/api/schedule/preview', requireUser, async (req, res) => {
   res.json({ days });
 });
 
-app.post('/api/queue/:id/now', requireUser, async (req, res) => {
-  await pool.query(
-    `update queue set scheduled_for = now(), status = 'queued' where id = $1 and user_id = $2 and status = 'queued'`,
-    [req.params.id, req.user.id]
-  );
-  res.json({ ok: true });
+app.post('/api/queue/:id/now', async (req, res) => {
+  try {
+    await postNow(req.params.id);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
 });
 
-app.post('/api/queue/:id/retry', requireUser, async (req, res) => {
-  await pool.query(
-    `update queue set scheduled_for = now(), status = 'queued', error = null, retry_count = 0 where id = $1 and user_id = $2 and status = 'failed'`,
-    [req.params.id, req.user.id]
-  );
-  res.json({ ok: true });
+app.post('/api/queue/:id/retry', async (req, res) => {
+  try {
+    await postNow(req.params.id);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
 });
 
-app.patch('/api/queue/:id/schedule', requireUser, async (req, res) => {
+app.patch('/api/queue/:id/schedule', async (req, res) => {
   const when = new Date(req.body?.scheduled_for);
   if (isNaN(when)) return res.status(400).json({ error: 'Bad time' });
   await pool.query(
     `update queue set scheduled_for = $3 where id = $1 and user_id = $2 and status in ('queued','failed')`,
-    [req.params.id, req.user.id, when.toISOString()]
+    [req.params.id, LOCAL_USER, when.toISOString()]
   );
   res.json({ ok: true });
 });
 
-app.patch('/api/queue/:id/caption', requireUser, async (req, res) => {
+app.patch('/api/queue/:id/caption', async (req, res) => {
   const caption = String(req.body?.caption || '').slice(0, 2200);
   await pool.query(
     `update queue set caption = $3 where id = $1 and user_id = $2 and status in ('queued','failed')`,
-    [req.params.id, req.user.id, caption]
+    [req.params.id, LOCAL_USER, caption]
   );
   res.json({ ok: true });
 });
 
-app.delete('/api/queue/:id', requireUser, async (req, res) => {
+app.delete('/api/queue/:id', async (req, res) => {
   await pool.query(
     `delete from queue where id = $1 and user_id = $2 and status in ('queued','failed','duplicate')`,
-    [req.params.id, req.user.id]
+    [req.params.id, LOCAL_USER]
   );
   res.json({ ok: true });
 });
@@ -306,7 +313,7 @@ const storage = multer.diskStorage({
 });
 const upload = multer({ storage, limits: { fileSize: 500 * 1024 * 1024 } });
 
-app.post('/api/upload', requireUser, upload.fields([{ name: 'files', maxCount: 200 }, { name: 'metadata', maxCount: 1 }]), async (req, res) => {
+app.post('/api/upload', upload.fields([{ name: 'files', maxCount: 200 }, { name: 'metadata', maxCount: 1 }]), async (req, res) => {
   const uploaded = (req.files?.files || []);
   const files = uploaded.filter(f => /\.mp4$/i.test(f.originalname));
   const skipped = uploaded.filter(f => !/\.mp4$/i.test(f.originalname)).map(f => f.originalname);
@@ -322,7 +329,7 @@ app.post('/api/upload', requireUser, upload.fields([{ name: 'files', maxCount: 2
       const { rows } = await pool.query(
         `insert into queue (user_id, file_path, file_name, file_hash, caption)
          values ($1,$2,$3,$4,$5) returning id`,
-        [req.user.id, f.path, f.originalname, hash, caption]
+        [LOCAL_USER, f.path, f.originalname, hash, caption]
       );
       queued.push(rows[0].id);
     } catch (e) {
@@ -330,7 +337,7 @@ app.post('/api/upload', requireUser, upload.fields([{ name: 'files', maxCount: 2
       else return res.status(500).json({ error: e.message });
     }
   }
-  const s = await getSettings(req.user.id);
+  const s = await getSettings();
   let scheduled = 0;
   if (s.auto_schedule && queued.length) {
     const times = planSchedule(s, queued.length, new Date());
@@ -349,20 +356,28 @@ app.get('/uploads/:id', async (req, res) => {
   if (!m) return res.status(400).json({ error: 'Bad id' });
   const { rows } = await pool.query('select file_path from queue where id = $1', [req.params.id]);
   if (!rows.length) return res.status(404).json({ error: 'Not found' });
-  res.sendFile(rows[0].file_path, err => { if (err) res.status(404).json({ error: 'File missing' }); });
+  res.sendFile(rows[0].file_path, err => { if (err && !res.headersSent) res.status(404).json({ error: 'File missing' }); });
 });
 
 // ---------- Static + start ----------
 
+app.use((req, res, next) => {
+  if (/\.(js|css|html)$/i.test(req.path)) res.set('Cache-Control', 'no-store');
+  next();
+});
 app.use(express.static(path.join(__dirname, 'public')));
 
-const PORT = process.env.PORT || 8000;
+const PORT = process.env.PORT || 8081;
 init().then(() => {
-  app.listen(PORT, '0.0.0.0', () => {
+  console.log('[FB-POSTER] DB init OK, starting HTTP server...');
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[FB-POSTER] listening on http://0.0.0.0:${PORT}`);
+    console.log('[FB-POSTER] Starting scheduler...');
     const { startScheduler } = require('./scheduler.cjs');
     startScheduler();
+    console.log('[FB-POSTER] Scheduler started OK');
   });
+  server.on('error', (err) => console.error('[FB-POSTER] Server error:', err));
 }).catch(e => {
   console.error('[FB-POSTER] DB init failed:', e.message);
   process.exit(1);

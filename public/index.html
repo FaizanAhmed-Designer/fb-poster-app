@@ -9,15 +9,17 @@
 <body>
   <header>
     <h1>Easy FB Poster</h1>
-    <div id="authBox"></div>
   </header>
 
-  <main id="app" class="hidden">
+  <main id="app">
     <section class="card" id="fbCard">
       <h2>1 · Facebook Connect</h2>
       <p class="sub">Paste your Facebook Page Token (or user token — auto-converts).</p>
       <input type="password" id="fbToken" placeholder="EAAG... (Facebook token)" autocomplete="off">
-      <button id="fbConnect" class="primary">Connect Facebook</button>
+      <div style="display:flex;gap:8px;">
+        <button id="fbConnect" class="primary" style="flex:1;">Connect Facebook</button>
+        <button id="fbDisconnect" class="secondary hidden">Disconnect</button>
+      </div>
       <div class="row-between" style="margin-top:10px;">
         <label>Posting page: <select id="fbPages"><option>—</option></select></label>
         <span id="fbExpiry" class="chip"></span>
@@ -91,14 +93,6 @@
     </section>
   </main>
 
-  <main id="loginPrompt" class="card hidden">
-    <p class="sub">Log in to use the app.</p>
-    <input type="email" id="loginEmail" placeholder="Email" autocomplete="email">
-    <input type="password" id="loginPassword" placeholder="Password" autocomplete="current-password">
-    <button id="loginEmailBtn" class="primary">Login</button>
-    <div id="loginMsg" class="chip"></div>
-  </main>
-
-  <script type="module" src="app.js"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

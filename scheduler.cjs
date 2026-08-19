@@ -26,20 +26,22 @@ async function processRow(row) {
     );
     notify('Easy FB Poster', `Posted: ${row.file_name}`);
   } catch (err) {
-    const retries = Number(row.retry_count || 0);
+    // NO auto-retry - mark failed, user clicks Retry manually
     await pool.query(
-      `update queue set status = 'failed', error = $2, retry_count = $3 where id = $1`,
-      [row.id, String(err.message || err).slice(0, 500), retries + 1]
+      `update queue set status = 'failed', error = $2 where id = $1`,
+      [row.id, String(err.message || err).slice(0, 500)]
     );
     notify('Easy FB Poster', `Failed: ${row.file_name} - ${String(err.message || err).slice(0, 120)}`);
   }
 }
 
 async function runDue() {
+  // Cleanup stuck 'processing' posts
   await pool.query(
     `update queue set status = 'failed', error = 'Timeout - retry manually'
      where status = 'processing' and created_at < now() - interval '10 minutes'`
   );
+  // Post due videos (scheduled_for <= now)
   const { rows: due } = await pool.query(
     `select * from queue where status = 'queued' and scheduled_for <= now()
      order by scheduled_for limit 5`
@@ -52,7 +54,13 @@ async function runDue() {
 function startScheduler() {
   setInterval(() => { runDue().catch(e => console.error('[SCHED] loop error', e.message)); }, 30_000);
   runDue().catch(e => console.error('[SCHED] first run error', e.message));
-  console.log('[SCHED] scheduler started (30s interval)');
+  console.log('[SCHED] scheduler started (auto-post scheduled, NO auto-retry on failure)');
 }
 
-module.exports = { startScheduler, runDue };
+async function postNow(rowId) {
+  const { rows } = await pool.query('select * from queue where id = $1', [rowId]);
+  if (!rows.length) throw new Error('Row not found');
+  await processRow(rows[0]);
+}
+
+module.exports = { startScheduler, runDue, postNow, processRow };

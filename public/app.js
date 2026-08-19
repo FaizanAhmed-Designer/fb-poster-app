@@ -1,42 +1,23 @@
-import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
-
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-let supabase;
-(async () => {
-  const cfg = await fetch('/api/config').then(r => r.json());
-  supabase = createClient(cfg.url, cfg.anon);
-  supabase.auth.onAuthStateChange((ev, session) => renderAuth(!!session));
-  const { data } = await supabase.auth.getSession();
-  renderAuth(!!data.session);
-})();
-
 async function api(url, opts = {}) {
-  const { data: s } = await supabase.auth.getSession();
   const res = await fetch(url, {
     ...opts,
-    headers: { ...(opts.headers || {}), Authorization: `Bearer ${s?.session?.access_token || ''}` },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(opts.headers || {})
+    }
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
   return body;
 }
 
-function renderAuth(loggedIn) {
-  $('app').classList.toggle('hidden', !loggedIn);
-  $('loginPrompt').classList.toggle('hidden', loggedIn);
-  $('authBox').innerHTML = loggedIn
-    ? `<button id="logoutBtn" class="secondary">Logout</button>`
-    : '';
-  if (loggedIn) {
-    $('logoutBtn').onclick = () => supabase.auth.signOut();
-    refreshFBStatus();
-    refreshQueue();
-    refreshPreview();
-    loadSettings();
-  }
-}
+refreshFBStatus();
+refreshQueue();
+refreshPreview();
+loadSettings();
 
 // ---------- Facebook ----------
 
@@ -46,6 +27,8 @@ async function refreshFBStatus() {
     const chip = $('fbStatus');
     chip.className = 'chip' + (s.connected ? ' ok' : ' warn');
     chip.textContent = s.connected ? `Connected ✓ · ${esc(s.page?.name)}` : 'Not connected — paste token';
+    $('fbConnect').classList.toggle('hidden', s.connected);
+    $('fbDisconnect').classList.toggle('hidden', !s.connected);
     const sel = $('fbPages');
     sel.innerHTML = '<option value="">—</option>' + (s.pages || []).map(p =>
       `<option value="${esc(p.id)}" ${p.id === s.page?.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
@@ -59,14 +42,41 @@ async function refreshFBStatus() {
 }
 
 $('fbConnect').onclick = async () => {
+  console.log('[FB] Connect clicked, token length:', $('fbToken').value.trim().length);
   const btn = $('fbConnect');
+  const token = $('fbToken').value.trim();
+  if (!token) {
+    $('fbStatus').className = 'chip err';
+    $('fbStatus').textContent = 'Paste your Facebook token first';
+    $('fbToken').focus();
+    return;
+  }
   btn.disabled = true;
+  btn.textContent = 'Connecting...';
   try {
-    await api('/api/fb/connect', { method: 'POST', body: JSON.stringify({ token: $('fbToken').value.trim() }) });
+    const r = await api('/api/fb/connect', { method: 'POST', body: JSON.stringify({ token }) });
+    console.log('[FB] Connect response:', r);
+    $('fbToken').value = '';
+    $('fbStatus').className = 'chip ok';
+    $('fbStatus').textContent = `Connected ✓ · ${r.page.name}`;
+    refreshFBStatus();
+  } catch (e) {
+    console.error('[FB] Connect error:', e);
+    $('fbStatus').className = 'chip err';
+    $('fbStatus').textContent = e.message;
+  }
+  btn.disabled = false;
+  btn.textContent = 'Connect Facebook';
+};
+
+$('fbDisconnect').onclick = async () => {
+  $('fbDisconnect').disabled = true;
+  try {
+    await api('/api/fb/disconnect', { method: 'POST' });
     $('fbToken').value = '';
     refreshFBStatus();
   } catch (e) { $('fbStatus').className = 'chip err'; $('fbStatus').textContent = e.message; }
-  btn.disabled = false;
+  $('fbDisconnect').disabled = false;
 };
 
 $('fbPages').onchange = async () => {
@@ -178,7 +188,6 @@ function uploadFiles(fileList) {
   if (meta) fd.append('metadata', meta);
   const xhr = new XMLHttpRequest();
   xhr.open('POST', '/api/upload');
-  supabase.auth.getSession().then(({ data }) => xhr.setRequestHeader('Authorization', `Bearer ${data?.session?.access_token || ''}`));
   $('progressWrap').classList.remove('hidden');
   xhr.upload.onprogress = e => {
     if (e.lengthComputable) $('progressBar').style.width = `${Math.round((e.loaded / e.total) * 100)}%`;
@@ -295,19 +304,6 @@ function refreshAll() {
   refreshQueue();
   refreshPreview();
 }
-
-$('loginEmailBtn').onclick = async () => {
-  const msg = $('loginMsg');
-  msg.className = 'chip warn';
-  msg.textContent = 'Logging in...';
-  try {
-    const { error } = await supabase.auth.signInWithPassword({ email: $('loginEmail').value.trim(), password: $('loginPassword').value });
-    if (error) throw error;
-    msg.textContent = '';
-  } catch (e) { msg.className = 'chip err'; msg.textContent = e.message; }
-};
-$('loginEmail').addEventListener('keydown', e => { if (e.key === 'Enter') $('loginEmailBtn').click(); });
-$('loginPassword').addEventListener('keydown', e => { if (e.key === 'Enter') $('loginEmailBtn').click(); });
 
 setInterval(refreshQueue, 5000);
 setInterval(refreshPreview, 15000);
