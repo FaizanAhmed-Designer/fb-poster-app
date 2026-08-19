@@ -28,58 +28,11 @@ const { resolvePageToken } = require('./fb.cjs');
 const { pool, init } = require('./localdb.cjs');
 const { startScheduler, postNow } = require('./scheduler.cjs');
 
-const DEFAULT_SETTINGS = {
-  reels_per_day: 3,
-  min_gap_minutes: 120,
-  max_gap_minutes: 240,
-  jitter_min: 10,
-  jitter_max: 60,
-  pattern: ['12:00', '15:00', '19:00'],
-  auto_schedule: true,
-};
+const { DEFAULT_SETTINGS, mergeSettings, validatePattern, planSchedule } = require('./scheduling.cjs');
 
 async function getSettings() {
   const { rows } = await pool.query('select * from settings where user_id = $1', [LOCAL_USER]);
-  if (!rows.length) return { ...DEFAULT_SETTINGS };
-  const { user_id, ...rest } = rows[0];
-  return { ...DEFAULT_SETTINGS, ...rest, pattern: Array.isArray(rows[0].pattern) ? rows[0].pattern : DEFAULT_SETTINGS.pattern };
-}
-
-function minutesToMs(m) { return m * 60 * 1000; }
-function randInt(a, b) { return Math.floor(Math.random() * (b - a + 1)) + a; }
-
-function planSchedule(s, count, now) {
-  const slots = [...s.pattern];
-  while (slots.length < s.reels_per_day) {
-    const last = slots[slots.length - 1].split(':').map(Number);
-    const m = last[0] * 60 + last[1] + s.min_gap_minutes;
-    if (m >= 24 * 60) break;
-    slots.push(`${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`);
-  }
-  const daySlots = slots.slice(0, s.reels_per_day);
-  const times = [];
-  let day = new Date(now);
-  day.setSeconds(0, 0);
-  while (times.length < count) {
-    let prev = null;
-    for (const t of daySlots) {
-      const [h, m] = t.split(':').map(Number);
-      const slot = new Date(day.getFullYear(), day.getMonth(), day.getDate(), h, m);
-      if (slot > now) {
-        let cand = new Date(slot.getTime() + randInt(s.jitter_min, s.jitter_max) * 60000);
-        if (prev) {
-          const gap = cand.getTime() - prev.getTime();
-          if (gap < minutesToMs(s.min_gap_minutes)) cand = new Date(prev.getTime() + minutesToMs(s.min_gap_minutes));
-          else if (gap > minutesToMs(s.max_gap_minutes)) cand = new Date(prev.getTime() + minutesToMs(s.max_gap_minutes));
-        }
-        times.push(cand);
-        prev = cand;
-        if (times.length >= count) break;
-      }
-    }
-    day = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
-  }
-  return times;
+  return mergeSettings(rows[0]);
 }
 
 // ---------- Facebook ----------
@@ -148,10 +101,10 @@ app.post('/api/settings', async (req, res) => {
     max_gap_minutes: Math.min(480, Math.max(Number(b.min_gap_minutes) || 120, Number(b.max_gap_minutes) || 240)),
     jitter_min: Math.min(120, Math.max(0, Number(b.jitter_min) || 10)),
     jitter_max: Math.min(120, Math.max(Number(b.jitter_min) || 10, Number(b.jitter_max) || 60)),
-    pattern: (Array.isArray(b.pattern) ? b.pattern : []).filter(t => /^\d{1,2}:\d{2}$/.test(t)).slice(0, 4),
+    pattern: validatePattern(b.pattern),
     auto_schedule: b.auto_schedule !== false,
   };
-  if (!s.pattern.length) return res.status(400).json({ error: 'Pattern required (at least one time like 12:00)' });
+  if (!s.pattern) return res.status(400).json({ error: 'Pattern required — at least one valid time like 12:00' });
   await pool.query(
     `insert into settings (user_id, reels_per_day, min_gap_minutes, max_gap_minutes, jitter_min, jitter_max, pattern, auto_schedule, updated_at)
      values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8, now())
