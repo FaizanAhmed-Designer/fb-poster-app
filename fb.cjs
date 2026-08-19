@@ -5,6 +5,13 @@ async function fbGet(url) {
   return res.json();
 }
 
+function toFbError(body, fallback) {
+  const e = body?.error?.error || body?.error || {};
+  const err = new Error(e.message || fallback);
+  err.code = e.code;
+  return err;
+}
+
 async function resolvePageToken(token) {
   const me = await fbGet(`https://graph.facebook.com/v21.0/me?fields=name,id&access_token=${encodeURIComponent(token)}`);
   if (!me || me.error || !me.id) throw new Error(me?.error?.message || 'Invalid Facebook token');
@@ -32,7 +39,7 @@ async function publishVideo({ pageId, pageToken, filePath, caption }) {
     body: JSON.stringify({ access_token: pageToken, upload_phase: 'start', video_file_size: size }),
   });
   const start = await startRes.json();
-  if (!start.upload_session_id) throw new Error(start.error?.error?.message || start.error?.message || 'start phase failed');
+  if (!start.upload_session_id) throw toFbError(start, 'start phase failed');
 
   const upRes = await fetch(start.upload_url, {
     method: 'POST',
@@ -46,7 +53,7 @@ async function publishVideo({ pageId, pageToken, filePath, caption }) {
     duplex: 'half',
   });
   const up = await upRes.json();
-  if (up.error) throw new Error(up.error.message || 'upload phase failed');
+  if (up.error) throw toFbError(up, 'upload phase failed');
 
   const finRes = await fetch(base, {
     method: 'POST',
@@ -60,13 +67,14 @@ async function publishVideo({ pageId, pageToken, filePath, caption }) {
     }),
   });
   const fin = await finRes.json();
-  if (!fin.post_id) throw new Error(fin.error?.error?.message || fin.error?.message || 'finish phase failed');
+  if (!fin.post_id) throw toFbError(fin, 'finish phase failed');
 
   return { postId: fin.post_id, url: `https://www.facebook.com/reel/${fin.post_id}` };
 }
 
 function isRateLimit(err) {
-  return /368|rate limit|temporarily blocked/i.test(String(err.message || ''));
+  return err?.code === 368 ||
+    /\(#368\)|rate limit|temporarily blocked|temporarily unavailable/i.test(String(err?.message || ''));
 }
 
 module.exports = { fbGet, resolvePageToken, publishVideo, isRateLimit };
