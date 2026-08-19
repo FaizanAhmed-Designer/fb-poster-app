@@ -19,6 +19,20 @@ app.use(express.json({ limit: '2mb' }));
 
 const LOCAL_USER = 'local-user';
 
+const UPLOAD_ROOT = path.join(__dirname, 'uploads');
+fs.mkdirSync(UPLOAD_ROOT, { recursive: true });
+const MAX_FOLDER_VIDEO_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
+
+function hashFile(fp) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash('sha256');
+    const s = fs.createReadStream(fp);
+    s.on('data', d => h.update(d));
+    s.on('end', () => resolve(h.digest('hex')));
+    s.on('error', reject);
+  });
+}
+
 app.get('/privacy', (req, res) => res.sendFile(path.join(__dirname, 'privacy-policy.html')));
 app.get('/terms', (req, res) => res.sendFile(path.join(__dirname, 'terms.html')));
 app.get('/health', (req, res) => res.json({ ok: true, service: 'fb-poster', now: new Date().toISOString() }));
@@ -136,10 +150,12 @@ app.post('/api/folder/load', async (req, res) => {
   if (meta) {
     try { captionMap = JSON.parse(fs.readFileSync(path.join(folder, meta.name), 'utf8').replace(/^\uFEFF/, '')); } catch { /* ignore */ }
   }
-  const queued = [], duplicates = [];
+  const queued = [], duplicates = [], tooBig = [];
   for (const name of files) {
     const fp = path.join(folder, name);
-    const hash = crypto.createHash('sha256').update(fs.readFileSync(fp)).digest('hex');
+    const stat = fs.statSync(fp);
+    if (stat.size > MAX_FOLDER_VIDEO_BYTES) { tooBig.push(name); continue; }
+    const hash = await hashFile(fp);
     const caption = String(captionMap[name] || captionMap[name.toLowerCase()] || '').slice(0, 2200);
     try {
       const { rows } = await pool.query(
@@ -163,7 +179,7 @@ app.post('/api/folder/load', async (req, res) => {
     }
     scheduled = Math.min(queued.length, times.length);
   }
-  res.json({ queued: queued.length, duplicates: duplicates.length, scheduled, skipped: files.length - queued.length - duplicates.length });
+  res.json({ queued: queued.length, duplicates: duplicates.length, scheduled, skipped: files.length - queued.length - duplicates.length - tooBig.length, tooBig: tooBig.length });
 });
 
 // ---------- Queue ----------
@@ -248,17 +264,20 @@ app.patch('/api/queue/:id/caption', async (req, res) => {
 });
 
 app.delete('/api/queue/:id', async (req, res) => {
-  await pool.query(
-    `delete from queue where id = $1 and user_id = $2 and status in ('queued','failed','duplicate')`,
+  const { rows } = await pool.query(
+    `delete from queue where id = $1 and user_id = $2 and status in ('queued','failed','duplicate') returning file_path`,
     [req.params.id, LOCAL_USER]
   );
+  for (const row of rows) {
+    if (row.file_path && row.file_path.startsWith(UPLOAD_ROOT + path.sep)) {
+      fs.unlink(row.file_path, () => {});
+    }
+  }
   res.json({ ok: true });
 });
 
 // ---------- Manual upload (dropzone fallback) ----------
 
-const UPLOAD_ROOT = path.join(__dirname, 'uploads');
-fs.mkdirSync(UPLOAD_ROOT, { recursive: true });
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, UPLOAD_ROOT),
   filename: (req, file, cb) => cb(null, `${Date.now()}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`),
@@ -275,7 +294,7 @@ app.post('/api/upload', upload.fields([{ name: 'files', maxCount: 200 }, { name:
   try { captionMap = JSON.parse(metaText.replace(/^\uFEFF/, '')); } catch { /* ignore */ }
   const queued = [], duplicates = [];
   for (const f of files) {
-    const hash = crypto.createHash('sha256').update(fs.readFileSync(f.path)).digest('hex');
+    const hash = await hashFile(f.path);
     const caption = String(captionMap[f.originalname] || captionMap[f.originalname.toLowerCase()] || '').slice(0, 2200);
     try {
       const { rows } = await pool.query(

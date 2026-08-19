@@ -162,6 +162,7 @@ $('loadFolder').onclick = async () => {
     if (r.scheduled) parts.push(`${r.scheduled} auto-scheduled`);
     if (r.duplicates) parts.push(`${r.duplicates} duplicate (skip)`);
     if (r.skipped) parts.push(`${r.skipped} non-mp4 (skip)`);
+    if (r.tooBig) parts.push(`${r.tooBig} too large (skip)`);
     $('uploadMsg').textContent = parts.join(' · ') || 'Nothing found.';
     $('uploadMsg').className = 'chip ok';
     refreshQueue();
