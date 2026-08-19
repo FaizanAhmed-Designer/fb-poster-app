@@ -54,6 +54,7 @@ test('safeJson: non-JSON body becomes {_raw,_status}', async () => {
 
 test('fresh publish: start → chunked upload → finish with video_state=PUBLISHED → verify published', async () => {
   const offsets = [];
+  const progress = [];
   global.fetch = async (url, opts) => {
     if (url.includes('video_reels') && JSON.parse(opts.body).upload_phase === 'start') {
       return jsonRes({ video_id: 'vid-1', upload_url: 'https://rupload.facebook.com/video-upload/v26.0/vid-1' });
@@ -74,10 +75,15 @@ test('fresh publish: start → chunked upload → finish with video_state=PUBLIS
     }
     throw new Error('unexpected url ' + url);
   };
-  const r = await publishVideo({ pageId: 'page-1', pageToken: 'tok', filePath: FILE, caption: 'hi', verifyTries: 1, verifyDelay: 1 });
+  const r = await publishVideo({
+    pageId: 'page-1', pageToken: 'tok', filePath: FILE, caption: 'hi',
+    verifyTries: 1, verifyDelay: 1,
+    onProgress: async (o, v) => progress.push([o, v]),
+  });
   assert.strictEqual(r.postId, 'post-1');
   assert.strictEqual(r.publishStatus, 'published');
   assert.deepStrictEqual(offsets, ['0', String(CHUNK_SIZE)]);
+  assert.deepStrictEqual(progress, [[CHUNK_SIZE, 'vid-1'], [FULL, 'vid-1']]);
 });
 
 test('resume: skips start and upload when session offset == file size', async () => {

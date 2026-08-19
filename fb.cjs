@@ -7,7 +7,7 @@ const TIMEOUTS = { start: 30_000, chunk: 600_000, finish: 30_000, status: 30_000
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function fbGet(url) {
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
   return res.json();
 }
 
@@ -108,12 +108,14 @@ async function uploadChunks({ token, videoId, filePath, fromOffset, fileSize, on
           const offsetMsg = `${body?.error?.type || ''} ${body?.error?.message || ''} ${body?.type || ''}`;
           if (!realigned && /offsetinvalid/i.test(offsetMsg)) {
             realigned = true;
-            const st = await getUploadStatus({ videoId, token });
-            const real = Number(st?.uploading_phase?.bytes_transferred ?? st?.uploading_phase?.bytes_transfered);
-            if (Number.isFinite(real) && real >= 0 && real <= fileSize && real !== offset) {
-              offset = real;
-              break; // re-read buffer at the new offset in the outer loop
-            }
+            try {
+              const st = await getUploadStatus({ videoId, token });
+              const real = Number(st?.uploading_phase?.bytes_transferred ?? st?.uploading_phase?.bytes_transfered);
+              if (Number.isFinite(real) && real >= 0 && real <= fileSize && real !== offset) {
+                offset = real;
+                break; // re-read buffer at the new offset in the outer loop
+              }
+            } catch { /* status check failed — fall through to normal error handling */ }
           }
           if (classifyError(err).transient && attempt < 2) {
             await sleep(3000 * (attempt + 1));
@@ -125,7 +127,7 @@ async function uploadChunks({ token, videoId, filePath, fromOffset, fileSize, on
           }
         }
       }
-      onProgress && onProgress(offset);
+      onProgress && await onProgress(offset, videoId);
     }
   } finally {
     fs.closeSync(fd);
@@ -196,7 +198,7 @@ async function publishVideo({ pageId, pageToken, filePath, caption, session, onP
 
   const publish = await verifyPublished({ videoId, token: pageToken, tries: verifyTries, delay: verifyDelay });
   if (publish === 'draft' || publish === 'failed') {
-    throw Object.assign(new Error('reel was not published — check Meta Business Suite drafts (or delete it there)'), { code: 'DRAFT', offset, videoId });
+    throw Object.assign(new Error('Facebook did not publish the reel — check Meta Business Suite (drafts/failed videos)'), { code: 'DRAFT', offset, videoId });
   }
 
   return {

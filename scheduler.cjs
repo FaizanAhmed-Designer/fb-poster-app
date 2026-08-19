@@ -69,12 +69,14 @@ async function processRow(row) {
       filePath: row.file_path,
       caption: row.caption,
       session,
-      onProgress: async (offset) => {
-        lastSession = { ...lastSession, offset };
-        await pool.query(
-          `update queue set upload_video_id = $2, upload_offset = $3, upload_session_at = $4 where id = $1`,
-          [row.id, lastSession.videoId, offset, new Date(lastSession.sessionAt || Date.now()).toISOString()]
-        );
+      onProgress: async (offset, videoId) => {
+        lastSession = { videoId: lastSession?.videoId || videoId, offset, sessionAt: Date.now() };
+        try {
+          await pool.query(
+            `update queue set upload_video_id = $2, upload_offset = $3, upload_session_at = $4 where id = $1`,
+            [row.id, lastSession.videoId, offset, new Date(lastSession.sessionAt).toISOString()]
+          );
+        } catch (e) { console.error('[SCHED] progress save failed', row.id, e.message); }
       },
     });
     await pool.query(
