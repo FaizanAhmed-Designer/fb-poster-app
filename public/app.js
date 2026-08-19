@@ -91,7 +91,6 @@ async function loadSettings() {
     const s = await api('/api/settings');
     $('reelsPerDay').value = s.reels_per_day;
     $('minGap').value = s.min_gap_minutes / 60;
-    $('maxGap').value = s.max_gap_minutes / 60;
     $('jitterMin').value = s.jitter_min;
     $('jitterMax').value = s.jitter_max;
     $('autoSchedule').checked = s.auto_schedule;
@@ -138,7 +137,6 @@ $('saveSettings').onclick = async () => {
       body: JSON.stringify({
         reels_per_day: Number($('reelsPerDay').value),
         min_gap_minutes: Number($('minGap').value) * 60,
-        max_gap_minutes: Number($('maxGap').value) * 60,
         jitter_min: Number($('jitterMin').value),
         jitter_max: Number($('jitterMax').value),
         pattern,

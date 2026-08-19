@@ -95,29 +95,28 @@ app.get('/api/settings', async (req, res) => {
 
 app.post('/api/settings', async (req, res) => {
   const b = req.body || {};
+  const pattern = validatePattern(b.pattern);
+  if (!pattern) return res.status(400).json({ error: 'Pattern required — at least one valid time like 12:00' });
   const s = {
     reels_per_day: Math.min(4, Math.max(1, Number(b.reels_per_day) || 3)),
     min_gap_minutes: Math.min(240, Math.max(60, Number(b.min_gap_minutes) || 120)),
-    max_gap_minutes: Math.min(480, Math.max(Number(b.min_gap_minutes) || 120, Number(b.max_gap_minutes) || 240)),
     jitter_min: Math.min(120, Math.max(0, Number(b.jitter_min) || 10)),
     jitter_max: Math.min(120, Math.max(Number(b.jitter_min) || 10, Number(b.jitter_max) || 60)),
-    pattern: validatePattern(b.pattern),
+    pattern,
     auto_schedule: b.auto_schedule !== false,
   };
-  if (!s.pattern) return res.status(400).json({ error: 'Pattern required — at least one valid time like 12:00' });
   await pool.query(
-    `insert into settings (user_id, reels_per_day, min_gap_minutes, max_gap_minutes, jitter_min, jitter_max, pattern, auto_schedule, updated_at)
-     values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8, now())
+    `insert into settings (user_id, reels_per_day, min_gap_minutes, jitter_min, jitter_max, pattern, auto_schedule, updated_at)
+     values ($1,$2,$3,$4,$5,$6::jsonb,$7, now())
      on conflict (user_id) do update set
        reels_per_day = excluded.reels_per_day,
        min_gap_minutes = excluded.min_gap_minutes,
-       max_gap_minutes = excluded.max_gap_minutes,
        jitter_min = excluded.jitter_min,
        jitter_max = excluded.jitter_max,
        pattern = excluded.pattern,
        auto_schedule = excluded.auto_schedule,
        updated_at = now()`,
-    [LOCAL_USER, s.reels_per_day, s.min_gap_minutes, s.max_gap_minutes, s.jitter_min, s.jitter_max, JSON.stringify(s.pattern), s.auto_schedule]
+    [LOCAL_USER, s.reels_per_day, s.min_gap_minutes, s.jitter_min, s.jitter_max, JSON.stringify(s.pattern), s.auto_schedule]
   );
   res.json({ ok: true });
 });

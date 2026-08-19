@@ -20,9 +20,9 @@ async function init() {
       caption       text not null default '',
       scheduled_for timestamptz not null default now(),
       status        text not null default 'queued',
+      started_at    timestamptz,
       fb_post_id    text,
       error         text,
-      retry_count   int not null default 0,
       created_at    timestamptz not null default now(),
       posted_at     timestamptz,
       unique (user_id, file_hash)
@@ -33,7 +33,6 @@ async function init() {
       user_id           text primary key,
       reels_per_day     int not null default 3,
       min_gap_minutes   int not null default 120,
-      max_gap_minutes   int not null default 240,
       jitter_min        int not null default 10,
       jitter_max        int not null default 60,
       pattern           jsonb not null default '["12:00","15:00","19:00"]',
@@ -50,6 +49,10 @@ async function init() {
       fb_pages          jsonb,
       token_expires_at  timestamptz
     );
+
+    alter table queue add column if not exists started_at timestamptz;
+    alter table queue drop column if exists retry_count;
+    alter table settings drop column if exists max_gap_minutes;
   `);
 }
 
