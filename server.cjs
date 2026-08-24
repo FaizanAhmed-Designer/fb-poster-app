@@ -719,10 +719,14 @@ app.post('/api/queue/:id/ai-caption', async (req, res) => {
 app.post('/api/queue/ai-caption-all', async (req, res) => {
   try {
     const pageId = String(req.body?.pageId || '');
+    const regenerate = req.body?.regenerate === true;
     if (!pageId) return res.status(400).json({ error: 'pageId required' });
     const s = await getSettings(pageId);
     if (!s.ai_api_key) return res.status(400).json({ error: 'AI API key not set — add your Groq API key in Settings' });
-    const { rows } = await pool.query(`select * from queue where user_id = $1 and page_id = $2 and status in ('queued','failed') and caption = '' order by created_at`, [LOCAL_USER, pageId]);
+    const { rows } = await pool.query(
+      `select * from queue where user_id = $1 and page_id = $2 and status in ('queued','failed')${regenerate ? '' : ` and caption = ''`} order by created_at`,
+      [LOCAL_USER, pageId]
+    );
     let done = 0, failed = 0;
     let first = true;
     for (const row of rows) {

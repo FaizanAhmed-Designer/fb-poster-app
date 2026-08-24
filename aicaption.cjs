@@ -11,10 +11,8 @@ function buildPrompt(context, fileName, customPrompt) {
     context
       ? `This is the AI-video generation prompt / context for the video: ${context}`
       : 'No context was provided. Infer a plausible, specific topic from the file name and write a rich caption around it.',
-    custom
-      ? `\nIMPORTANT — follow these custom instructions from the page owner (they take priority over the generic guidance below whenever they conflict):\n${custom}\n`
-      : '',
     '',
+    'DEFAULT STYLE — follow this only where the custom instructions at the end do not say otherwise:',
     'Write ONE LONG caption. This is important: the caption must be genuinely long and detailed, NOT 2-4 lines.',
     'Structure the caption as 5 to 8 short lines / mini-paragraphs, separated by line breaks, roughly 700-1200 characters total:',
     '- Line 1: a strong scroll-stopping hook.',
@@ -22,19 +20,26 @@ function buildPrompt(context, fileName, customPrompt) {
     '- Then 1-2 lines that build emotion, curiosity, or relatability for the viewer.',
     '- Final line: a clear call-to-action or an engaging question that drives comments and shares.',
     '',
-    'Strict rules:',
+    'Default strict rules:',
     '- ABSOLUTELY NO emojis, emoticons, or symbol characters anywhere in the caption or tags.',
     '- Use clean formatting with real line breaks between lines.',
     '- Keep language natural and human, not robotic.',
     '',
-    'Then produce 20 to 25 relevant hashtags (keywords) for maximum reach:',
+    'Default hashtags: produce 20 to 25 relevant hashtags (keywords) for maximum reach:',
     '- 4-5 broad VIRAL/trending hashtags (high reach).',
     '- 4-5 specific NICHE hashtags (targeted audience).',
     '- The rest should be medium-sized hashtags directly related to the video topic and its keywords.',
     'All hashtags must be single words/phrases with no spaces, each starting with #, and all relevant to the video.',
+    ...(custom ? [
+      '',
+      'FINAL OVERRIDE — CUSTOM INSTRUCTIONS FROM THE PAGE OWNER (HIGHEST PRIORITY):',
+      'The page owner wrote the instructions below for THEIR page. On ANY conflict between these instructions and the default style above — length, structure, language, emojis, hashtags, tone, anything — FOLLOW THE CUSTOM INSTRUCTIONS and ignore the conflicting default.',
+      'Even while overriding, keep the output valid for the JSON reply shape shown after this block.',
+      `Custom instructions: ${custom}`,
+    ] : []),
     '',
     'Reply with ONLY valid JSON, no markdown fences, in this exact shape:',
-    '{"caption": "your full long caption text with line breaks as \\n", "tags": ["#tag1", "#tag2", "..."]}',
+    '{"caption": "your full caption text with line breaks as \\n", "tags": ["#tag1", "#tag2", "..."]}',
   ].join('\n');
 }
 
@@ -119,4 +124,4 @@ function formatCaption(parsed) {
   return tagLine ? `${caption}\n\n${tagLine}` : caption;
 }
 
-module.exports = { generateCaption, formatCaption };
+module.exports = { generateCaption, formatCaption, buildPrompt };

@@ -1072,10 +1072,11 @@ $('postAll').onclick = async () => {
 };
 
 $('aiCaptionAll').onclick = async () => {
+  const regenerate = confirm('AI Captions:\n\nOK = Regenerate ALL videos (existing captions will be REPLACED using your current custom instructions)\n\nCancel = Only generate for videos that have no caption yet');
   const btn = $('aiCaptionAll');
   setLoading(btn, true);
   try {
-    const r = await api('/api/queue/ai-caption-all', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
+    const r = await api('/api/queue/ai-caption-all', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId, regenerate }) });
     showToast(`AI: ${r.generated} generated${r.failed ? `, ${r.failed} failed` : ''} of ${r.total}`, r.failed ? 'warning' : 'success');
     refreshQueue();
   } catch (e) { showToast(e.message, 'error'); }
