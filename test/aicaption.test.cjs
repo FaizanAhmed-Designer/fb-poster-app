@@ -23,7 +23,7 @@ test('buildPrompt: custom instructions are included verbatim', () => {
 test('buildPrompt: JSON reply format stays after the custom block (parsing must not break)', () => {
   const p = buildPrompt('context', 'file.mp4', CUSTOM);
   const customIdx = p.indexOf(CUSTOM);
-  const jsonIdx = p.indexOf('"caption"');
+  const jsonIdx = p.indexOf('{"caption"');
   assert.ok(jsonIdx !== -1, 'json shape missing');
   assert.ok(jsonIdx > customIdx, 'json shape must come after custom block');
 });
@@ -39,4 +39,10 @@ test('buildPrompt: override wording tells the AI custom rules beat the template 
   const p = buildPrompt('context', 'file.mp4', CUSTOM);
   assert.ok(/override/i.test(p), 'override wording missing');
   assert.ok(/conflict/i.test(p), 'conflict resolution wording missing');
+});
+
+test('buildPrompt: override says custom instructions define WHAT to generate (only-hashtags => no caption)', () => {
+  const p = buildPrompt('context', 'file.mp4', 'Generate me 5 hashtags related to Animal wild life videos.');
+  assert.match(p, /define (exactly )?what to generate/i, 'must tell the AI custom instructions define the whole output');
+  assert.match(p, /empty string/i, 'must tell the AI to leave caption empty when owner only asked for hashtags');
 });

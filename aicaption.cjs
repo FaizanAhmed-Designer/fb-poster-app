@@ -34,6 +34,7 @@ function buildPrompt(context, fileName, customPrompt) {
       '',
       'FINAL OVERRIDE — CUSTOM INSTRUCTIONS FROM THE PAGE OWNER (HIGHEST PRIORITY):',
       'The page owner wrote the instructions below for THEIR page. On ANY conflict between these instructions and the default style above — length, structure, language, emojis, hashtags, tone, anything — FOLLOW THE CUSTOM INSTRUCTIONS and ignore the conflicting default.',
+      'The custom instructions define exactly WHAT to generate — nothing more. If they ask only for hashtags (or any specific part), produce ONLY that part and set "caption" to an empty string when the owner did not ask for caption text. Never add sections the owner did not request.',
       'Even while overriding, keep the output valid for the JSON reply shape shown after this block.',
       `Custom instructions: ${custom}`,
     ] : []),
@@ -121,7 +122,7 @@ function formatCaption(parsed) {
   const caption = stripEmojis(String(parsed.caption || '').trim());
   const tags = Array.isArray(parsed.tags) ? parsed.tags.map(t => stripEmojis(String(t).trim())).filter(Boolean) : [];
   const tagLine = tags.map(t => (t.startsWith('#') ? t : `#${t}`)).join(' ');
-  return tagLine ? `${caption}\n\n${tagLine}` : caption;
+  return tagLine ? `${caption}\n\n${tagLine}`.trim() : caption;
 }
 
 module.exports = { generateCaption, formatCaption, buildPrompt };
