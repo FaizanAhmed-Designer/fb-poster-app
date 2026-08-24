@@ -1,17 +1,93 @@
-const { Pool } = require('pg');
+const { Pool, Client } = require('pg');
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
 
-const pool = new Pool({
+const PG = {
   host: process.env.PG_HOST || '127.0.0.1',
   port: Number(process.env.PG_PORT || 5433),
   user: process.env.PG_USER || 'outreachpro',
   password: process.env.PG_PASSWORD || 'outreachpro',
   database: process.env.PG_DATABASE || 'fb_poster',
-  max: 10,
-});
+};
 
-async function init() {
-  await pool.query(`
-    create table if not exists queue (
+const pool = new Pool({ ...PG, max: 10 });
+const BACKUP_DIR = path.join(__dirname, 'backups');
+const PG_DUMP = process.env.PG_DUMP || 'pg_dump';
+const PG_PSQL = process.env.PG_PSQL || 'psql';
+
+function ensureBackupDir() {
+  try { fs.mkdirSync(BACKUP_DIR, { recursive: true }); } catch {}
+}
+
+function lastBackupAge() {
+  try {
+    const files = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.sql'));
+    if (!files.length) return Infinity;
+    const newest = files.map(f => fs.statSync(path.join(BACKUP_DIR, f)).mtimeMs).sort((a, b) => b - a)[0];
+    return Date.now() - newest;
+  } catch { return Infinity; }
+}
+
+async function autoBackup() {
+  ensureBackupDir();
+  const age = lastBackupAge();
+  if (age < 24 * 60 * 60 * 1000) return;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const outFile = path.join(BACKUP_DIR, `fb_poster-${stamp}.sql`);
+  try {
+    const child = spawnSync(PG_DUMP, [
+      '-h', PG.host, '-p', String(PG.port), '-U', PG.user,
+      '-d', PG.database, '-F', 'p', '-f', outFile,
+    ], { env: { ...process.env, PGPASSWORD: PG.password }, stdio: 'pipe', windowsHide: true });
+    if (child.status === 0) {
+      console.log(`[FB-POSTER] Auto-backup saved: ${path.basename(outFile)}`);
+    }
+  } catch {}
+}
+
+async function ensureDatabase() {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(PG.database)) {
+    throw new Error(`Unsafe PG_DATABASE name "${PG.database}" (letters, numbers, underscore only)`);
+  }
+  const probe = new Client({ host: PG.host, port: PG.port, user: PG.user, password: PG.password, database: PG.database });
+  try {
+    await probe.connect();
+    await probe.end();
+    return;
+  } catch (e) {
+    try { await probe.end(); } catch {}
+    if (e.code !== '3D000') throw e;
+  }
+  const admin = new Client({ host: PG.host, port: PG.port, user: PG.user, password: PG.password, database: 'postgres' });
+  await admin.connect();
+  try {
+    await admin.query(`create database "${PG.database}"`);
+    console.log(`[FB-POSTER] Created database "${PG.database}" (first-time setup)`);
+  } catch (e) {
+    if (e.code !== '42P04') throw e;
+  } finally {
+    await admin.end();
+  }
+}
+
+async function getDbVersion(pool) {
+  try {
+    const { rows } = await pool.query("select coalesce(max(version), 0) as version from schema_version");
+    return Number(rows[0]?.version || 0);
+  } catch {
+    return 0;
+  }
+}
+
+async function setDbVersion(pool, version) {
+  await pool.query(`create table if not exists schema_version (version int not null primary key, applied_at timestamptz not null default now())`);
+  await pool.query(`insert into schema_version (version) values ($1) on conflict (version) do update set applied_at = now()`, [version]);
+}
+
+const MIGRATIONS = [
+  async (p) => {
+    await p.query(`create table if not exists queue (
       id            uuid primary key default gen_random_uuid(),
       user_id       text not null,
       file_path     text not null,
@@ -30,10 +106,10 @@ async function init() {
       upload_session_at timestamptz,
       file_size         bigint not null default 0,
       unique (user_id, file_hash)
-    );
-    create index if not exists queue_due_idx on queue (user_id, status, scheduled_for);
+    )`);
+    await p.query(`create index if not exists queue_due_idx on queue (user_id, status, scheduled_for)`);
 
-    create table if not exists settings (
+    await p.query(`create table if not exists settings (
       user_id           text primary key,
       reels_per_day     int not null default 3,
       min_gap_minutes   int not null default 120,
@@ -42,9 +118,9 @@ async function init() {
       pattern           jsonb not null default '["12:00","15:00","19:00"]',
       auto_schedule     boolean not null default true,
       updated_at        timestamptz not null default now()
-    );
+    )`);
 
-    create table if not exists fb_profile (
+    await p.query(`create table if not exists fb_profile (
       user_id           text primary key,
       fb_user_token     text,
       fb_page_token     text,
@@ -52,16 +128,141 @@ async function init() {
       fb_page_name      text,
       fb_pages          jsonb,
       token_expires_at  timestamptz
-    );
+    )`);
+  },
+  async (p) => {
+    await p.query(`alter table queue add column if not exists started_at timestamptz`);
+    await p.query(`alter table queue drop column if exists retry_count`);
+    await p.query(`alter table settings drop column if exists max_gap_minutes`);
+    await p.query(`alter table queue add column if not exists upload_video_id text`);
+    await p.query(`alter table queue add column if not exists upload_offset bigint not null default 0`);
+    await p.query(`alter table queue add column if not exists upload_session_at timestamptz`);
+    await p.query(`alter table queue add column if not exists file_size bigint not null default 0`);
+    await p.query(`alter table queue add column if not exists meta_context text not null default ''`);
+    await p.query(`alter table queue add column if not exists source_folder text`);
+    await p.query(`alter table queue add column if not exists page_id text`);
+    await p.query(`update queue set page_id = '' where page_id is null`);
+    await p.query(`alter table queue alter column page_id set default ''`);
+    await p.query(`alter table queue alter column page_id set not null`);
+    await p.query(`update queue q set page_id = p.fb_page_id from fb_profile p where p.user_id = q.user_id and q.page_id = '' and p.fb_page_id is not null`);
+    await p.query(`alter table queue drop constraint if exists queue_user_id_file_hash_key`);
+    await p.query(`create unique index if not exists queue_page_hash_idx on queue (user_id, page_id, file_hash)`);
+    await p.query(`alter table settings add column if not exists ai_enabled boolean not null default false`);
+    await p.query(`alter table settings add column if not exists ai_model text not null default 'llama-3.3-70b-versatile'`);
+    await p.query(`alter table settings add column if not exists ai_api_key text not null default ''`);
+    await p.query(`alter table settings add column if not exists delete_after_post boolean not null default true`);
+    await p.query(`alter table settings add column if not exists weekly_enabled boolean not null default false`);
+    await p.query(`alter table settings add column if not exists weekly_pattern jsonb`);
+    await p.query(`alter table queue alter column scheduled_for drop not null`);
+    await p.query(`alter table queue alter column scheduled_for drop default`);
+    await p.query(`alter table fb_profile add column if not exists fb_user_tokens jsonb not null default '[]'`);
+  },
+  async (p) => {
+    await p.query(`create table if not exists accounts (
+      id uuid primary key default gen_random_uuid(),
+      user_id text not null,
+      name text not null,
+      fb_user_token text,
+      fb_pages jsonb not null default '[]',
+      token_expires_at timestamptz,
+      created_at timestamptz not null default now()
+    )`);
+    await p.query(`create index if not exists accounts_user_idx on accounts (user_id)`);
 
-    alter table queue add column if not exists started_at timestamptz;
-    alter table queue drop column if exists retry_count;
-    alter table settings drop column if exists max_gap_minutes;
-    alter table queue add column if not exists upload_video_id text;
-    alter table queue add column if not exists upload_offset bigint not null default 0;
-    alter table queue add column if not exists upload_session_at timestamptz;
-    alter table queue add column if not exists file_size bigint not null default 0;
-  `);
+    await p.query(`create table if not exists page_settings (
+      user_id text not null,
+      page_id text not null,
+      reels_per_day int not null default 3,
+      min_gap_minutes int not null default 120,
+      jitter_min int not null default 10,
+      jitter_max int not null default 60,
+      pattern jsonb not null default '["12:00","15:00","19:00"]',
+      auto_schedule boolean not null default false,
+      ai_enabled boolean not null default false,
+      ai_model text not null default 'llama-3.3-70b-versatile',
+      delete_after_post boolean not null default true,
+      weekly_enabled boolean not null default false,
+      weekly_pattern jsonb,
+      updated_at timestamptz not null default now(),
+      primary key (user_id, page_id)
+    )`);
+
+    await p.query(`create table if not exists posted_log (
+      user_id text not null,
+      page_id text not null,
+      file_hash text not null,
+      file_name text not null default '',
+      posted_at timestamptz not null default now(),
+      primary key (user_id, page_id, file_hash)
+    )`);
+    await p.query(`create index if not exists posted_log_page_idx on posted_log (user_id, page_id)`);
+
+    await p.query(`create table if not exists deleted_log (
+      user_id text not null,
+      page_id text not null,
+      file_hash text not null,
+      file_name text not null default '',
+      deleted_at timestamptz not null default now(),
+      primary key (user_id, page_id, file_hash)
+    )`);
+    await p.query(`create index if not exists deleted_log_page_idx on deleted_log (user_id, page_id)`);
+
+    await p.query(`create table if not exists license_auth (
+      user_id text primary key,
+      jwt text not null,
+      email text not null default '',
+      credits integer not null default 0,
+      updated_at timestamptz not null default now()
+    )`);
+  },
+  async (p) => {
+    await p.query(`alter table queue add column if not exists account_id uuid`);
+    await p.query(`alter table page_settings add column if not exists sync_folder text`);
+    await p.query(`alter table page_settings add column if not exists timezone text not null default 'Europe/London'`);
+    await p.query(`alter table page_settings add column if not exists ai_prompt text not null default ''`);
+  },
+  async (p) => {
+    await p.query(`create table if not exists notification_settings (
+      user_id text primary key,
+      discord_webhook text not null default '',
+      slack_webhook text not null default '',
+      telegram_bot_token text not null default '',
+      telegram_chat_id text not null default '',
+      email_address text not null default '',
+      notify_on_success boolean not null default true,
+      notify_on_failure boolean not null default true,
+      notify_on_rate_limit boolean not null default true,
+      notify_on_summary boolean not null default false,
+      updated_at timestamptz not null default now()
+    )`);
+
+    await p.query(`create table if not exists webhook_log (
+      id uuid primary key default gen_random_uuid(),
+      user_id text not null,
+      channel text not null,
+      status text not null default 'sent',
+      payload jsonb not null default '{}',
+      response text,
+      sent_at timestamptz not null default now()
+    )`);
+    await p.query(`create index if not exists webhook_log_user_idx on webhook_log (user_id, sent_at)`);
+  },
+];
+
+async function runMigrations(pool) {
+  const current = await getDbVersion(pool);
+  for (let i = current + 1; i <= MIGRATIONS.length; i++) {
+    console.log(`[FB-POSTER] Applying migration v${i}...`);
+    await MIGRATIONS[i - 1](pool);
+    await setDbVersion(pool, i);
+    console.log(`[FB-POSTER] Migration v${i} applied.`);
+  }
+}
+
+async function init() {
+  await ensureDatabase();
+  autoBackup();
+  await runMigrations(pool);
 }
 
 module.exports = { pool, init };

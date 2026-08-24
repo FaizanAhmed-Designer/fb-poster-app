@@ -1,23 +1,52 @@
-const { execFile } = require('child_process');
+const { pool } = require('./localdb.cjs');
 
-const SCRIPT = (title, message) => `
-Add-Type -AssemblyName System.Windows.Forms;
-$n = New-Object System.Windows.Forms.NotifyIcon;
-$n.Icon = [System.Drawing.SystemIcons]::Information;
-$n.Visible = $true;
-$n.BalloonTipTitle = '${title}';
-$n.BalloonTipText = '${message}';
-$n.ShowBalloonTip(8000);
-Start-Sleep -Seconds 10;
-$n.Dispose()`;
+const LOCAL_USER = 'local-user';
 
-function notify(title, message) {
-  const safe = s => String(s).replace(/'/g, "''").slice(0, 220);
-  const cmd = SCRIPT(safe(title), safe(message));
-  const encoded = Buffer.from(cmd, 'utf16le').toString('base64');
-  execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], { windowsHide: true }, err => {
-    if (err) console.error('[NOTIFY] failed:', err.message);
-  });
+async function sendWebhook(channel, url, body) {
+  if (!url) return;
+  const payload = JSON.stringify(body);
+  try {
+    if (channel === 'email') {
+      await pool.query(`insert into webhook_log (user_id, channel, status, payload, response) values ($1,$2,'sent',$3,$4)`, [LOCAL_USER, channel, body, 'mailto link prepared']);
+      return;
+    }
+    const https = require('https');
+    const urlObj = new URL(url);
+    const options = { hostname: urlObj.hostname, port: urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80), path: urlObj.pathname + urlObj.search, method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } };
+    const result = await new Promise((resolve, reject) => {
+      const req = https.request(options, (res) => {
+        let data = '';
+        res.on('data', chunk => data += chunk);
+        res.on('end', () => resolve({ status: res.statusCode, body: data }));
+      });
+      req.on('error', reject);
+      req.write(payload);
+      req.end();
+    });
+    await pool.query(`insert into webhook_log (user_id, channel, status, payload, response) values ($1,$2,'sent',$3,$4)`, [LOCAL_USER, channel, body, `HTTP ${result.status}`]);
+  } catch (e) {
+    try {
+      await pool.query(`insert into webhook_log (user_id, channel, status, payload, response) values ($1,$2,'failed',$3,$4)`, [LOCAL_USER, channel, body, String(e.message).slice(0, 500)]);
+    } catch {}
+  }
 }
 
-module.exports = { notify };
+async function notifyChannels(title, message) {
+  try {
+    const { rows } = await pool.query('select * from notification_settings where user_id = $1', [LOCAL_USER]);
+    const s = rows[0];
+    if (!s) return;
+    const text = `${title}: ${message}`;
+    if (s.discord_webhook) sendWebhook('discord', s.discord_webhook, { text });
+    if (s.slack_webhook) sendWebhook('slack', s.slack_webhook, { text });
+    if (s.telegram_bot_token && s.telegram_chat_id) {
+      const tgUrl = `https://api.telegram.org/bot${s.telegram_bot_token}/sendMessage`;
+      sendWebhook('telegram', tgUrl, { chat_id: s.telegram_chat_id, text });
+    }
+    if (s.email_address) {
+      sendWebhook('email', `mailto:${s.email_address}`, { text });
+    }
+  } catch (e) { console.error('[NOTIFY] channel notify failed', e.message); }
+}
+
+module.exports = { notifyChannels, sendWebhook };

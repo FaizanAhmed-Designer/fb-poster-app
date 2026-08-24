@@ -1,116 +1,593 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+const state = { accounts: [], pages: [], currentPageId: null, connected: false, expanded: {} };
+
 async function api(url, opts = {}) {
   const res = await fetch(url, {
     ...opts,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(opts.headers || {})
-    }
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
   return body;
 }
 
-refreshFBStatus();
-refreshQueue();
-refreshPreview();
-loadSettings();
-refreshLimits();
+function showToast(msg, type = 'info') {
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  $('toasts').appendChild(el);
+  setTimeout(() => { el.classList.add('removing'); setTimeout(() => el.remove(), 300); }, 4000);
+}
 
-let lastQueueSig = '';
+function setLoading(btn, loading) { if (btn) { btn.classList.toggle('loading', loading); btn.disabled = loading; } }
 
-// ---------- Daily limit ----------
+// ---------- Modal focus management (accessibility) ----------
+// Traps Tab focus inside an open modal and restores focus to the element that
+// opened it on close, so keyboard and screen-reader users are never stranded.
+const modalReturnFocus = new WeakMap();
+function trapFocus(overlay) {
+  const dialog = overlay.querySelector('.modal') || overlay;
+  modalReturnFocus.set(overlay, document.activeElement);
+  const focusables = () => [...dialog.querySelectorAll('button, [href], input, select, textarea, video[controls], [tabindex]:not([tabindex="-1"])')].filter(el => !el.disabled && el.offsetParent !== null);
+  const first = focusables()[0];
+  if (first) first.focus();
+  overlay._trapHandler = e => {
+    if (e.key !== 'Tab') return;
+    const items = focusables();
+    if (!items.length) return;
+    const firstEl = items[0], lastEl = items[items.length - 1];
+    if (e.shiftKey && document.activeElement === firstEl) { e.preventDefault(); lastEl.focus(); }
+    else if (!e.shiftKey && document.activeElement === lastEl) { e.preventDefault(); firstEl.focus(); }
+  };
+  overlay.addEventListener('keydown', overlay._trapHandler);
+}
+function releaseFocus(overlay) {
+  if (overlay._trapHandler) { overlay.removeEventListener('keydown', overlay._trapHandler); overlay._trapHandler = null; }
+  const prev = modalReturnFocus.get(overlay);
+  if (prev && typeof prev.focus === 'function') prev.focus();
+  modalReturnFocus.delete(overlay);
+}
+
+function openVideoModal(src, title) {
+  $('modalTitle').textContent = title || 'Video Preview';
+  $('modalVideo').src = src;
+  $('videoModal').classList.add('open');
+  trapFocus($('videoModal'));
+  $('modalVideo').play().catch(() => {});
+}
+function closeVideoModal() { if (!$('videoModal').classList.contains('open')) return; $('videoModal').classList.remove('open'); $('modalVideo').pause(); $('modalVideo').src = ''; releaseFocus($('videoModal')); }
+function closeVerifyModal() { if (!$('verifyModal').classList.contains('open')) return; $('verifyModal').classList.remove('open'); releaseFocus($('verifyModal')); }
+$('modalClose').onclick = closeVideoModal;
+$('videoModal').onclick = e => { if (e.target === $('videoModal')) closeVideoModal(); };
+$('verifyClose').onclick = closeVerifyModal;
+$('verifyModal').onclick = e => { if (e.target === $('verifyModal')) closeVerifyModal(); };
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeVideoModal(); closeVerifyModal(); } });
+
+function showHome() { $('homeView').classList.remove('hidden'); $('pageView').classList.add('hidden'); }
+function showPage(page) {
+  $('homeView').classList.add('hidden');
+  $('pageView').classList.remove('hidden');
+  $('pageTitle').textContent = page.name;
+  $('pageAvatar').textContent = (page.name || '?').charAt(0).toUpperCase();
+  $('folderPageName').textContent = page.name;
+}
+function currentPage() { return state.pages.find(p => p.id === state.currentPageId) || null; }
+
+function renderSidebar() {
+  const nav = $('pageNav');
+  if (!state.accounts.length) { nav.innerHTML = '<div class="sidebar-empty">No accounts yet.<br>Add an account to start.</div>'; return; }
+  nav.innerHTML = state.accounts.map(acc => {
+    const open = state.expanded[acc.id] !== false;
+    const pagesHtml = acc.pages.map(p => `
+      <button class="page-item ${p.id === state.currentPageId ? 'active' : ''}" data-page="${esc(p.id)}">
+        <span class="p-avatar">${esc((p.name || '?').charAt(0).toUpperCase())}</span>
+        <span class="p-name">${esc(p.name)}</span>
+        <span class="p-count" data-count="${esc(p.id)}">0</span>
+      </button>`).join('') || `<div class="acc-empty">${acc.hasToken ? 'No pages on this token' : 'No token — connect one'}</div>`;
+    return `
+      <div class="acc-group ${open ? 'open' : ''}" data-acc="${esc(acc.id)}">
+        <div class="acc-head" data-acc-toggle="${esc(acc.id)}">
+          <span class="acc-caret">${open ? '▾' : '▸'}</span>
+          <span class="acc-name">${esc(acc.name)}</span>
+          <span class="acc-badge ${acc.hasToken ? 'ok' : 'warn'}">${acc.hasToken ? acc.pages.length + 'p' : 'no token'}</span>
+        </div>
+        <div class="acc-pages" style="display:${open ? 'block' : 'none'}">${pagesHtml}</div>
+      </div>`;
+  }).join('');
+  nav.querySelectorAll('[data-acc-toggle]').forEach(el => {
+    el.onclick = () => { const id = el.dataset.accToggle; state.expanded[id] = state.expanded[id] === false; renderSidebar(); refreshPageCounts(); };
+  });
+  nav.querySelectorAll('.page-item').forEach(btn => { btn.onclick = () => switchPage(btn.dataset.page); });
+}
+
+async function refreshPageCounts() {
+  for (const p of state.pages) {
+    try {
+      const { rows } = await api(`/api/queue?pageId=${encodeURIComponent(p.id)}`);
+      const pending = rows.filter(r => r.status === 'queued' || r.status === 'processing').length;
+      const el = document.querySelector(`[data-count="${CSS.escape(p.id)}"]`);
+      if (el) el.textContent = pending;
+    } catch {}
+  }
+}
+
+function accountOfPage(pageId) {
+  return state.accounts.find(a => a.pages.some(p => p.id === pageId)) || null;
+}
+
+function savePageId(pageId) {
+  try { localStorage.setItem('fbposter.currentPageId', pageId); } catch {}
+}
+function loadSavedPageId() {
+  try { return localStorage.getItem('fbposter.currentPageId') || null; } catch { return null; }
+}
+
+function switchPage(pageId) {
+  if (state.currentPageId === pageId) return;
+  if (!guardUnsavedSettings()) return;
+  state.currentPageId = pageId;
+  savePageId(pageId);
+  const page = currentPage();
+  if (!page) return;
+  showPage(page);
+  renderSidebar();
+  lastQueueSig = '';
+  allRows = [];
+  $('queueList').innerHTML = '';
+  loadSettings();
+  refreshQueue();
+  refreshPreview();
+  refreshLimits();
+  refreshPhase2();
+}
+
+async function boot() {
+  try {
+    const { accounts } = await api('/api/accounts');
+    state.accounts = accounts || [];
+    state.pages = state.accounts.flatMap(a => a.pages);
+    state.connected = state.pages.length > 0;
+    const totalTokens = state.accounts.filter(a => a.hasToken).length;
+    $('statusDot').className = 'status-dot ' + (state.connected ? 'connected' : 'disconnected');
+    $('statusText').textContent = state.accounts.length
+      ? `${state.accounts.length} account(s) · ${state.pages.length} page(s)`
+      : 'No accounts';
+    renderSidebar();
+    renderAccountsList();
+    if (state.pages.length) {
+      let target = null;
+      try {
+        const saved = loadSavedPageId();
+        const savedExists = saved && state.pages.find(p => p.id === saved);
+        const currentExists = state.currentPageId && state.pages.find(p => p.id === state.currentPageId);
+        target = (currentExists && state.currentPageId) || (savedExists && saved) || state.pages[0].id;
+      } catch { target = state.pages[0].id; }
+      switchPage(target);
+    } else { state.currentPageId = null; showHome(); }
+    refreshPageCounts();
+  } catch (e) { showToast(e.message, 'error'); showHome(); }
+}
+boot();
+
+// ---------- License / server-mode (auth + credits) ----------
+const licenseState = { serverMode: false, loggedIn: false, email: '', credits: 0, authTab: 'login' };
+
+function updateLicenseBadge() {
+  const badge = $('licenseBadge');
+  if (!badge) return;
+  if (!licenseState.serverMode) { badge.classList.add('hidden'); return; }
+  badge.classList.remove('hidden');
+  $('creditsChip').textContent = `⚡ ${licenseState.credits} credits`;
+  $('licenseEmail').textContent = licenseState.loggedIn ? licenseState.email : '';
+  $('licenseAuthBtn').textContent = licenseState.loggedIn ? 'Account' : 'Login';
+}
+
+async function refreshLicense() {
+  try {
+    const s = await api('/api/license/status');
+    licenseState.serverMode = !!s.serverMode;
+    licenseState.loggedIn = !!s.loggedIn;
+    licenseState.email = s.email || '';
+    licenseState.credits = s.credits || 0;
+    if (licenseState.serverMode && licenseState.loggedIn) {
+      try { const m = await api('/api/license/me'); licenseState.credits = m.credits; licenseState.email = m.email; } catch { /* offline server */ }
+    }
+    updateLicenseBadge();
+  } catch { /* endpoint absent = old build */ }
+}
+
+function setLicenseAuthTab(tab) {
+  licenseState.authTab = tab;
+  $('tabLoginBtn').className = tab === 'login' ? 'primary' : 'ghost';
+  $('tabSignupBtn').className = tab === 'signup' ? 'primary' : 'ghost';
+  $('licenseSubmitBtn').querySelector('.btn-text').textContent = tab === 'login' ? 'Login' : 'Create account';
+  $('licenseModalTitle').textContent = tab === 'login' ? 'Sign in' : 'Create account';
+}
+
+function renderLicenseModal() {
+  const authPane = $('licenseAuthPane');
+  const acctPane = $('licenseAccountPane');
+  if (licenseState.loggedIn) {
+    authPane.classList.add('hidden');
+    acctPane.classList.remove('hidden');
+    $('licenseModalTitle').textContent = 'Your account';
+    $('licenseAccountEmail').textContent = licenseState.email;
+    $('licenseAccountCredits').textContent = licenseState.credits;
+  } else {
+    authPane.classList.remove('hidden');
+    acctPane.classList.add('hidden');
+    setLicenseAuthTab(licenseState.authTab);
+  }
+}
+
+function openLicenseModal() { renderLicenseModal(); $('licenseModal').classList.add('open'); trapFocus($('licenseModal')); }
+function closeLicenseModal() { if (!$('licenseModal').classList.contains('open')) return; $('licenseModal').classList.remove('open'); releaseFocus($('licenseModal')); }
+
+if ($('licenseAuthBtn')) {
+  $('licenseAuthBtn').onclick = openLicenseModal;
+  $('creditsChip').onclick = () => { openLicenseModal(); };
+  $('licenseModalClose').onclick = closeLicenseModal;
+  $('licenseModal').onclick = e => { if (e.target === $('licenseModal')) closeLicenseModal(); };
+  $('tabLoginBtn').onclick = () => setLicenseAuthTab('login');
+  $('tabSignupBtn').onclick = () => setLicenseAuthTab('signup');
+
+  $('licenseSubmitBtn').onclick = async () => {
+    const email = $('licenseEmailInput').value.trim();
+    const password = $('licensePassInput').value;
+    if (!email || !password) return showToast('Email and password required', 'error');
+    const btn = $('licenseSubmitBtn');
+    setLoading(btn, true);
+    try {
+      const path = licenseState.authTab === 'signup' ? '/api/license/signup' : '/api/license/login';
+      const r = await api(path, { method: 'POST', body: JSON.stringify({ email, password }) });
+      licenseState.loggedIn = true; licenseState.email = r.email; licenseState.credits = r.credits;
+      $('licensePassInput').value = '';
+      updateLicenseBadge(); renderLicenseModal();
+      showToast(licenseState.authTab === 'signup' ? 'Account created' : 'Logged in', 'success');
+    } catch (e) { showToast(e.message, 'error'); }
+    finally { setLoading(btn, false); }
+  };
+
+  $('licenseLogoutBtn').onclick = async () => {
+    try { await api('/api/license/logout', { method: 'POST' }); } catch { /* ignore */ }
+    licenseState.loggedIn = false; licenseState.email = ''; licenseState.credits = 0;
+    updateLicenseBadge(); renderLicenseModal();
+    showToast('Logged out', 'info');
+  };
+
+  $('licenseConnectBtn').onclick = async () => {
+    const token = $('licenseTokenInput').value.trim();
+    if (!token) return showToast('Paste a token first', 'error');
+    const btn = $('licenseConnectBtn');
+    setLoading(btn, true);
+    try {
+      const r = await api('/api/license/connect', { method: 'POST', body: JSON.stringify({ token }) });
+      $('licenseTokenInput').value = '';
+      const pages = r.pages || [];
+      $('licenseServerPages').textContent = pages.length
+        ? `Connected pages: ${pages.map(p => p.name || p.id).join(', ')}`
+        : 'Token connected (no pages found)';
+      showToast(`Connected ${pages.length} page(s) to server`, 'success');
+    } catch (e) { showToast(e.message, 'error'); }
+    finally { setLoading(btn, false); }
+  };
+
+  document.querySelectorAll('.buyPack').forEach(b => {
+    b.onclick = async () => {
+      try {
+        const r = await api('/api/license/checkout', { method: 'POST', body: JSON.stringify({ priceId: b.dataset.price }) });
+        if (r.url) window.open(r.url, '_blank');
+        else showToast('Checkout unavailable — Stripe not configured', 'error');
+      } catch (e) { showToast(e.message, 'error'); }
+    };
+  });
+
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLicenseModal(); });
+  refreshLicense();
+}
+
+
+function renderAccountsList() {
+  const box = $('accountsList');
+  if (!box) return;
+  if (!state.accounts.length) { box.innerHTML = '<div class="sidebar-empty" style="padding:16px;">No accounts yet — create your first one below.</div>'; return; }
+  box.innerHTML = state.accounts.map(acc => `
+    <div class="account-card" data-acc="${esc(acc.id)}">
+      <div class="account-card-top">
+        <div>
+          <div class="account-card-name">${esc(acc.name)}</div>
+          <div class="account-card-sub">${acc.hasToken ? `${acc.pages.length} page(s) connected` : 'No token connected yet'}</div>
+        </div>
+        <div class="account-card-actions">
+          <button class="ghost small" data-rename="${esc(acc.id)}">Rename</button>
+          <button class="ghost small danger" data-delacc="${esc(acc.id)}">Delete</button>
+        </div>
+      </div>
+      <div class="account-card-connect">
+        <input type="password" class="acc-token" data-token="${esc(acc.id)}" placeholder="EAAG... paste this account's token" autocomplete="off">
+        <button class="primary small" data-connect="${esc(acc.id)}"><span class="spinner"></span><span class="btn-text">${acc.hasToken ? 'Refresh' : 'Connect'}</span></button>
+        ${acc.hasToken ? `<button class="ghost small" data-disconnect="${esc(acc.id)}">Disconnect</button>` : ''}
+      </div>
+      ${acc.pages.length ? `<div class="account-card-pages">${acc.pages.map(p => `<span class="pg-chip">${esc(p.name)}</span>`).join('')}</div>` : ''}
+    </div>`).join('');
+
+  box.querySelectorAll('[data-connect]').forEach(b => b.onclick = () => connectAccount(b.dataset.connect, box.querySelector(`[data-token="${CSS.escape(b.dataset.connect)}"]`), b));
+  box.querySelectorAll('[data-disconnect]').forEach(b => b.onclick = () => disconnectAccount(b.dataset.disconnect));
+  box.querySelectorAll('[data-rename]').forEach(b => b.onclick = () => renameAccount(b.dataset.rename));
+  box.querySelectorAll('[data-delacc]').forEach(b => b.onclick = () => deleteAccount(b.dataset.delacc));
+}
+
+async function connectAccount(accId, input, btn) {
+  const token = (input?.value || '').trim();
+  if (!token) { showToast('Paste the token first', 'warning'); input?.focus(); return; }
+  setLoading(btn, true);
+  try {
+    const r = await api(`/api/accounts/${accId}/connect`, { method: 'POST', body: JSON.stringify({ token }) });
+    if (input) input.value = '';
+    showToast(`Connected — ${r.pages.length} page(s)`, 'success');
+    await boot();
+  } catch (e) { showToast(e.message, 'error'); }
+  setLoading(btn, false);
+}
+
+async function disconnectAccount(accId) {
+  if (!confirm('Disconnect this token? The account, its pages, queue and stats stay saved. Reconnect the same token later to sync everything back.')) return;
+  try {
+    await api(`/api/accounts/${accId}/disconnect`, { method: 'POST' });
+    showToast('Token disconnected — data preserved', 'info');
+    await boot();
+  } catch (e) { showToast(e.message, 'error'); }
+}
+
+async function renameAccount(accId) {
+  const acc = state.accounts.find(a => a.id === accId);
+  const name = prompt('Account name:', acc?.name || '');
+  if (!name || !name.trim()) return;
+  try { await api(`/api/accounts/${accId}`, { method: 'PATCH', body: JSON.stringify({ name: name.trim() }) }); await boot(); }
+  catch (e) { showToast(e.message, 'error'); }
+}
+
+async function deleteAccount(accId) {
+  if (!confirm('Delete this account permanently? This removes its token from the app. (Queue rows in the database are kept but pages will disappear until reconnected elsewhere.)')) return;
+  try { await api(`/api/accounts/${accId}`, { method: 'DELETE' }); showToast('Account deleted', 'info'); await boot(); }
+  catch (e) { showToast(e.message, 'error'); }
+}
+
+async function createAccount() {
+  const btn = $('createAccountBtn');
+  const name = $('newAccountName').value.trim();
+  if (!name) { showToast('Enter an account name', 'warning'); $('newAccountName').focus(); return; }
+  setLoading(btn, true);
+  try {
+    await api('/api/accounts', { method: 'POST', body: JSON.stringify({ name }) });
+    $('newAccountName').value = '';
+    showToast('Account created — now connect its token', 'success');
+    await boot();
+  } catch (e) { showToast(e.message, 'error'); }
+  setLoading(btn, false);
+}
+$('createAccountBtn').onclick = createAccount;
+$('addAccountBtn').onclick = () => { showHome(); $('newAccountName').focus(); };
 
 async function refreshLimits() {
+  if (!state.currentPageId) return;
   try {
-    const l = await api('/api/limits');
+    const l = await api(`/api/limits?pageId=${encodeURIComponent(state.currentPageId)}`);
     const chip = $('limitChip');
     chip.className = 'chip' + (l.used >= l.limit ? ' err' : l.used >= l.blockAt ? ' warn' : '');
     chip.textContent = `${l.used}/${l.limit} used (24h)`;
-  } catch { /* ignore */ }
+  } catch {}
 }
 
-// ---------- Facebook ----------
+const PRESETS = {
+  morning: ['08:00', '11:00', '14:00'],
+  afternoon: ['12:00', '15:00', '19:00'],
+  evening: ['17:00', '20:00', '22:00'],
+  spread: ['09:00', '14:00', '21:00'],
+};
 
-async function refreshFBStatus() {
-  try {
-    const s = await api('/api/fb/status');
-    const chip = $('fbStatus');
-    chip.className = 'chip' + (s.connected ? ' ok' : ' warn');
-    chip.textContent = s.connected ? `Connected ✓ · ${esc(s.page?.name)}` : 'Not connected — paste token';
-    $('fbConnect').classList.toggle('hidden', s.connected);
-    $('fbDisconnect').classList.toggle('hidden', !s.connected);
-    const sel = $('fbPages');
-    sel.innerHTML = '<option value="">—</option>' + (s.pages || []).map(p =>
-      `<option value="${esc(p.id)}" ${p.id === s.page?.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
-    const exp = $('fbExpiry');
-    if (s.tokenExpiresAt) {
-      const days = Math.round((new Date(s.tokenExpiresAt) - new Date()) / 86400000);
-      exp.className = 'chip' + (days < 7 ? ' err' : days < 14 ? ' warn' : ' ok');
-      exp.textContent = `Token expires ~${new Date(s.tokenExpiresAt).toLocaleDateString()} (${days}d)`;
-    } else exp.textContent = '';
-  } catch (e) { $('fbStatus').className = 'chip err'; $('fbStatus').textContent = e.message; }
+document.querySelectorAll('[data-preset]').forEach(btn => {
+  btn.onclick = () => { renderPatternInputs(PRESETS[btn.dataset.preset]); markSettingsDirty(); showToast(`Preset applied: ${PRESETS[btn.dataset.preset].join(', ')}`, 'info'); };
+});
+
+let settingsDirty = false;
+function markSettingsDirty() { settingsDirty = true; }
+
+function guardUnsavedSettings() {
+  if (!settingsDirty) return true;
+  const stay = confirm('This page has unsaved settings.\n\nOK = Stay here and click "Save Settings" first\nCancel = Discard changes and open the other page');
+  if (stay) return false;
+  settingsDirty = false;
+  return true;
 }
 
-$('fbConnect').onclick = async () => {
-  console.log('[FB] Connect clicked, token length:', $('fbToken').value.trim().length);
-  const btn = $('fbConnect');
-  const token = $('fbToken').value.trim();
-  if (!token) {
-    $('fbStatus').className = 'chip err';
-    $('fbStatus').textContent = 'Paste your Facebook token first';
-    $('fbToken').focus();
-    return;
+function tzOffsetMs(utcMs, tz) {
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, hour12: false,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  });
+  const map = {};
+  for (const p of dtf.formatToParts(new Date(utcMs))) map[p.type] = p.value;
+  let hour = +map.hour; if (hour === 24) hour = 0;
+  const asUTC = Date.UTC(+map.year, +map.month - 1, +map.day, hour, +map.minute, +map.second);
+  return asUTC - utcMs;
+}
+
+function convertToPkt(hhmm, sourceTz) {
+  const [h, m] = hhmm.split(':').map(Number);
+  const now = new Date();
+  const base = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), h, m);
+  const utc = base - tzOffsetMs(base, sourceTz);
+  const pktMs = utc + tzOffsetMs(utc, 'Asia/Karachi');
+  const pkt = new Date(pktMs);
+  const hh = String(pkt.getUTCHours()).padStart(2, '0');
+  const mm = String(pkt.getUTCMinutes()).padStart(2, '0');
+  const dayDiff = Math.floor(pktMs / 86400000) - Math.floor(base / 86400000);
+  const tag = dayDiff > 0 ? ' (next day)' : dayDiff < 0 ? ' (prev day)' : '';
+  return `${hh}:${mm}${tag}`;
+}
+
+function to12h(hhmm) {
+  const [h, m] = hhmm.split(':').map(Number);
+  const ampm = h >= 12 ? 'PM' : 'AM';
+  let hr = h % 12; if (hr === 0) hr = 12;
+  return `${hr}:${String(m).padStart(2, '0')} ${ampm}`;
+}
+
+function pktTo12h(pkt) {
+  const [time, ...rest] = pkt.split(' ');
+  const tag = rest.join(' ');
+  return `${to12h(time)}${tag ? ' ' + tag : ''}`;
+}
+
+function updatePktHint() {
+  const el = $('pktHint');
+  if (!el) return;
+  const tz = $('timezone') ? $('timezone').value : 'Europe/London';
+  const tzLabel = ($('timezone') && $('timezone').selectedOptions[0])
+    ? $('timezone').selectedOptions[0].textContent.split('—')[0].trim()
+    : 'Local';
+  const times = [...document.querySelectorAll('.pattern-time')].map(x => x.value).filter(Boolean);
+  if (!times.length) { el.innerHTML = ''; return; }
+  const rows = times.map((t, i) =>
+    `Post ${i + 1}:  ${to12h(t)} (${tzLabel})  →  ${pktTo12h(convertToPkt(t, tz))} in Pakistan`
+  );
+  el.innerHTML = `<strong>When it's posting time, in Pakistan it will be:</strong><br>${rows.join('<br>')}`;
+}
+
+function runScheduleAutoCheck() {
+  const warnings = [];
+  if ($('weeklyEnabled').checked) {
+    const wp = collectWeeklyPattern();
+    if (!wp) warnings.push('Weekly planner is on but no day has a time set.');
+  } else {
+    const times = [...document.querySelectorAll('.pattern-time')].map(x => x.value).filter(Boolean);
+    if (!times.length) warnings.push('No posting time is set.');
+    if (new Set(times).size !== times.length) warnings.push('Two or more posts have the exact same time (duplicate time).');
+    const gapMin = (Number($('minGap').value) || 0) * 60;
+    const sorted = [...times].sort();
+    for (let i = 1; i < sorted.length; i++) {
+      const [h1, m1] = sorted[i - 1].split(':').map(Number);
+      const [h2, m2] = sorted[i].split(':').map(Number);
+      if ((h2 * 60 + m2) - (h1 * 60 + m1) < gapMin) {
+        warnings.push(`${sorted[i - 1]} and ${sorted[i]} do not have the full gap (${Number($('minGap').value) || 0}h) between them.`);
+      }
+    }
+    const reels = Number($('reelsPerDay').value);
+    if (times.length < reels) warnings.push(`Reels per day is set to ${reels} but only ${times.length} time(s) were provided.`);
   }
-  btn.disabled = true;
-  btn.textContent = 'Connecting...';
-  try {
-    const r = await api('/api/fb/connect', { method: 'POST', body: JSON.stringify({ token }) });
-    console.log('[FB] Connect response:', r);
-    $('fbToken').value = '';
-    $('fbStatus').className = 'chip ok';
-    $('fbStatus').textContent = `Connected ✓ · ${r.page.name}`;
-    refreshFBStatus();
-  } catch (e) {
-    console.error('[FB] Connect error:', e);
-    $('fbStatus').className = 'chip err';
-    $('fbStatus').textContent = e.message;
-  }
-  btn.disabled = false;
-  btn.textContent = 'Connect Facebook';
-};
-
-$('fbDisconnect').onclick = async () => {
-  $('fbDisconnect').disabled = true;
-  try {
-    await api('/api/fb/disconnect', { method: 'POST' });
-    $('fbToken').value = '';
-    refreshFBStatus();
-  } catch (e) { $('fbStatus').className = 'chip err'; $('fbStatus').textContent = e.message; }
-  $('fbDisconnect').disabled = false;
-};
-
-$('fbPages').onchange = async () => {
-  try { await api('/api/fb/select', { method: 'POST', body: JSON.stringify({ pageId: $('fbPages').value }) }); refreshFBStatus(); }
-  catch (e) { $('fbStatus').className = 'chip err'; $('fbStatus').textContent = e.message; }
-};
-
-// ---------- Settings ----------
+  return warnings;
+}
 
 async function loadSettings() {
+  if (!state.currentPageId) return;
   try {
-    const s = await api('/api/settings');
+    const s = await api(`/api/settings?pageId=${encodeURIComponent(state.currentPageId)}`);
     $('reelsPerDay').value = s.reels_per_day;
+    if ($('timezone')) $('timezone').value = s.timezone || 'Europe/London';
     $('minGap').value = s.min_gap_minutes / 60;
-    $('jitterMin').value = s.jitter_min;
-    $('jitterMax').value = s.jitter_max;
+    if ($('jitterMin')) $('jitterMin').value = s.jitter_min;
+    if ($('jitterMax')) $('jitterMax').value = s.jitter_max;
+    updatePktHint();
     $('autoSchedule').checked = s.auto_schedule;
     renderPatternInputs(s.pattern);
+    $('weeklyEnabled').checked = !!s.weekly_enabled;
+    renderWeeklyInputs(s.weekly_pattern);
+    toggleWeeklyBox();
+    $('aiEnabled').checked = s.ai_enabled;
+    $('aiModel').value = s.ai_model;
+    if ($('aiPrompt')) $('aiPrompt').value = s.ai_prompt || '';
+    $('deleteAfterPost').checked = s.delete_after_post;
+    if ($('syncFolder')) $('syncFolder').value = s.sync_folder || '';
+    $('aiApiKey').value = '';
+    $('aiApiKey').placeholder = s.ai_api_key_set ? `Saved: ${s.ai_api_key}` : 'gsk_... (get free at console.groq.com)';
+    const st = $('aiKeyStatus');
+    st.className = 'chip ' + (s.ai_api_key_set ? 'ok' : 'warn');
+    st.textContent = s.ai_api_key_set ? 'API key saved ✓' : 'No API key yet';
   } catch (e) { $('settingsMsg').className = 'chip err'; $('settingsMsg').textContent = e.message; }
 }
+
+function collectSettings() {
+  const pattern = [...document.querySelectorAll('.pattern-time')].map(x => x.value).filter(Boolean);
+  return {
+    pageId: state.currentPageId,
+    reels_per_day: Number($('reelsPerDay').value),
+    timezone: $('timezone') ? $('timezone').value : 'Europe/London',
+    min_gap_minutes: Number($('minGap').value) * 60,
+    jitter_min: $('jitterMin') ? Number($('jitterMin').value) : 0,
+    jitter_max: $('jitterMax') ? Number($('jitterMax').value) : 0,
+    pattern,
+    auto_schedule: $('autoSchedule').checked,
+    ai_enabled: $('aiEnabled').checked,
+    ai_model: $('aiModel').value,
+    ai_api_key: $('aiApiKey').value.trim(),
+    ai_prompt: $('aiPrompt') ? $('aiPrompt').value.trim() : '',
+    delete_after_post: $('deleteAfterPost').checked,
+    weekly_enabled: $('weeklyEnabled').checked,
+    weekly_pattern: collectWeeklyPattern(),
+    sync_folder: $('syncFolder') ? $('syncFolder').value.trim() : '',
+  };
+}
+
+const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+function renderWeeklyInputs(weekly) {
+  const box = $('weeklyBox');
+  box.innerHTML = '';
+  const max = Number($('reelsPerDay').value) || 3;
+  for (let d = 0; d < 7; d++) {
+    const times = (weekly && Array.isArray(weekly[d])) ? weekly[d] : [];
+    const row = document.createElement('div');
+    row.className = 'weekly-row';
+    row.dataset.dow = d;
+    const name = document.createElement('div');
+    name.className = 'weekly-day';
+    name.textContent = DAY_NAMES[d].slice(0, 3);
+    row.appendChild(name);
+    const inputs = document.createElement('div');
+    inputs.className = 'weekly-times';
+    for (let i = 0; i < max; i++) {
+      const inp = document.createElement('input');
+      inp.type = 'time';
+      inp.className = 'weekly-time';
+      if (times[i]) inp.value = times[i];
+      inp.disabled = !$('weeklyEnabled').checked;
+      inp.onchange = markSettingsDirty;
+      inputs.appendChild(inp);
+    }
+    row.appendChild(inputs);
+    box.appendChild(row);
+  }
+}
+
+function collectWeeklyPattern() {
+  const out = {};
+  let any = false;
+  document.querySelectorAll('#weeklyBox .weekly-row').forEach(row => {
+    const dow = row.dataset.dow;
+    const times = [...row.querySelectorAll('.weekly-time')].map(x => x.value).filter(Boolean);
+    out[dow] = times;
+    if (times.length) any = true;
+  });
+  return any ? out : null;
+}
+
+function toggleWeeklyBox() {
+  const on = $('weeklyEnabled').checked;
+  $('weeklyBox').style.display = on ? 'grid' : 'none';
+  $('patternBox').style.opacity = on ? '0.4' : '1';
+  $('patternBox').style.pointerEvents = on ? 'none' : 'auto';
+  $('weeklyBox').style.opacity = on ? '1' : '0.4';
+  $('weeklyBox').style.pointerEvents = on ? 'auto' : 'none';
+  [...document.querySelectorAll('.pattern-time')].forEach(i => { i.disabled = on; });
+  [...document.querySelectorAll('.weekly-time')].forEach(i => { i.disabled = !on; });
+  document.querySelectorAll('[data-preset]').forEach(b => { b.disabled = on; b.style.opacity = on ? '0.4' : '1'; });
+  const lp = $('learnPattern'); if (lp) { lp.disabled = on; lp.style.opacity = on ? '0.4' : '1'; }
+}
+$('weeklyEnabled').onchange = () => { toggleWeeklyBox(); markSettingsDirty(); };
 
 function renderPatternInputs(pattern) {
   const n = Number($('reelsPerDay').value);
@@ -123,65 +600,169 @@ function renderPatternInputs(pattern) {
     inp.type = 'time';
     inp.value = pattern?.[i] || '12:00';
     inp.className = 'pattern-time';
+    inp.onchange = () => { updatePktHint(); markSettingsDirty(); };
     l.appendChild(inp);
     box.appendChild(l);
   }
+  if ($('weeklyEnabled') && $('weeklyEnabled').checked) {
+    [...document.querySelectorAll('.pattern-time')].forEach(i => { i.disabled = true; });
+  }
+  updatePktHint();
 }
-$('reelsPerDay').onchange = () => renderPatternInputs([...document.querySelectorAll('.pattern-time')].map(x => x.value));
+$('reelsPerDay').onchange = () => {
+  renderPatternInputs([...document.querySelectorAll('.pattern-time')].map(x => x.value));
+  renderWeeklyInputs(collectWeeklyPattern());
+  markSettingsDirty();
+};
+if ($('timezone')) $('timezone').onchange = () => { updatePktHint(); markSettingsDirty(); };
+if ($('minGap')) $('minGap').onchange = markSettingsDirty;
+if ($('autoSchedule')) $('autoSchedule').onchange = markSettingsDirty;
+['aiEnabled', 'aiModel', 'aiPrompt', 'deleteAfterPost', 'syncFolder'].forEach(id => {
+  const el = $(id);
+  if (el) el.addEventListener('change', markSettingsDirty);
+});
 
 $('learnPattern').onclick = async () => {
   try {
-    const { rows } = await api('/api/queue');
-    const posted = rows.filter(r => r.status === 'posted' && r.posted_at)
-      .map(r => new Date(r.posted_at))
-      .sort((a, b) => a - b);
-    if (!posted.length) throw new Error('No posted videos yet — post something first to learn a pattern');
+    const { rows } = await api(`/api/queue?pageId=${encodeURIComponent(state.currentPageId)}`);
+    const posted = rows.filter(r => r.status === 'posted' && r.posted_at).map(r => new Date(r.posted_at)).sort((a, b) => a - b);
+    if (!posted.length) throw new Error('No posted videos yet on this page');
     const pattern = [...new Set(posted.map(d => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`))].slice(0, 4);
     renderPatternInputs(pattern);
     $('settingsMsg').className = 'chip ok';
     $('settingsMsg').textContent = `Pattern learned: ${pattern.join(', ')}`;
-  } catch (e) { $('settingsMsg').className = 'chip err'; $('settingsMsg').textContent = e.message; }
+    showToast('Pattern learned from your posts', 'success');
+  } catch (e) {
+    $('settingsMsg').className = 'chip err';
+    $('settingsMsg').textContent = e.message;
+    showToast(e.message, 'error');
+  }
 };
 
 $('saveSettings').onclick = async () => {
+  const btn = $('saveSettings');
+  const warnings = runScheduleAutoCheck();
+  if (warnings.length) {
+    const proceed = confirm('Auto-check found these issues:\n\n• ' + warnings.join('\n• ') + '\n\nOK = Save anyway\nCancel = Fix them first');
+    if (!proceed) return;
+  }
+  setLoading(btn, true);
   try {
-    const pattern = [...document.querySelectorAll('.pattern-time')].map(x => x.value).filter(Boolean);
-    await api('/api/settings', {
-      method: 'POST',
-      body: JSON.stringify({
-        reels_per_day: Number($('reelsPerDay').value),
-        min_gap_minutes: Number($('minGap').value) * 60,
-        jitter_min: Number($('jitterMin').value),
-        jitter_max: Number($('jitterMax').value),
-        pattern,
-        auto_schedule: $('autoSchedule').checked,
-      }),
-    });
+    const r = await api('/api/settings', { method: 'POST', body: JSON.stringify(collectSettings()) });
+    settingsDirty = false;
     $('settingsMsg').className = 'chip ok';
-    $('settingsMsg').textContent = 'Settings saved ✓';
-  } catch (e) { $('settingsMsg').className = 'chip err'; $('settingsMsg').textContent = e.message; }
+    const extra = r && r.scheduledDrafts ? ` — ${r.scheduledDrafts} draft${r.scheduledDrafts > 1 ? 's' : ''} scheduled to these times` : '';
+    $('settingsMsg').textContent = 'Settings saved ✓' + extra;
+    showToast('Settings saved' + extra, 'success');
+    const times = [...document.querySelectorAll('.pattern-time')].map(x => x.value).filter(Boolean);
+    const tz = $('timezone') ? $('timezone').value : 'Europe/London';
+    const pkt = times.map(t => `${t} (UK/USA) → ${convertToPkt(t, tz)} PKT`).join('\n');
+    alert('Settings saved. Please review:\n\n' +
+      `Timezone: ${tz}\nReels/day: ${$('reelsPerDay').value}\nTimes:\n${pkt || '(weekly planner)'}\n\n` +
+      (warnings.length ? 'Note: ' + warnings.join(' | ') : 'No time glitches found.'));
+    refreshPreview();
+    refreshQueue();
+  } catch (e) {
+    $('settingsMsg').className = 'chip err';
+    $('settingsMsg').textContent = e.message;
+    showToast(e.message, 'error');
+  }
+  setLoading(btn, false);
 };
 
-// ---------- Folder load + upload ----------
+$('saveAi').onclick = async () => {
+  const btn = $('saveAi');
+  setLoading(btn, true);
+  try {
+    const payload = collectSettings();
+    await api('/api/settings', { method: 'POST', body: JSON.stringify(payload) });
+    settingsDirty = false;
+    await loadSettings();
+    if ($('aiPrompt')) {
+      $('aiPrompt').value = payload.ai_prompt || '';
+      $('aiPrompt').disabled = false;
+      $('aiPrompt').readOnly = false;
+    }
+    showToast(payload.ai_prompt ? 'AI settings saved — your custom prompt is stored' : 'AI settings saved', 'success');
+  } catch (e) { showToast(e.message, 'error'); }
+  setLoading(btn, false);
+};
 
 $('loadFolder').onclick = async () => {
   const btn = $('loadFolder');
-  btn.disabled = true;
+  const folderPath = $('folderPath').value.trim();
+  if (!folderPath) { showToast('Enter a folder path first', 'warning'); return; }
+  if (!state.currentPageId) { showToast('Select a page first', 'warning'); return; }
+  setLoading(btn, true);
   $('uploadMsg').className = 'chip warn';
   $('uploadMsg').textContent = 'Scanning folder...';
   try {
-    const r = await api('/api/folder/load', { method: 'POST', body: JSON.stringify({ path: $('folderPath').value.trim() }) });
+    const r = await api('/api/folder/load', { method: 'POST', body: JSON.stringify({ path: folderPath, pageId: state.currentPageId }) });
     const parts = [];
     if (r.queued) parts.push(`${r.queued} queued`);
+    if (r.renamed) parts.push(`${r.renamed} renamed`);
     if (r.scheduled) parts.push(`${r.scheduled} auto-scheduled`);
-    if (r.duplicates) parts.push(`${r.duplicates} duplicate (skip)`);
-    if (r.skipped) parts.push(`${r.skipped} non-mp4 (skip)`);
-    if (r.tooBig) parts.push(`${r.tooBig} too large (skip)`);
+    if (r.aiCaptions) parts.push(`${r.aiCaptions} AI captions`);
+    if (r.duplicates) parts.push(`${r.duplicates} duplicate`);
+    if (r.alreadyPosted) parts.push(`${r.alreadyPosted} already posted`);
+    if (r.previouslyDeleted) parts.push(`${r.previouslyDeleted} previously deleted (skipped)`);
+    if (r.skipped) parts.push(`${r.skipped} non-mp4`);
+    if (r.tooBig) parts.push(`${r.tooBig} too large`);
     $('uploadMsg').textContent = parts.join(' · ') || 'Nothing found.';
     $('uploadMsg').className = 'chip ok';
-    refreshQueue();
-  } catch (e) { $('uploadMsg').className = 'chip err'; $('uploadMsg').textContent = e.message; }
-  btn.disabled = false;
+    showToast(`${r.page}: ${parts.join(' · ') || 'Nothing found'}`, r.queued ? 'success' : 'info');
+    refreshQueue(); refreshPreview(); refreshPageCounts();
+  } catch (e) {
+    $('uploadMsg').className = 'chip err';
+    $('uploadMsg').textContent = e.message;
+    showToast(e.message, 'error');
+  }
+  setLoading(btn, false);
+};
+
+$('verifyFolder').onclick = async () => {
+  const btn = $('verifyFolder');
+  const folderPath = $('folderPath').value.trim();
+  if (!folderPath) { showToast('Enter a folder path first', 'warning'); return; }
+  if (!state.currentPageId) { showToast('Select a page first', 'warning'); return; }
+  setLoading(btn, true);
+  try {
+    const r = await api('/api/folder/verify', { method: 'POST', body: JSON.stringify({ path: folderPath, pageId: state.currentPageId }) });
+    const matched = r.videos.filter(v => v.matched).length;
+    const dups = r.videos.filter(v => v.duplicateOnPage).length;
+    const posted = r.videos.filter(v => v.alreadyPosted).length;
+    const deleted = r.videos.filter(v => v.previouslyDeleted).length;
+    const total = r.videos.length;
+    const summary = `
+      <div class="verify-summary">
+        <span class="chip ${r.hasMeta ? 'ok' : 'warn'}">${r.hasMeta ? 'metadata.json ✓' : 'No metadata.json'}</span>
+        <span class="chip ${matched === total ? 'ok' : 'warn'}">${matched}/${total} matched</span>
+        ${dups ? `<span class="chip err">${dups} already on this page</span>` : ''}
+        ${posted ? `<span class="chip err">${posted} already posted</span>` : ''}
+        ${deleted ? `<span class="chip warn">${deleted} previously deleted</span>` : ''}
+        ${r.unmatchedMeta.length ? `<span class="chip err">${r.unmatchedMeta.length} unused keys</span>` : ''}
+      </div>`;
+    const rows = r.videos.map(v => {
+      let status = '<span class="chip err">No match</span>';
+      if (v.alreadyPosted) status = '<span class="chip err">Already posted</span>';
+      else if (v.previouslyDeleted) status = '<span class="chip warn">Previously deleted — will be skipped</span>';
+      else if (v.matched && v.duplicateOnPage) status = `<span class="chip err">Duplicate of ${esc(v.duplicateOnPage)}</span>`;
+      else if (v.matched) status = '<span class="chip ok">Matched ✓</span>';
+      return `<tr>
+        <td><div class="verify-file">${esc(v.file)}</div><div class="verify-rename">→ ${esc(v.willBeRenamedTo)}</div></td>
+        <td>${status}</td>
+        <td class="verify-ctx">${v.matched ? esc(v.context || v.caption || '(empty)') : '—'}</td>
+      </tr>`;
+    }).join('');
+    const unused = r.unmatchedMeta.length
+      ? `<p style="margin-top:12px;font-size:12px;color:var(--red);">⚠️ These metadata keys match no video: ${r.unmatchedMeta.map(esc).join(', ')}</p>` : '';
+    $('verifyBody').innerHTML = `${summary}
+      <table class="verify-table"><thead><tr><th>Video</th><th>Status</th><th>Context/Caption</th></tr></thead><tbody>${rows}</tbody></table>${unused}
+      <p style="margin-top:12px;font-size:12px;color:var(--gray-500);">💡 Keys must match video filenames. Same video can be on different pages, but cannot duplicate within one page.</p>`;
+    $('verifyModal').classList.add('open');
+    trapFocus($('verifyModal'));
+  } catch (e) { showToast(e.message, 'error'); }
+  setLoading(btn, false);
 };
 
 $('fileInput').onchange = () => uploadFiles($('fileInput').files);
@@ -193,168 +774,655 @@ function uploadFiles(fileList) {
   const files = [...fileList];
   const meta = files.find(f => /metadata\.json$/i.test(f.name));
   const vids = files.filter(f => /\.mp4$/i.test(f.name));
-  if (!vids.length) { $('uploadMsg').textContent = 'No .mp4 videos found in folder.'; $('uploadMsg').className = 'chip warn'; return; }
+  if (!vids.length) { $('uploadMsg').textContent = 'No .mp4 videos found.'; $('uploadMsg').className = 'chip warn'; showToast('No .mp4 videos', 'warning'); return; }
+  if (!state.currentPageId) { showToast('Select a page first', 'warning'); return; }
   $('uploadMsg').textContent = `Uploading ${vids.length} videos...`;
   $('uploadMsg').className = 'chip warn';
   const fd = new FormData();
+  fd.append('pageId', state.currentPageId);
   vids.forEach(f => fd.append('files', f, f.name));
   if (meta) fd.append('metadata', meta);
   const xhr = new XMLHttpRequest();
   xhr.open('POST', '/api/upload');
   $('progressWrap').classList.remove('hidden');
-  xhr.upload.onprogress = e => {
-    if (e.lengthComputable) $('progressBar').style.width = `${Math.round((e.loaded / e.total) * 100)}%`;
-  };
+  xhr.upload.onprogress = e => { if (e.lengthComputable) $('progressBar').style.width = `${Math.round((e.loaded / e.total) * 100)}%`; };
   xhr.onload = () => {
     $('progressWrap').classList.add('hidden');
-    const r = JSON.parse(xhr.responseText || '{}');
-    if (xhr.status !== 200) { $('uploadMsg').className = 'chip err'; $('uploadMsg').textContent = r.error || 'Upload failed'; return; }
+    let r = {};
+    try { r = JSON.parse(xhr.responseText || '{}'); }
+    catch { r = { error: `Upload failed (HTTP ${xhr.status})` }; }
+    if (xhr.status !== 200) { $('uploadMsg').className = 'chip err'; $('uploadMsg').textContent = r.error || 'Upload failed'; showToast(r.error || 'Upload failed', 'error'); return; }
     const parts = [];
     if (r.queued) parts.push(`${r.queued} queued`);
-    if (r.scheduled) parts.push(`${r.scheduled} auto-scheduled`);
-    if (r.duplicates?.length) parts.push(`${r.duplicates.length} duplicate (skip)`);
-    $('uploadMsg').textContent = parts.join(' · ') || 'Nothing happened.';
+    if (r.duplicates) parts.push(`${r.duplicates} duplicate`);
+    if (r.skipped) parts.push(`${r.skipped} non-mp4`);
+    $('uploadMsg').textContent = parts.join(' · ') || 'Nothing.';
     $('uploadMsg').className = 'chip ok';
-    refreshQueue();
+    showToast(parts.join(' · ') || 'Done', 'success');
+    refreshQueue(); refreshPageCounts();
   };
-  xhr.onerror = () => { $('progressWrap').classList.add('hidden'); $('uploadMsg').className = 'chip err'; $('uploadMsg').textContent = 'Upload failed'; };
+  xhr.onerror = () => { $('progressWrap').classList.add('hidden'); $('uploadMsg').className = 'chip err'; $('uploadMsg').textContent = 'Upload failed'; showToast('Upload failed', 'error'); };
   xhr.send(fd);
 }
 
-// ---------- Queue ----------
+// ---------- Queue tabs ----------
+
+let currentTab = 'all';
+let allRows = [];
+let lastQueueSig = '';
+let queueFilterStatus = '';
+let queueSearch = '';
+
+document.querySelectorAll('#queueTabs .tab').forEach(tab => {
+  tab.onclick = () => {
+    document.querySelectorAll('#queueTabs .tab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    currentTab = tab.dataset.tab;
+    renderQueueList();
+  };
+});
+
+function filteredRows() {
+  let rows = allRows;
+  if (queueFilterStatus) rows = rows.filter(r => r.status === queueFilterStatus);
+  if (queueSearch) {
+    const s = queueSearch.toLowerCase();
+    rows = rows.filter(r => (r.file_name || '').toLowerCase().includes(s) || (r.caption || '').toLowerCase().includes(s));
+  }
+  if (currentTab === 'queued') rows = rows.filter(r => r.status === 'queued' || r.status === 'processing');
+  else if (currentTab === 'failed') rows = rows.filter(r => r.status === 'failed');
+  else if (currentTab === 'posted') rows = rows.filter(r => r.status === 'posted');
+  return rows;
+}
 
 function rowHtml(r) {
-  const st = { queued: ['Queued', ''], posted: ['Posted ✓', 'ok'], failed: ['Failed', 'err'], duplicate: ['Duplicate', 'warn'], processing: ['Posting...', ''] }[r.status] || [r.status, ''];
+  const st = { queued: ['Queued', ''], posted: ['Posted ✓', 'ok'], failed: ['Failed', 'err'], duplicate: ['Duplicate', 'warn'], processing: ['Posting...', 'info'] }[r.status] || [r.status, ''];
+  const isDraft = r.status === 'queued' && !r.scheduled_for;
+  if (isDraft) { st[0] = 'Draft — not scheduled'; st[1] = 'warn'; }
   if (r.status === 'processing' && r.file_size > 0 && r.upload_offset > 0) {
-    st[0] = `Uploading ${Math.min(99, Math.round((r.upload_offset / r.file_size) * 100))}%…`;
+    st[0] = `Uploading ${Math.min(99, Math.round((r.upload_offset / r.file_size) * 100))}%...`;
   }
   const when = new Date(r.scheduled_for);
-  const local = new Date(when.getTime() - when.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  const local = when.getTime() ? new Date(when.getTime() - when.getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';
   const canDelete = r.status === 'queued' || r.status === 'failed' || r.status === 'duplicate';
-  const postedLink = r.status === 'posted' && r.fb_post_id
-    ? `<a class="chip ok" href="https://www.facebook.com/reel/${esc(r.fb_post_id)}" target="_blank">View post ↗</a>`
-    : '';
-  const resumePct = r.status === 'failed' && r.upload_video_id && r.upload_offset > 0 && r.file_size > 0
-    ? Math.round((r.upload_offset / r.file_size) * 100)
-    : 0;
-  const retryLabel = resumePct ? `Retry (resume ${resumePct}%)` : 'Retry';
+  const postedLink = r.status === 'posted' && r.fb_post_id ? `<a class="chip ok" href="https://www.facebook.com/reel/${esc(r.fb_post_id)}" target="_blank">View ↗</a>` : '';
+  const resumePct = r.status === 'failed' && r.upload_video_id && r.upload_offset > 0 && r.file_size > 0 ? Math.round((r.upload_offset / r.file_size) * 100) : 0;
+  const retryLabel = resumePct ? `Retry (${resumePct}%)` : 'Retry';
+  const aiBtn = (r.status === 'queued' || r.status === 'failed') ? `<button data-act="ai" class="ghost" title="Generate AI caption">🤖 AI</button>` : '';
+  const aiBadge = r.caption && r.meta_context ? '<span class="ai-badge">AI</span>' : '';
   return `<div class="qrow" data-id="${r.id}">
     <div class="top">
       <input type="checkbox" class="row-check" ${!canDelete ? 'disabled' : ''}>
-      <video class="thumb" src="/uploads/${r.id}#t=0.1" muted preload="metadata"></video>
+      <video class="thumb" src="/uploads/${r.id}#t=0.1" muted preload="metadata" data-preview="/uploads/${r.id}" data-name="${esc(r.file_name)}"></video>
       <span class="name">${esc(r.file_name)}</span>
+      ${aiBadge}
       <span class="chip ${st[1]}">${st[0]}</span>
     </div>
-    <textarea data-field="caption">${esc(r.caption)}</textarea>
+    <textarea data-field="caption" placeholder="Caption (optional)">${esc(r.caption)}</textarea>
     <div class="bottom">
       <input type="datetime-local" data-field="scheduled_for" value="${local}">
       <button data-act="now" class="primary" ${r.status !== 'queued' ? 'disabled' : ''}>Post Now</button>
       <button data-act="retry" class="secondary" ${r.status !== 'failed' ? 'disabled' : ''}>${retryLabel}</button>
-      <button data-act="del" class="secondary" ${!canDelete ? 'disabled' : ''}>Delete</button>
+      ${aiBtn}
+      <button data-act="del" class="danger" ${!canDelete ? 'disabled' : ''}>Delete</button>
       ${postedLink}
       ${r.error ? `<span class="chip err">${esc(r.error)}</span>` : ''}
     </div></div>`;
 }
 
+function renderQueueList() {
+  const rows = filteredRows();
+  const list = $('queueList');
+  const msgs = { all: 'No videos yet on this page.', queued: 'No queued videos.', failed: 'No failed videos. 🎉', posted: 'Nothing posted yet.' };
+  if (!rows.length) { list.innerHTML = `<div class="empty-state"><div class="empty-icon">🎬</div><p>${msgs[currentTab]}</p></div>`; return; }
+  list.innerHTML = rows.map(rowHtml).join('');
+  bindQueueEvents();
+}
+
+function bindQueueEvents() {
+  const selectAll = $('selectAll');
+  const deleteSelected = $('deleteSelected');
+  const retrySelected = $('retrySelected');
+  const cancelSelected = $('cancelSelected');
+  const rescheduleSelected = $('rescheduleSelected');
+  const checkboxes = document.querySelectorAll('.row-check:not(:disabled)');
+  function updateDeleteBtn() {
+    const checked = document.querySelectorAll('.row-check:checked').length;
+    deleteSelected.disabled = checked === 0;
+    if (retrySelected) retrySelected.disabled = checked === 0;
+    if (cancelSelected) cancelSelected.disabled = checked === 0;
+    if (rescheduleSelected) rescheduleSelected.disabled = checked === 0;
+    selectAll.checked = checked === checkboxes.length && checkboxes.length > 0;
+    selectAll.indeterminate = checked > 0 && checked < checkboxes.length;
+  }
+  selectAll.onchange = () => { checkboxes.forEach(cb => { cb.checked = selectAll.checked; }); updateDeleteBtn(); };
+  checkboxes.forEach(cb => { cb.onchange = updateDeleteBtn; });
+  deleteSelected.onclick = async () => {
+    const ids = [...document.querySelectorAll('.row-check:checked')].map(cb => cb.closest('.qrow').dataset.id);
+    if (!ids.length) return;
+    if (!confirm(`Delete ${ids.length} selected video(s) from this page?\n\nThey will be removed from the queue and will not be re-imported from the sync folder. The original files on your computer are NOT deleted.`)) return;
+    let ok = 0, fail = 0;
+    for (const id of ids) {
+      try { await api(`/api/queue/${id}?pageId=${encodeURIComponent(state.currentPageId)}`, { method: 'DELETE' }); ok++; }
+      catch { fail++; }
+    }
+    showToast(fail ? `${ok} deleted, ${fail} failed` : `${ok} item(s) deleted`, fail ? 'warning' : 'info');
+    refreshQueue(); refreshPageCounts();
+  };
+  if (retrySelected) {
+    retrySelected.onclick = async () => {
+      const ids = [...document.querySelectorAll('.row-check:checked')].map(cb => cb.closest('.qrow').dataset.id);
+      if (!ids.length) return;
+      if (!confirm(`Retry ${ids.length} selected video(s)? Failed and queued videos will be retried.`)) return;
+      try {
+        const r = await api('/api/queue/bulk-action', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId, action: 'retry', ids }) });
+        showToast(`Retrying ${r.retried} video(s)`, 'success');
+        refreshQueue(); refreshPageCounts();
+      } catch (e) { showToast(e.message, 'error'); }
+    };
+  }
+  if (cancelSelected) {
+    cancelSelected.onclick = async () => {
+      const ids = [...document.querySelectorAll('.row-check:checked')].map(cb => cb.closest('.qrow').dataset.id);
+      if (!ids.length) return;
+      if (!confirm(`Cancel/delete ${ids.length} selected video(s)?`)) return;
+      try {
+        const r = await api('/api/queue/bulk-action', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId, action: 'cancel', ids }) });
+        showToast(`Deleted ${r.deleted} video(s)`, 'success');
+        refreshQueue(); refreshPageCounts();
+      } catch (e) { showToast(e.message, 'error'); }
+    };
+  }
+  if (rescheduleSelected) {
+    rescheduleSelected.onclick = async () => {
+      const ids = [...document.querySelectorAll('.row-check:checked')].map(cb => cb.closest('.qrow').dataset.id);
+      if (!ids.length) return;
+      const whenStr = prompt('Reschedule to (date-time, e.g. 2025-01-01T12:00):');
+      if (!whenStr) return;
+      try {
+        const r = await api('/api/queue/bulk-action', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId, action: 'reschedule', ids, when: whenStr }) });
+        showToast(`Rescheduled ${r.rescheduled} video(s)`, 'success');
+        refreshQueue(); refreshPreview();
+      } catch (e) { showToast(e.message, 'error'); }
+    };
+  }
+  document.querySelectorAll('.qrow .thumb').forEach(thumb => {
+    thumb.onclick = () => openVideoModal(thumb.dataset.preview, thumb.dataset.name);
+  });
+  document.querySelectorAll('.qrow').forEach(row => {
+    const id = row.dataset.id;
+    row.querySelector('[data-act=now]').onclick = async () => {
+      row.querySelector('[data-act=now]').disabled = true;
+      try { await api(`/api/queue/${id}/now`, { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) }); showToast('Posting started', 'success'); }
+      catch (e) { showToast(e.message, 'error'); }
+      refreshQueue(); refreshLimits(); refreshPageCounts();
+    };
+    row.querySelector('[data-act=retry]').onclick = async () => {
+      row.querySelector('[data-act=retry]').disabled = true;
+      try { await api(`/api/queue/${id}/retry`, { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) }); showToast('Retry started', 'success'); }
+      catch (e) { showToast(e.message, 'error'); }
+      refreshQueue(); refreshLimits(); refreshPageCounts();
+    };
+    const aiBtn = row.querySelector('[data-act=ai]');
+    if (aiBtn) aiBtn.onclick = async () => {
+      aiBtn.disabled = true; aiBtn.textContent = '⏳...';
+      try {
+        const r = await api(`/api/queue/${id}/ai-caption`, { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
+        const ta = row.querySelector('[data-field=caption]'); if (ta) ta.value = r.caption;
+        showToast('AI caption generated', 'success');
+      } catch (e) { showToast(e.message, 'error'); }
+      aiBtn.disabled = false; aiBtn.textContent = '🤖 AI';
+      refreshQueue();
+    };
+    row.querySelector('[data-act=del]').onclick = async () => {
+      const nameEl = row.querySelector('.name');
+      const fname = nameEl ? nameEl.textContent : 'this video';
+      if (!confirm(`Delete ${fname}?\n\nIt will be removed from the queue and will not be re-imported from the sync folder. The original file on your computer is NOT deleted.`)) return;
+      try { await api(`/api/queue/${id}?pageId=${encodeURIComponent(state.currentPageId)}`, { method: 'DELETE' }); showToast('Deleted', 'info'); }
+      catch (e) { showToast(e.message, 'error'); }
+      refreshQueue(); refreshPageCounts();
+    };
+    const when = row.querySelector('[data-field=scheduled_for]');
+    when.onchange = async () => {
+      const d = new Date(when.value);
+      if (!when.value || isNaN(d.getTime())) { showToast('Please pick a valid date and time', 'warning'); return; }
+      try {
+        await api(`/api/queue/${id}/schedule`, { method: 'PATCH', body: JSON.stringify({ scheduled_for: d.toISOString(), pageId: state.currentPageId }) });
+        showToast('Schedule updated', 'success'); refreshQueue();
+      } catch (e) { showToast(e.message, 'error'); }
+    };
+    const cap = row.querySelector('[data-field=caption]');
+    cap.onchange = async () => {
+      try {
+        await api(`/api/queue/${id}/caption`, { method: 'PATCH', body: JSON.stringify({ caption: cap.value, pageId: state.currentPageId }) });
+        showToast('Caption saved', 'success');
+      } catch (e) { showToast(e.message, 'error'); }
+    };
+  });
+}
+
 async function refreshQueue() {
+  if (!state.currentPageId) return;
+  const reqPageId = state.currentPageId;
   try {
-    const { rows } = await api('/api/queue');
-    const pending = rows.filter(r => r.status === 'queued').length;
+    const params = new URLSearchParams({ pageId: reqPageId });
+    if (queueFilterStatus) params.set('status', queueFilterStatus);
+    if (queueSearch) params.set('search', queueSearch);
+    const { rows } = await api(`/api/queue/search?${params.toString()}`);
+    if (reqPageId !== state.currentPageId) return;
+    allRows = rows;
+    const pending = rows.filter(r => r.status === 'queued' || r.status === 'processing').length;
     const posted = rows.filter(r => r.status === 'posted').length;
     const failed = rows.filter(r => r.status === 'failed').length;
     $('queueCount').textContent = `${pending} pending · ${posted} posted · ${failed} failed`;
-    const sig = rows.map(r => `${r.id}|${r.status}|${r.scheduled_for}|${r.error}|${r.caption}|${r.fb_post_id}|${r.upload_offset}|${r.upload_video_id}`).join('~');
+    $('countAll').textContent = rows.length;
+    $('countQueued').textContent = pending;
+    $('countFailed').textContent = failed;
+    $('countPosted').textContent = posted;
+    const sig = rows.map(r => `${r.id}|${r.status}|${r.scheduled_for}|${r.error}|${r.caption}|${r.fb_post_id}`).join('~');
     if (sig === lastQueueSig && $('queueList').childElementCount > 0) return;
     lastQueueSig = sig;
-    $('queueList').innerHTML = rows.length ? rows.map(rowHtml).join('') : '<p class="sub">No videos — load a folder.</p>';
-
-    const selectAll = $('selectAll');
-    const deleteSelected = $('deleteSelected');
-    const checkboxes = document.querySelectorAll('.row-check:not(:disabled)');
-    function updateDeleteBtn() {
-      const checked = document.querySelectorAll('.row-check:checked').length;
-      deleteSelected.disabled = checked === 0;
-      selectAll.checked = checked === checkboxes.length && checkboxes.length > 0;
-      selectAll.indeterminate = checked > 0 && checked < checkboxes.length;
-    }
-    selectAll.onchange = () => { checkboxes.forEach(cb => { cb.checked = selectAll.checked; }); updateDeleteBtn(); };
-    checkboxes.forEach(cb => { cb.onchange = updateDeleteBtn; });
-    deleteSelected.onclick = async () => {
-      const ids = [...document.querySelectorAll('.row-check:checked')].map(cb => cb.closest('.qrow').dataset.id);
-      for (const id of ids) await api(`/api/queue/${id}`, { method: 'DELETE' });
-      refreshQueue();
-    };
-
-    document.querySelectorAll('.qrow').forEach(row => {
-      const id = row.dataset.id;
-      const flash = msg => {
-        $('queueMsg').textContent = msg;
-        $('queueMsg').className = 'chip err';
-        setTimeout(() => { $('queueMsg').textContent = ''; }, 4000);
-      };
-      row.querySelector('[data-act=now]').onclick = async () => {
-        const btn = row.querySelector('[data-act=now]');
-        btn.disabled = true;
-        try { await api(`/api/queue/${id}/now`, { method: 'POST' }); }
-        catch (e) { flash(e.message); }
-        refreshQueue();
-        refreshLimits();
-      };
-      row.querySelector('[data-act=retry]').onclick = async () => {
-        const btn = row.querySelector('[data-act=retry]');
-        btn.disabled = true;
-        try { await api(`/api/queue/${id}/retry`, { method: 'POST' }); }
-        catch (e) { flash(e.message); }
-        refreshQueue();
-        refreshLimits();
-      };
-      row.querySelector('[data-act=del]').onclick = async () => {
-        try { await api(`/api/queue/${id}`, { method: 'DELETE' }); }
-        catch (e) { flash(e.message); }
-        refreshQueue();
-      };
-      const when = row.querySelector('[data-field=scheduled_for]');
-      when.onchange = async () => { await api(`/api/queue/${id}/schedule`, { method: 'PATCH', body: JSON.stringify({ scheduled_for: new Date(when.value).toISOString() }) }); refreshQueue(); };
-      const cap = row.querySelector('[data-field=caption]');
-      cap.onchange = async () => { await api(`/api/queue/${id}/caption`, { method: 'PATCH', body: JSON.stringify({ caption: cap.value }) }); };
-    });
-  } catch (e) { $('queueList').innerHTML = `<p class="chip err">${esc(e.message)}</p>`; }
+    renderQueueList();
+  } catch (e) { $('queueList').innerHTML = `<div class="empty-state"><div class="empty-icon">⚠️</div><p>${esc(e.message)}</p></div>`; }
 }
 
-$('postAll').onclick = async () => {
-  const { rows } = await api('/api/queue');
-  for (const r of rows.filter(r => r.status === 'queued')) {
-    try { await api(`/api/queue/${r.id}/now`, { method: 'POST' }); }
-    catch (e) { $('queueMsg').textContent = e.message; $('queueMsg').className = 'chip err'; }
+$('scheduleAll').onclick = async () => {
+  const btn = $('scheduleAll');
+  const queued = allRows.filter(r => r.status === 'queued');
+  if (!queued.length) { showToast('No queued videos', 'warning'); return; }
+  if (settingsDirty) {
+    showToast('Save Step 1 settings first, then schedule', 'warning');
+    return;
   }
-  refreshQueue();
-  refreshLimits();
+  if (!confirm(`Schedule ${queued.length} queued video(s) to the Step 1 times above?\n\nNothing will be posted now — only dates/times will be set. If a day's slots fill up, the next videos roll over to the next day at the same time.`)) return;
+  setLoading(btn, true);
+  try {
+    const r = await api('/api/schedule/apply', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
+    let text = `✓ ${r.scheduled} video${r.scheduled === 1 ? '' : 's'} scheduled (nothing posted)`;
+    if (r.overflow > 0) text += ` — ${r.overflow} did not fit`;
+    showToast(text, r.overflow > 0 ? 'warning' : 'success');
+  } catch (e) {
+    showToast(e.message, 'error');
+  }
+  setLoading(btn, false);
+  refreshQueue(); refreshPreview(); refreshPageCounts();
 };
 
-// ---------- 7-day schedule preview ----------
+$('postAll').onclick = async () => {
+  const btn = $('postAll');
+  const queued = allRows.filter(r => r.status === 'queued');
+  if (!queued.length) { showToast('No queued videos', 'warning'); return; }
+  if (!confirm(`Schedule all ${queued.length} queued video(s) across your daily pattern, post the first one now, and let the rest auto-post one-by-one at safe intervals?\n\nThis protects your account from being flagged for spam.`)) return;
+  setLoading(btn, true);
+  try {
+    // 1) Give every queued draft a real scheduled time across the pattern.
+    await api('/api/schedule/apply', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
+    // 2) Post ONLY one now. The scheduler auto-posts the rest with anti-burst spacing.
+    const first = queued[0];
+    await api(`/api/queue/${first.id}/now`, { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
+    const rest = queued.length - 1;
+    showToast(rest > 0
+      ? `Posting first video. Remaining ${rest} scheduled to auto-post safely one at a time.`
+      : 'Posting video now.', 'success');
+  } catch (e) {
+    showToast(e.message, e.message.includes('Anti-burst') || e.message.includes('in progress') ? 'warning' : 'error');
+  }
+  setLoading(btn, false);
+  refreshQueue(); refreshLimits(); refreshPageCounts(); refreshPreview();
+};
+
+$('aiCaptionAll').onclick = async () => {
+  const btn = $('aiCaptionAll');
+  setLoading(btn, true);
+  try {
+    const r = await api('/api/queue/ai-caption-all', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
+    showToast(`AI: ${r.generated} generated${r.failed ? `, ${r.failed} failed` : ''} of ${r.total}`, r.failed ? 'warning' : 'success');
+    refreshQueue();
+  } catch (e) { showToast(e.message, 'error'); }
+  setLoading(btn, false);
+};
+
+$('refreshQueue').onclick = () => {
+  if (!state.currentPageId) { showToast('Select a page first', 'warning'); return; }
+  refreshQueue(); refreshLimits(); refreshPageCounts(); refreshPreview();
+  showToast('Refreshed', 'info');
+};
+
+$('clearPosted').onclick = async () => {
+  if (!state.currentPageId) { showToast('Select a page first', 'warning'); return; }
+  if (!confirm('Delete all already-posted videos from this page? Their identity is remembered so they will never be re-imported.')) return;
+  const btn = $('clearPosted');
+  setLoading(btn, true);
+  try {
+    const r = await api('/api/queue/clear-posted', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
+    showToast(`Cleared ${r.cleared} posted video${r.cleared === 1 ? '' : 's'}`, 'success');
+    refreshQueue(); refreshPageCounts(); refreshPreview();
+  } catch (e) { showToast(e.message, 'error'); }
+  setLoading(btn, false);
+};
+
+$('saveSyncFolder').onclick = async () => {
+  if (!state.currentPageId) { showToast('Select a page first', 'warning'); return; }
+  const btn = $('saveSyncFolder');
+  setLoading(btn, true);
+  try {
+    await api('/api/settings', { method: 'POST', body: JSON.stringify(collectSettings()) });
+    $('syncMsg').className = 'chip ok';
+    $('syncMsg').textContent = $('syncFolder').value.trim() ? 'Sync folder saved ✓' : 'Sync folder cleared';
+    showToast('Sync folder saved', 'success');
+  } catch (e) { $('syncMsg').className = 'chip err'; $('syncMsg').textContent = e.message; showToast(e.message, 'error'); }
+  setLoading(btn, false);
+};
+
+$('syncNow').onclick = async () => {
+  if (!state.currentPageId) { showToast('Select a page first', 'warning'); return; }
+  const btn = $('syncNow');
+  setLoading(btn, true);
+  $('syncMsg').className = 'chip warn';
+  $('syncMsg').textContent = 'Syncing folder...';
+  try {
+    const r = await api('/api/folder/sync', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
+    const parts = [];
+    if (r.queued) parts.push(`${r.queued} queued`);
+    if (r.scheduled) parts.push(`${r.scheduled} scheduled`);
+    if (r.aiCaptions) parts.push(`${r.aiCaptions} AI captions`);
+    if (r.duplicates) parts.push(`${r.duplicates} duplicate`);
+    if (r.alreadyPosted) parts.push(`${r.alreadyPosted} already posted`);
+    $('syncMsg').className = 'chip ok';
+    $('syncMsg').textContent = parts.join(' · ') || 'Nothing new.';
+    showToast(parts.join(' · ') || 'Nothing new', r.queued ? 'success' : 'info');
+    refreshQueue(); refreshPreview(); refreshPageCounts();
+  } catch (e) { $('syncMsg').className = 'chip err'; $('syncMsg').textContent = e.message; showToast(e.message, 'error'); }
+  setLoading(btn, false);
+};
 
 async function refreshPreview() {
+  if (!state.currentPageId) return;
+  const numDays = Number($('previewDays')?.value) || 7;
   try {
-    const { days } = await api('/api/schedule/preview');
-    $('previewGrid').innerHTML = days.map(d => {
-      const slotChips = d.slots.map(t => `<span class="chip slot-chip">${esc(t)}</span>`).join('');
+    const { days } = await api(`/api/schedule/preview?pageId=${encodeURIComponent(state.currentPageId)}&days=${numDays}`);
+    $('previewGrid').innerHTML = days.map((d, i) => {
       const posts = d.posts.length
-        ? d.posts.map(p => `<div class="preview-post"><span class="chip ok">${esc(p.time)}</span><span class="pname">${esc(p.name)}</span></div>`).join('')
-        : '<div class="pname empty">—</div>';
-      return `<div class="day-col">
-        <div class="day-head">${esc(d.label)}<span class="day-date">${esc(d.date)}</span></div>
-        <div class="day-slots">${slotChips}</div>
-        <div class="day-posts">${posts}</div>
+        ? d.posts.map(p => `<div class="kanban-card" draggable="true" data-id="${p.id}" data-preview="/uploads/${p.id}" data-name="${esc(p.name)}">
+            <video class="k-thumb" src="/uploads/${p.id}#t=0.1" muted preload="metadata"></video>
+            <div class="k-info"><span class="k-time">🕐 ${esc(p.time)}</span><span class="k-name">${esc(p.name)}</span></div>
+          </div>`).join('')
+        : '<div class="kanban-empty">No posts</div>';
+      const slotHint = d.slots && d.slots.length ? d.slots.join(' · ') : 'off';
+      return `<div class="day-col ${i === 0 ? 'today' : ''}" data-date="${esc(d.date)}" data-slots="${esc((d.slots || []).join(','))}">
+        <div class="day-head"><div><div class="day-label">${esc(d.label)}</div><div class="day-date">${esc(slotHint)}</div></div><span class="day-badge">${d.posts.length}</span></div>
+        <div class="day-body">${posts}</div>
       </div>`;
     }).join('');
-  } catch { /* ignore */ }
+    wirePreviewInteractions();
+  } catch {}
 }
 
-function refreshAll() {
-  refreshQueue();
-  refreshPreview();
+let dragId = null;
+function wirePreviewInteractions() {
+  document.querySelectorAll('.kanban-card').forEach(card => {
+    card.onclick = (e) => { if (!card.classList.contains('dragging')) openVideoModal(card.dataset.preview, card.dataset.name); };
+    card.ondragstart = () => { dragId = card.dataset.id; card.classList.add('dragging'); };
+    card.ondragend = () => { card.classList.remove('dragging'); dragId = null; };
+  });
+  document.querySelectorAll('.day-col').forEach(col => {
+    col.ondragover = (e) => { e.preventDefault(); col.classList.add('drop-target'); };
+    col.ondragleave = () => col.classList.remove('drop-target');
+    col.ondrop = async (e) => {
+      e.preventDefault();
+      col.classList.remove('drop-target');
+      if (!dragId) return;
+      const date = col.dataset.date;
+      const slots = (col.dataset.slots || '').split(',').filter(Boolean);
+      const time = slots[0] || '12:00';
+      const when = `${date}T${time}`;
+      try {
+        await api('/api/schedule/reschedule', { method: 'POST', body: JSON.stringify({ id: Number(dragId), when, pageId: state.currentPageId }) });
+        showToast(`Moved to ${date} ${time}`, 'success');
+        refreshPreview(); refreshQueue();
+      } catch (err) { showToast(err.message, 'error'); }
+    };
+  });
 }
 
-setInterval(refreshQueue, 5000);
+$('previewDays').onchange = refreshPreview;
+
+$('bulkSpread').onclick = async () => {
+  const btn = $('bulkSpread');
+  const startDate = $('campaignStart').value || null;
+  const endDate = $('campaignEnd').value || null;
+  if (!confirm('Spread ALL queued videos on this page across your schedule' + (endDate ? ' within the campaign window' : '') + '?\n\nThis overwrites their current scheduled times.')) return;
+  setLoading(btn, true);
+  try {
+    const body = { pageId: state.currentPageId };
+    if (startDate) body.startDate = new Date(startDate + 'T00:00').toISOString();
+    if (endDate) body.endDate = new Date(endDate + 'T23:59').toISOString();
+    const r = await api('/api/schedule/apply', { method: 'POST', body: JSON.stringify(body) });
+    const msg = $('bulkMsg');
+    msg.className = 'chip ok';
+    let text = `✓ Scheduled ${r.scheduled} video${r.scheduled === 1 ? '' : 's'}`;
+    if (r.overflow > 0) { msg.className = 'chip warn'; text += ` — ${r.overflow} didn't fit in the window (widen the range or add more daily slots)`; }
+    msg.textContent = text;
+    showToast(text, r.overflow > 0 ? 'warning' : 'success');
+    refreshPreview(); refreshQueue();
+  } catch (e) {
+    $('bulkMsg').className = 'chip err';
+    $('bulkMsg').textContent = e.message;
+    showToast(e.message, 'error');
+  }
+  setLoading(btn, false);
+};
+
+setInterval(() => { refreshQueue(); refreshPageCounts(); }, 5000);
 setInterval(refreshPreview, 15000);
 setInterval(refreshLimits, 60000);
+setInterval(() => { if (state.currentPageId) refreshQueueStats(); }, 8000);
+
+// ---------- Phase 2: Search/filter UI bindings ----------
+
+function bindQueueFilters() {
+  const statusFilter = $('queueFilterStatus');
+  const searchInput = $('queueSearch');
+  if (statusFilter) {
+    statusFilter.value = queueFilterStatus;
+    statusFilter.onchange = () => { queueFilterStatus = statusFilter.value; lastQueueSig = ''; renderQueueList(); refreshQueueStats(); };
+  }
+  if (searchInput) {
+    searchInput.value = queueSearch;
+    searchInput.oninput = () => { queueSearch = searchInput.value; lastQueueSig = ''; renderQueueList(); };
+  }
+}
+
+async function refreshQueueStats() {
+  if (!state.currentPageId) return;
+  try {
+    const stats = await api(`/api/queue/stats?pageId=${encodeURIComponent(state.currentPageId)}`);
+    const q = $('queueStats');
+    if (!q) return;
+    q.innerHTML = `<div class="stat-grid">
+      <div class="stat"><div class="stat-label">Queued</div><div class="stat-value">${stats.queued}</div></div>
+      <div class="stat"><div class="stat-label">Processing</div><div class="stat-value">${stats.processing}</div></div>
+      <div class="stat"><div class="stat-label">Posted</div><div class="stat-value">${stats.posted}</div></div>
+      <div class="stat"><div class="stat-label">Failed</div><div class="stat-value">${stats.failed}</div></div>
+      <div class="stat"><div class="stat-label">Total</div><div class="stat-value">${stats.total}</div></div>
+      <div class="stat"><div class="stat-label">Size</div><div class="stat-value">${formatBytes(stats.totalSize)}</div></div>
+    </div>`;
+  } catch {}
+}
+
+function formatBytes(b) {
+  if (!b && b !== 0) return '0 B';
+  const k = 1024, s = ['B', 'KB', 'MB', 'GB'];
+  const i = Math.floor(Math.log(b) / Math.log(k));
+  return `${parseFloat((b / Math.pow(k, i)).toFixed(1))} ${s[i]}`;
+}
+
+// ---------- Phase 2: Reports ----------
+
+async function refreshReports(range = '7d') {
+  if (!state.currentPageId) return;
+  try {
+    const summary = await api(`/api/reports/summary?pageId=${encodeURIComponent(state.currentPageId)}&range=${range}`);
+    const analytics = await api(`/api/reports/analytics?pageId=${encodeURIComponent(state.currentPageId)}&days=${summary.days}`);
+    const reportSummary = $('reportSummary');
+    const reportAnalytics = $('reportAnalytics');
+    if (reportSummary) {
+      reportSummary.innerHTML = `
+        <div class="report-cards">
+          <div class="report-card"><div class="report-label">Success Rate</div><div class="report-value">${summary.successRate}%</div></div>
+          <div class="report-card"><div class="report-label">Posted</div><div class="report-value">${summary.posted}</div></div>
+          <div class="report-card"><div class="report-label">Failed</div><div class="report-value">${summary.failed}</div></div>
+          <div class="report-card"><div class="report-label">Total Size</div><div class="report-value">${formatBytes(summary.totalSize)}</div></div>
+        </div>
+        <div class="report-meta">Last posted: ${summary.lastPostedAt ? new Date(summary.lastPostedAt).toLocaleString() : 'Never'}</div>`;
+    }
+    if (reportAnalytics) {
+      const daysArr = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+      reportAnalytics.innerHTML = `
+        <div class="report-cards">
+          <div class="report-card"><div class="report-label">Best Hour</div><div class="report-value">${String(analytics.bestHour).padStart(2,'0')}:00</div></div>
+          <div class="report-card"><div class="report-label">Best Day</div><div class="report-value">${analytics.bestDowLabel}</div></div>
+          <div class="report-card"><div class="report-label">Success</div><div class="report-value">${analytics.successRate}%</div></div>
+          <div class="report-card"><div class="report-label">Errors</div><div class="report-value">${analytics.topErrors.length}</div></div>
+        </div>
+        <div class="chart-row">
+          <div><div class="chart-title">By Hour</div><div class="chart-bars">${analytics.byHour.map((v,i)=>`<div class="chart-bar"><div style="height:${v?Math.max(4,(v/Math.max(...analytics.byHour))*100):0}%"></div><span>${String(i).padStart(2,'0')}</span></div>`).join('')}</div></div>
+          <div><div class="chart-title">By Day</div><div class="chart-bars">${analytics.byDow.map((v,i)=>`<div class="chart-bar"><div style="height:${v?Math.max(4,(v/Math.max(...analytics.byDow))*100):0}%"></div><span>${daysArr[i].slice(0,3)}</span></div>`).join('')}</div></div>
+        </div>
+        <div class="errors"><div class="chart-title">Top Errors</div><ul>${analytics.topErrors.slice(0,10).map(e=>`<li>${esc(e.error)} <span class="muted">${new Date(e.time).toLocaleString()}</span></li>`).join('')||'<li class="muted">No errors</li>'}</ul></div>`;
+    }
+  } catch {}
+}
+
+// ---------- Phase 2: Notifications ----------
+
+async function refreshNotificationSettings() {
+  try {
+    const s = await api('/api/notifications/settings');
+    const fields = ['discord_webhook','slack_webhook','telegram_bot_token','telegram_chat_id','email_address'];
+    for (const k of fields) {
+      const el = $(k);
+      if (el) el.value = s[k] || '';
+    }
+    const checks = ['notify_on_success','notify_on_failure','notify_on_rate_limit','notify_on_summary'];
+    for (const k of checks) {
+      const el = $(k);
+      if (el) el.checked = !!s[k];
+    }
+  } catch {}
+}
+
+async function saveNotificationSettings() {
+  const b = {
+    discord_webhook: $('discord_webhook')?.value || '',
+    slack_webhook: $('slack_webhook')?.value || '',
+    telegram_bot_token: $('telegram_bot_token')?.value || '',
+    telegram_chat_id: $('telegram_chat_id')?.value || '',
+    email_address: $('email_address')?.value || '',
+    notify_on_success: !!$('notify_on_success')?.checked,
+    notify_on_failure: !!$('notify_on_failure')?.checked,
+    notify_on_rate_limit: !!$('notify_on_rate_limit')?.checked,
+    notify_on_summary: !!$('notify_on_summary')?.checked,
+  };
+  try {
+    await api('/api/notifications/settings', { method: 'POST', body: JSON.stringify(b) });
+    showToast('Notification settings saved', 'success');
+  } catch (e) { showToast(e.message, 'error'); }
+}
+
+async function sendTestNotification() {
+  try {
+    await api('/api/notifications/send-test', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
+    showToast('Test notification sent', 'success');
+  } catch (e) { showToast(e.message, 'error'); }
+}
+
+// ---------- Phase 2: Initialization ----------
+
+function initPhase2() {
+  bindQueueFilters();
+  const reportRange = $('reportRange');
+  if (reportRange) {
+    reportRange.onchange = () => refreshReports(reportRange.value);
+  }
+  const refreshReportsBtn = $('refreshReports');
+  if (refreshReportsBtn) {
+    refreshReportsBtn.onclick = () => refreshReports(reportRange?.value || '7d');
+  }
+  const saveNotifications = $('saveNotifications');
+  if (saveNotifications) {
+    saveNotifications.onclick = async () => {
+      setLoading(saveNotifications, true);
+      await saveNotificationSettings();
+      setLoading(saveNotifications, false);
+    };
+  }
+  const testNotification = $('testNotification');
+  if (testNotification) {
+    testNotification.onclick = async () => {
+      setLoading(testNotification, true);
+      await sendTestNotification();
+      setLoading(testNotification, false);
+    };
+  }
+}
+
+async function refreshPhase2() {
+  if (!state.currentPageId) return;
+  refreshQueueStats();
+  refreshReports($('reportRange')?.value || '7d');
+  refreshNotificationSettings();
+}
+
+// ---------- In-app update detection ----------
+
+let updateDismissed = false;
+
+async function checkForUpdates() {
+  try {
+    const v = await api('/api/version');
+    const versionEl = $('appVersion');
+    if (versionEl) versionEl.textContent = `v${v.current}`;
+    const banner = $('updateBanner');
+    if (!banner) return;
+    if (v.updateAvailable && !updateDismissed) {
+      $('updateBannerText').innerHTML = `Update available: <b>v${v.latest}</b> (you are on v${v.current})`;
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+  } catch {}
+}
+
+function bindUpdateUI() {
+  const bannerBtn = $('updateBannerBtn');
+  const bannerClose = $('updateBannerClose');
+  const modal = $('updateModal');
+  const modalClose = $('updateModalClose');
+  if (bannerBtn && modal) {
+    bannerBtn.onclick = async () => {
+      try {
+        const v = await api('/api/version');
+        const notes = $('updateModalNotes');
+        if (notes) notes.textContent = v.notes ? `What's new in v${v.latest}: ${v.notes}` : '';
+      } catch {}
+      modal.classList.add('open');
+    };
+  }
+  if (bannerClose) {
+    bannerClose.onclick = () => { updateDismissed = true; $('updateBanner').classList.add('hidden'); };
+  }
+  if (modalClose && modal) {
+    modalClose.onclick = () => modal.classList.remove('open');
+  }
+  if (modal) {
+    modal.addEventListener('click', (e) => { if (e.target === modal) modal.classList.remove('open'); });
+  }
+}
+
+// Initialize on load
+initPhase2();
+bindUpdateUI();
+checkForUpdates();
+setInterval(checkForUpdates, 300000);
+if (state.currentPageId) refreshPhase2();

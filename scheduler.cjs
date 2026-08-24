@@ -1,20 +1,108 @@
 const fs = require('fs');
 const { pool } = require('./localdb.cjs');
 const { postWithRetry, isRateLimit } = require('./publisher.cjs');
-const { notify } = require('./notify.cjs');
-const { getUsage24h, getUsage1h } = require('./limits.cjs');
-const { mergeSettings, planSchedule } = require('./scheduling.cjs');
+const { notifyChannels } = require('./notify.cjs');
+const { getUsage24h, getUsage1h, getLastPostAt, antiBurstWaitMs, ANTI_BURST_MIN_MS, postDecision } = require('./limits.cjs');
+const { planSchedule } = require('./scheduling.cjs');
 const { validateVideo } = require('./validateVideo.cjs');
+const { createSingleFlight } = require('./singleflight.cjs');
+const { getPageSettings, resolvePageAcrossAccounts } = require('./accounts.cjs');
+const license = require('./licenseClient.cjs');
 
-async function nextDaySlot(userId, now = new Date()) {
-  const { rows } = await pool.query('select * from settings where user_id = $1', [userId]);
-  const s = mergeSettings(rows[0]);
-  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-  const times = planSchedule(s, 1, tomorrow);
-  return times[0];
+async function logPosted(row) {
+  try {
+    if (!row.file_hash) return;
+    await pool.query(
+      `insert into posted_log (user_id, page_id, file_hash, file_name)
+       values ($1,$2,$3,$4)
+       on conflict (user_id, page_id, file_hash) do update set posted_at = now(), file_name = excluded.file_name`,
+      [row.user_id, row.page_id, row.file_hash, row.file_name || '']
+    );
+  } catch (e) { console.error('[SCHED] posted_log insert failed', e.message); }
 }
 
-async function processRow(row) {
+async function cleanupAfterPost(row) {
+  try {
+    const s = await getPageSettings(row.page_id, row.user_id);
+    if (!s.delete_after_post) return;
+    if (!row.file_path) return;
+    if (!fs.existsSync(row.file_path)) {
+      console.log(`[SCHED] source video already gone, nothing to delete: ${row.file_name}`);
+      return;
+    }
+    let lastErr = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        fs.unlinkSync(row.file_path);
+        console.log(`[SCHED] deleted posted video after post: ${row.file_name}`);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
+      }
+    }
+    if (lastErr) console.error('[SCHED] delete after post failed', row.file_name, lastErr.message);
+  } catch (e) { console.error('[SCHED] cleanup error', e.message); }
+}
+
+// Next available slot for a specific page, using that page's own schedule.
+// MUST NOT throw: callers use it to move a row OUT of 'processing'. If planSchedule
+// cannot fit a slot (degenerate pattern) we fall back to tomorrow at noon so the
+// row is always rescheduled instead of being left stuck in 'processing'.
+async function nextDaySlot(userId, pageId, now = new Date()) {
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  try {
+    const s = await getPageSettings(pageId, userId);
+    const times = planSchedule(s, 1, tomorrow);
+    if (times && times[0]) return times[0];
+  } catch (e) {
+    console.error('[SCHED] nextDaySlot planSchedule failed, using fallback slot', e.message);
+  }
+  return new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 12, 0, 0);
+}
+
+// Global single-flight lock: only ONE video may be uploading/posting at any moment
+// across the whole process. This prevents overlapping scheduler ticks or a manual
+// "Post Now" from ever running two uploads concurrently (which would burst the account).
+const postGate = createSingleFlight();
+function isPosting() { return postGate.isBusy(); }
+
+async function processRow(row, opts = {}) {
+  return postGate.run(async () => {
+    try {
+      return await doProcessRow(row, opts);
+    } catch (err) {
+      // Safety net: never leave a row stuck in 'processing' after an unexpected error
+      // (DB hiccup, page-resolution throw, etc.). Revert it to 'queued' so the next
+      // tick can retry, instead of waiting for the 30-minute timeout sweep. Anti-burst
+      // rejections happen before the row is marked 'processing', so this only touches
+      // rows we actually moved into 'processing'.
+      try {
+        await pool.query(
+          `update queue set status = 'queued', started_at = null where id = $1 and status = 'processing'`,
+          [row.id]
+        );
+      } catch (e2) { console.error('[SCHED] failed to revert stuck row', row.id, e2.message); }
+      throw err;
+    }
+  });
+}
+
+async function doProcessRow(row, opts = {}) {
+  const enforceAntiBurst = opts.enforceAntiBurst !== false;
+  if (enforceAntiBurst) {
+    const lastPostAt = await getLastPostAt(pool, row.user_id, Date.now(), row.page_id);
+    const wait = antiBurstWaitMs(lastPostAt, Date.now(), ANTI_BURST_MIN_MS);
+    if (wait > 0) {
+      const mins = Math.ceil(wait / 60000);
+      const err = new Error(`Anti-burst protection: last post was too recent. Wait ${mins} more minute(s) to protect your account.`);
+      err.antiBurst = true;
+      err.waitMs = wait;
+      throw err;
+    }
+  }
+
   const took = await pool.query(
     `update queue set status = 'processing', started_at = now()
      where id = $1 and status in ('queued','failed') returning id`,
@@ -22,26 +110,41 @@ async function processRow(row) {
   );
   if (!took.rows.length) return false;
 
-  const [usage24, usage1h] = await Promise.all([getUsage24h(pool, row.user_id), getUsage1h(pool, row.user_id)]);
-  if (usage24.used >= usage24.limit || usage1h.used >= usage1h.limit) {
-    const when = await nextDaySlot(row.user_id);
+  const [usage24, usage1h] = await Promise.all([
+    getUsage24h(pool, row.user_id, Date.now(), row.page_id),
+    getUsage1h(pool, row.user_id, Date.now(), row.page_id),
+  ]);
+  // Stop one below the hard Facebook ceiling (blockAt) to keep an account-safety
+  // buffer. This also gates manual "Post All", which reaches here via postNow and
+  // bypasses the runDue scheduler gate.
+  const cap24 = Number.isFinite(usage24.blockAt) ? Math.min(usage24.blockAt, usage24.limit) : usage24.limit;
+  const cap1h = Number.isFinite(usage1h.blockAt) ? Math.min(usage1h.blockAt, usage1h.limit) : usage1h.limit;
+  if (usage24.used >= cap24 || usage1h.used >= cap1h) {
+    const when = await nextDaySlot(row.user_id, row.page_id);
     await pool.query(
       `update queue set status = 'queued', scheduled_for = $2::timestamptz, error = null, started_at = null where id = $1`,
       [row.id, when.toISOString()]
     );
-    notify('Easy FB Poster', `Posting limit reached (${usage24.limit}/24h, ${usage1h.limit}/h) — ${row.file_name} rescheduled for ${when.toLocaleString()}`);
+    notifyChannels('Easy FB Poster', `Posting limit reached (${usage24.limit}/24h, ${usage1h.limit}/h) — ${row.file_name} rescheduled for ${when.toLocaleString()}`);
     return true;
   }
 
-  const { rows: prof } = await pool.query('select fb_page_token, fb_page_id from fb_profile where user_id = $1', [row.user_id]);
-  if (!prof.length || !prof[0].fb_page_token || !prof[0].fb_page_id) {
-    await pool.query(`update queue set status = 'failed', error = 'Facebook not connected' where id = $1`, [row.id]);
-    notify('Easy FB Poster', `Failed: ${row.file_name} - Facebook not connected`);
-    return true;
+  const serverMode = license.isServerMode();
+
+  let pageToken = null;
+  const pageId = row.page_id;
+  if (!serverMode) {
+    const resolved = await resolvePageAcrossAccounts(row.page_id, row.user_id);
+    if (!resolved) {
+      await pool.query(`update queue set status = 'failed', error = 'Page not connected — reconnect its account token' where id = $1`, [row.id]);
+      notifyChannels('Easy FB Poster', `Failed: ${row.file_name} - page not connected`);
+      return true;
+    }
+    pageToken = resolved.pageToken;
   }
   if (!fs.existsSync(row.file_path)) {
     await pool.query(`update queue set status = 'failed', error = 'Video file not found - check folder path' where id = $1`, [row.id]);
-    notify('Easy FB Poster', `Failed: ${row.file_name} - video file not found`);
+    notifyChannels('Easy FB Poster', `Failed: ${row.file_name} - video file not found`);
     return true;
   }
 
@@ -51,8 +154,12 @@ async function processRow(row) {
     if (probe?.landscape) videoWarn = ' (landscape video — crops to 9:16)';
   } catch (err) {
     await pool.query(`update queue set status = 'failed', error = $2 where id = $1`, [row.id, String(err.message || err).slice(0, 500)]);
-    notify('Easy FB Poster', `Failed: ${row.file_name} - ${String(err.message || err).slice(0, 120)}`);
+    notifyChannels('Easy FB Poster', `Failed: ${row.file_name} - ${String(err.message || err).slice(0, 120)}`);
     return true;
+  }
+
+  if (serverMode) {
+    return postViaServer(row, pageId, videoWarn);
   }
 
   const session = row.upload_video_id ? {
@@ -64,8 +171,8 @@ async function processRow(row) {
   let lastSession = session;
   try {
     const { postId } = await postWithRetry({
-      pageId: prof[0].fb_page_id,
-      pageToken: prof[0].fb_page_token,
+      pageId,
+      pageToken,
       filePath: row.file_path,
       caption: row.caption,
       session,
@@ -85,17 +192,19 @@ async function processRow(row) {
        where id = $1`,
       [row.id, postId]
     );
-    notify('Easy FB Poster', `Posted: ${row.file_name}${videoWarn}`);
+    notifyChannels('Easy FB Poster', `Posted: ${row.file_name}${videoWarn}`);
+    await logPosted(row);
+    await cleanupAfterPost(row);
   } catch (err) {
     if (isRateLimit(err)) {
-      const when = await nextDaySlot(row.user_id);
+      const when = await nextDaySlot(row.user_id, row.page_id);
       await pool.query(
         `update queue set status = 'queued', scheduled_for = $2::timestamptz, error = $3, started_at = null,
          upload_video_id = null, upload_offset = 0, upload_session_at = null
          where id = $1`,
         [row.id, when.toISOString(), 'Rate limited by Facebook — rescheduled for tomorrow']
       );
-      notify('Easy FB Poster', `Rate limited by Facebook — ${row.file_name} rescheduled for ${when.toLocaleString()}`);
+      notifyChannels('Easy FB Poster', `Rate limited by Facebook — ${row.file_name} rescheduled for ${when.toLocaleString()}`);
       return true;
     }
     const resume = lastSession || (err?.videoId ? { videoId: err.videoId, offset: err.offset || 0, sessionAt: err.sessionAt || Date.now() } : null);
@@ -112,24 +221,105 @@ async function processRow(row) {
         [row.id, String(err.message || err).slice(0, 500)]
       );
     }
-    notify('Easy FB Poster', `Failed: ${row.file_name} - ${String(err.message || err).slice(0, 120)}`);
+    notifyChannels('Easy FB Poster', `Failed: ${row.file_name} - ${String(err.message || err).slice(0, 120)}`);
+  }
+  return true;
+}
+
+// Server mode: upload the file to the license-server /post proxy. The FB page
+// token lives ONLY on the server (encrypted), so the client cannot post without
+// spending a credit. This upload is non-resumable (unlike the local path).
+async function postViaServer(row, pageId, videoWarn) {
+  const idempotencyKey = row.file_hash ? `${pageId}:${row.file_hash}` : `row:${row.id}`;
+  try {
+    const { postId } = await license.postVideo({
+      pageId,
+      caption: row.caption,
+      filePath: row.file_path,
+      fileHash: row.file_hash,
+      idempotencyKey,
+    });
+    await pool.query(
+      `update queue set status = 'posted', fb_post_id = $2, posted_at = now(),
+       upload_video_id = null, upload_offset = 0, upload_session_at = null
+       where id = $1`,
+      [row.id, postId || null]
+    );
+    notifyChannels('Easy FB Poster', `Posted (server): ${row.file_name}${videoWarn}`);
+    await logPosted(row);
+    await cleanupAfterPost(row);
+  } catch (err) {
+    const msg = String(err.message || err);
+    if (err.insufficientCredits || err.status === 402) {
+      await pool.query(
+        `update queue set status = 'failed', error = 'Insufficient credits — buy more to keep posting' where id = $1`,
+        [row.id]
+      );
+      notifyChannels('Easy FB Poster', `Out of credits — ${row.file_name} not posted. Buy more credits.`);
+      return true;
+    }
+    if (err.status === 401) {
+      await pool.query(
+        `update queue set status = 'failed', error = 'Not logged in to license server — log in and retry' where id = $1`,
+        [row.id]
+      );
+      notifyChannels('Easy FB Poster', `Login required — ${row.file_name} not posted.`);
+      return true;
+    }
+    await pool.query(`update queue set status = 'failed', error = $2 where id = $1`, [row.id, msg.slice(0, 500)]);
+    notifyChannels('Easy FB Poster', `Failed: ${row.file_name} - ${msg.slice(0, 120)}`);
   }
   return true;
 }
 
 async function runDue() {
-  // Cleanup stuck 'processing' posts
+  // Don't start a new cycle while one post is still uploading.
+  if (isPosting()) return;
+  // Cleanup stuck 'processing' posts. 30 min is safe for large (2GB) resumable uploads;
+  // a shorter window could mark a still-uploading video as failed and cause a re-post.
   await pool.query(
     `update queue set status = 'failed', error = 'Timeout - retry manually'
-     where status = 'processing' and started_at < now() - interval '10 minutes'`
+     where status = 'processing' and started_at < now() - interval '30 minutes'`
   );
-  // Post due videos (scheduled_for <= now)
-  const { rows: due } = await pool.query(
-    `select * from queue where status = 'queued' and scheduled_for <= now()
-     order by scheduled_for limit 5`
+  // Find (user, page) pairs that currently have due videos. Limits and anti-burst
+  // spacing are enforced PER PAGE so a busy page never starves or bursts another.
+  const { rows: groups } = await pool.query(
+    `select distinct user_id, page_id from queue
+     where status = 'queued' and scheduled_for is not null and scheduled_for <= now()`
   );
-  for (const row of due) {
-    try { await processRow(row); } catch (e) { console.error('[SCHED] row failed', row.id, e.message); }
+  for (const { user_id, page_id } of groups) {
+    if (isPosting()) break; // a post is running; wait for the next tick
+    try {
+      // Single account-safety gate: enforces Facebook's daily(30) + hourly(6) ceilings
+      // AND the anti-burst spacing in one place, scoped to this page. Protects the
+      // account during normal auto-posting and during catch-up after downtime.
+      const [u24, u1h, lastPostAt] = await Promise.all([
+        getUsage24h(pool, user_id, Date.now(), page_id),
+        getUsage1h(pool, user_id, Date.now(), page_id),
+        getLastPostAt(pool, user_id, Date.now(), page_id),
+      ]);
+      const decision = postDecision({
+        used24h: u24.used, limit24h: u24.limit,
+        used1h: u1h.used, limit1h: u1h.limit,
+        blockAt24h: u24.blockAt, blockAt1h: u1h.blockAt,
+        lastPostAt, now: Date.now(), spacingMs: ANTI_BURST_MIN_MS,
+      });
+      if (!decision.allowed) {
+        console.log(`[SCHED] hold ${user_id}/${page_id}: ${decision.reason} (24h ${u24.used}/${u24.limit}, 1h ${u1h.used}/${u1h.limit})`);
+        continue;
+      }
+      const { rows: due } = await pool.query(
+        `select * from queue where status = 'queued' and scheduled_for is not null and scheduled_for <= now()
+         and user_id = $1 and page_id = $2
+         order by scheduled_for limit 1`,
+        [user_id, page_id]
+      );
+      if (!due.length) continue;
+      await processRow(due[0]);
+    } catch (e) {
+      if (e.busy) break;
+      console.error('[SCHED] page batch failed', user_id, page_id, e.message);
+    }
   }
 }
 
@@ -142,8 +332,10 @@ function startScheduler() {
 async function postNow(rowId) {
   const { rows } = await pool.query('select * from queue where id = $1', [rowId]);
   if (!rows.length) throw new Error('Row not found');
+  // Manual posts (including "Post All") still respect the anti-burst spacing AND the
+  // global single-flight lock, so the account can never be hit by concurrent uploads.
   const took = await processRow(rows[0]);
   if (!took) throw new Error('Row is already being processed');
 }
 
-module.exports = { startScheduler, runDue, postNow, processRow };
+module.exports = { startScheduler, runDue, postNow, processRow, isPosting };

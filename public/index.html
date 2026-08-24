@@ -8,88 +8,444 @@
 </head>
 <body>
   <header>
-    <h1>Easy FB Poster</h1>
+    <div class="header-left">
+      <div class="logo">f</div>
+      <h1>Easy FB Poster</h1>
+    </div>
+    <div class="header-status">
+      <span id="licenseBadge" class="hidden" style="display:inline-flex;align-items:center;gap:10px;margin-right:14px;">
+        <span id="creditsChip" class="chip" style="background:#1e3a8a;color:#fff;cursor:pointer;" title="Buy more credits">⚡ 0 credits</span>
+        <span id="licenseEmail" class="sub" style="font-size:12px;"></span>
+        <button id="licenseAuthBtn" class="ghost" style="padding:4px 10px;font-size:12px;">Login</button>
+      </span>
+      <span class="status-dot" id="statusDot"></span>
+      <span id="statusText">Checking...</span>
+      <span id="appVersion" class="sub" style="font-size:11px;opacity:.7;margin-left:10px;"></span>
+    </div>
   </header>
 
-  <main id="app">
-    <section class="card" id="fbCard">
-      <h2>1 · Facebook Connect</h2>
-      <p class="sub">Paste your Facebook Page Token (or user token — auto-converts).</p>
-      <input type="password" id="fbToken" placeholder="EAAG... (Facebook token)" autocomplete="off">
-      <div style="display:flex;gap:8px;">
-        <button id="fbConnect" class="primary" style="flex:1;">Connect Facebook</button>
-        <button id="fbDisconnect" class="secondary hidden">Disconnect</button>
-      </div>
-      <div class="row-between" style="margin-top:10px;">
-        <label>Posting page: <select id="fbPages"><option>—</option></select></label>
-        <span id="fbExpiry" class="chip"></span>
-      </div>
-      <div id="fbStatus" class="chip"></div>
-    </section>
+  <div id="updateBanner" class="update-banner hidden">
+    <span class="update-banner-icon">⬆️</span>
+    <span id="updateBannerText">Update available</span>
+    <button id="updateBannerBtn" class="update-banner-btn">How to update</button>
+    <button id="updateBannerClose" class="update-banner-close" aria-label="Dismiss update notice">✕</button>
+  </div>
 
-    <section class="card" id="settingsCard">
-      <h2>2 · Posting Schedule Settings</h2>
-      <p class="sub">Auto-schedule keeps your daily pattern times, adding a random delay (jitter) each day.</p>
-      <div class="grid2">
-        <label>Reels per day (max 4)
-          <select id="reelsPerDay"><option>1</option><option>2</option><option selected>3</option><option>4</option></select>
-        </label>
-        <label>Gap between posts (hours, min)
-          <input type="number" id="minGap" min="1" max="4" value="2">
-        </label>
-        <label>Random delay (minutes, min)
-          <input type="number" id="jitterMin" min="0" max="120" value="10">
-        </label>
-        <label>Random delay (minutes, max)
-          <input type="number" id="jitterMax" min="0" max="120" value="60">
-        </label>
+  <div class="modal-overlay" id="updateModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle" style="max-width:520px;">
+      <div class="modal-header">
+        <h3 id="updateModalTitle">Update Easy FB Poster</h3>
+        <button class="modal-close" id="updateModalClose" type="button" aria-label="Close update dialog">✕</button>
       </div>
-      <div id="patternBox" class="grid2"></div>
-      <div class="row-between" style="margin-top:10px;">
-        <label style="font-size:13px;"><input type="checkbox" id="autoSchedule" checked> Auto-schedule on folder load</label>
-        <div style="display:flex;gap:8px;">
-          <button id="learnPattern" class="secondary">Learn from posts</button>
-          <button id="saveSettings" class="primary">Save Settings</button>
+      <div style="padding:18px;">
+        <p id="updateModalNotes" class="sub" style="margin-bottom:12px;"></p>
+        <p style="font-size:13px;line-height:1.8;">
+          Your data (queue, settings, accounts, history) is stored in PostgreSQL and is <b>never touched</b> by an update.
+          The updater also takes an automatic database backup before anything changes.
+        </p>
+        <ol style="font-size:13px;line-height:2;padding-left:20px;margin:10px 0;">
+          <li>Download / copy the new app files (replace the old files).</li>
+          <li>Double-click <b>update-app.bat</b> — it stops the app, backs up the database, waits for the new files, then restarts everything.</li>
+          <li>Done — all your data is exactly as you left it.</li>
+        </ol>
+        <p class="sub" style="font-size:12px;">💡 Database migrations run automatically on startup; older data is preserved and upgraded in place.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-title">Your Accounts</div>
+      <nav id="pageNav"></nav>
+      <div class="sidebar-footer">
+        <button id="addAccountBtn" class="primary" style="width:100%;">+ Add Account</button>
+      </div>
+    </aside>
+
+    <main id="app">
+      <!-- HOME: accounts + token connect -->
+      <section id="homeView">
+        <div class="card connect-card">
+          <div class="connect-hero">
+            <div class="connect-logo">f</div>
+            <h2>Your Accounts</h2>
+            <p>Create an account (e.g. “My Business”, “Client A”), then paste that account’s Facebook token. All pages of that token appear grouped under the account in the sidebar. Click a page to manage it.</p>
+          </div>
+          <div id="accountsList" class="accounts-list"></div>
+          <div class="add-account-row">
+            <input type="text" id="newAccountName" placeholder="New account name (e.g. My Business)" autocomplete="off" aria-label="New account name">
+            <button id="createAccountBtn" class="primary"><span class="spinner"></span><span class="btn-text">Create Account</span></button>
+          </div>
+          <p class="connect-hint">💡 Each account holds one token. Disconnecting a token keeps the account’s pages, queue and stats — reconnect the same token and everything syncs back instantly.</p>
         </div>
-      </div>
-      <div id="settingsMsg" class="chip"></div>
-    </section>
+      </section>
 
-    <section class="card" id="folderCard">
-      <h2>3 · Load Videos</h2>
-      <p class="sub">Give a local folder path (localhost — videos load directly, no upload needed). Captions auto-import from metadata.json.</p>
-      <input type="text" id="folderPath" placeholder="D:\videos\batch-1" autocomplete="off">
-      <div class="row-between">
-        <button id="loadFolder" class="primary">Load Folder</button>
-        <span class="sub" style="margin:0;">or</span>
-        <label class="dropzone small" id="dropzone">
-          <input type="file" id="fileInput" webkitdirectory multiple hidden>
-          <span>📁 Drop folder / browse</span>
-        </label>
-      </div>
-      <div id="uploadMsg" class="chip"></div>
-      <div id="progressWrap" class="hidden"><div id="progressBar"></div></div>
-    </section>
-
-    <section class="card" id="queueCard">
-      <div class="row-between">
-        <h2>4 · Queue <span id="queueCount" class="chip"></span> <span id="limitChip" class="chip"></span> <span id="queueMsg" class="chip"></span></h2>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <label style="display:flex;align-items:center;gap:4px;font-size:12px;"><input type="checkbox" id="selectAll"> Select All</label>
-          <button id="deleteSelected" class="secondary" disabled>Delete Selected</button>
-          <button id="postAll" class="primary">Post All Now</button>
+      <!-- PAGE WORKSPACE -->
+      <section id="pageView" class="hidden">
+        <div class="page-banner">
+          <div class="page-banner-info">
+            <span class="page-avatar" id="pageAvatar">A</span>
+            <div>
+              <h2 id="pageTitle">Page</h2>
+              <span class="sub" id="pageSubtitle">All posts below go to this page only</span>
+            </div>
+          </div>
+          <span id="limitChip" class="chip"></span>
         </div>
+
+        <section class="card" id="settingsCard">
+          <div class="card-header">
+            <div class="card-icon amber">⚙️</div>
+            <div>
+              <div class="step-num">Step 1</div>
+              <h2>Posting Schedule Settings</h2>
+            </div>
+          </div>
+          <p class="sub">Set the daily times when videos should post. When you spread or post videos, they’re placed on these exact times each day. Fine-tune any single video’s exact time later in the Queue below.</p>
+          <div class="grid2">
+            <label>Audience timezone (UK / USA)
+              <select id="timezone">
+                <optgroup label="United Kingdom">
+                  <option value="Europe/London">UK — London (GMT/BST)</option>
+                </optgroup>
+                <optgroup label="United States">
+                  <option value="America/New_York">USA — Eastern (New York)</option>
+                  <option value="America/Chicago">USA — Central (Chicago)</option>
+                  <option value="America/Denver">USA — Mountain (Denver)</option>
+                  <option value="America/Phoenix">USA — Arizona (Phoenix)</option>
+                  <option value="America/Los_Angeles">USA — Pacific (Los Angeles)</option>
+                  <option value="America/Anchorage">USA — Alaska (Anchorage)</option>
+                  <option value="Pacific/Honolulu">USA — Hawaii (Honolulu)</option>
+                </optgroup>
+              </select>
+            </label>
+            <label>Reels per day (max 4)
+              <select id="reelsPerDay"><option>1</option><option>2</option><option selected>3</option><option>4</option></select>
+            </label>
+            <label>Time between reels (hours, min)
+              <input type="number" id="minGap" min="1" max="4" value="2">
+            </label>
+          </div>
+          <p class="sub" style="margin:8px 0 0;font-size:12px;">🌍 All the posting times below are read in this timezone. Pick where your UK or USA audience is, and the schedule follows their local clock.</p>
+          <p class="sub" id="pktHint" style="margin:6px 0 0;font-size:12px;line-height:1.7;color:var(--blue,#2563eb);"></p>
+          <div id="patternBox" class="grid2" style="margin-top:12px;"></div>
+          <div class="preset-row" style="margin-top:10px;">
+            <span class="preset-label">Quick presets:</span>
+            <button class="chip-btn" data-preset="morning">🌅 Morning (8,11,14)</button>
+            <button class="chip-btn" data-preset="afternoon">☀️ Afternoon (12,15,19)</button>
+            <button class="chip-btn" data-preset="evening">🌆 Evening (17,20,22)</button>
+            <button class="chip-btn" data-preset="spread">📊 Spread (9,14,21)</button>
+          </div>
+
+          <div class="weekly-toggle" style="margin-top:16px;">
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px;font-weight:600;">
+              <input type="checkbox" id="weeklyEnabled"> 🗓️ Weekly planner — different times for each day
+            </label>
+            <p class="sub" style="margin:6px 0 0;">When on, the daily pattern above is ignored and each weekday uses its own times below. Leave a day empty to skip posting that day.</p>
+          </div>
+          <div id="weeklyBox" class="weekly-grid" style="display:none;margin-top:12px;"></div>
+
+          <div class="row-between" style="margin-top:14px;">
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px;"><input type="checkbox" id="autoSchedule"> Auto-schedule on folder load</label>
+            <div style="display:flex;gap:8px;">
+              <button id="learnPattern" class="ghost">Learn from posts</button>
+              <button id="saveSettings" class="primary"><span class="spinner"></span><span class="btn-text">Save Settings</span></button>
+            </div>
+          </div>
+          <p class="sub" style="margin:8px 0 0;font-size:12px;">💡 <b>Off (recommended):</b> imported videos wait as <b>Drafts</b> and post nothing until you hit “Post All Now” or “Spread All Queued”. <b>On:</b> videos auto-schedule to these times right after import.</p>
+          <div id="settingsMsg" class="chip" style="margin-top:8px;"></div>
+        </section>
+
+        <section class="card" id="aiCard">
+          <div class="card-header">
+            <div class="card-icon purple">🤖</div>
+            <div>
+              <div class="step-num">AI</div>
+              <h2>AI Captions (Groq)</h2>
+            </div>
+          </div>
+          <p class="sub">Auto-generate captions + hashtags from your metadata.json context. Manual captions always win — AI only fills empty ones.</p>
+          <div class="row-between">
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px;"><input type="checkbox" id="aiEnabled"> Enable AI captions on folder load</label>
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px;"><input type="checkbox" id="deleteAfterPost" checked> Delete folder video after successful post</label>
+          </div>
+          <div class="grid2" style="margin-top:12px;">
+            <label>AI Model
+              <select id="aiModel">
+                <option value="llama-3.3-70b-versatile">Llama 3.3 70B Versatile</option>
+                <option value="openai/gpt-oss-120b">GPT-OSS 120B</option>
+              </select>
+            </label>
+            <label>Groq API Key
+              <input type="password" id="aiApiKey" placeholder="gsk_... (get free at console.groq.com)" autocomplete="off">
+            </label>
+          </div>
+          <label style="display:block;margin-top:12px;">Custom AI instructions for this page (plain language)
+            <textarea id="aiPrompt" rows="4" placeholder="Example: This page is about luxury cars. Write captions in an exciting, premium tone, mention speed and design, and always add a question at the end to boost comments." style="width:100%;resize:vertical;font-family:inherit;"></textarea>
+          </label>
+          <p class="sub" style="margin:6px 0 0;font-size:12px;">💡 Write in plain language how the AI should write captions for <b>this page</b>. Each page can have its own instructions since the content differs. Leave empty to use the default style.</p>
+          <div class="row-between" style="margin-top:12px;">
+            <span id="aiKeyStatus" class="chip"></span>
+            <button id="saveAi" class="primary"><span class="spinner"></span><span class="btn-text">Save AI Settings</span></button>
+          </div>
+        </section>
+
+        <section class="card" id="folderCard">
+          <div class="card-header">
+            <div class="card-icon green">📂</div>
+            <div>
+              <div class="step-num">Step 2</div>
+              <h2>Load Videos</h2>
+            </div>
+          </div>
+          <p class="sub">Videos load into <b id="folderPageName">this page</b> only. Captions auto-import from metadata.json.</p>
+          <input type="text" id="folderPath" placeholder="D:\videos\batch-1" autocomplete="off" aria-label="Folder path to load videos from">
+          <div class="row-between" style="margin-top:4px;">
+            <div style="display:flex;gap:8px;">
+              <button id="loadFolder" class="primary"><span class="spinner"></span><span class="btn-text">Load Folder</span></button>
+              <button id="verifyFolder" class="ghost"><span class="spinner"></span><span class="btn-text">🔍 Verify Match</span></button>
+            </div>
+            <span class="sub" style="margin:0;">or</span>
+            <label class="dropzone small" id="dropzone">
+              <input type="file" id="fileInput" webkitdirectory multiple hidden>
+              <span>📁 Drop folder / browse</span>
+            </label>
+          </div>
+          <div id="uploadMsg" class="chip" style="margin-top:8px;"></div>
+          <div id="progressWrap" class="hidden"><div id="progressBar"></div></div>
+
+          <div class="row-between" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border,#2a2a2a);">
+            <label style="flex:1;">🔗 Sync folder for this page (auto-imports new videos every 5 min)
+              <input type="text" id="syncFolder" placeholder="D:\videos\auto-sync" autocomplete="off">
+            </label>
+          </div>
+          <div class="row-between" style="margin-top:8px;">
+            <div style="display:flex;gap:8px;">
+              <button id="saveSyncFolder" class="ghost"><span class="spinner"></span><span class="btn-text">Save Sync Folder</span></button>
+              <button id="syncNow" class="primary"><span class="spinner"></span><span class="btn-text">🔄 Sync Now</span></button>
+            </div>
+            <span id="syncMsg" class="chip"></span>
+          </div>
+        </section>
+
+        <section class="card" id="queueCard">
+          <div class="card-header">
+            <div class="card-icon purple">🎬</div>
+            <div>
+              <div class="step-num">Step 3</div>
+              <h2>Queue</h2>
+            </div>
+            <span id="queueCount" class="chip"></span>
+          </div>
+          <p class="sub" style="margin-top:6px;">Videos start as <b>Drafts</b> (nothing posts automatically). Give them times with <b>“Spread All Queued”</b> below, or hit <b>“Post All Now”</b> to start posting one-by-one at safe intervals. Each row’s time box lets you fine-tune a single video.</p>
+          <div class="row-between" style="margin-top:8px;">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;"><input type="checkbox" id="selectAll"> Select All</label>
+            <div style="display:flex;gap:8px;">
+              <button id="refreshQueue" class="ghost">🔄 Refresh</button>
+              <button id="aiCaptionAll" class="ghost"><span class="spinner"></span><span class="btn-text">🤖 AI Captions</span></button>
+              <button id="clearPosted" class="ghost"><span class="spinner"></span><span class="btn-text">🧹 Clear Posted</span></button>
+              <button id="deleteSelected" class="danger" disabled>Delete Selected</button>
+              <button id="scheduleAll" class="ghost"><span class="spinner"></span><span class="btn-text">📅 Schedule to Times</span></button>
+              <button id="postAll" class="primary"><span class="spinner"></span><span class="btn-text">Post All Now</span></button>
+            </div>
+          </div>
+          <div class="tabs" id="queueTabs">
+            <button class="tab active" data-tab="all">All <span class="tab-count" id="countAll">0</span></button>
+            <button class="tab" data-tab="queued">Queued <span class="tab-count" id="countQueued">0</span></button>
+            <button class="tab" data-tab="failed">Failed <span class="tab-count" id="countFailed">0</span></button>
+            <button class="tab" data-tab="posted">Posted <span class="tab-count" id="countPosted">0</span></button>
+          </div>
+          <div class="queue-toolbar" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0;">
+            <select id="queueFilterStatus" style="width:auto;min-width:140px;padding:8px 12px;">
+              <option value="">All statuses</option>
+              <option value="queued">Queued</option>
+              <option value="processing">Processing</option>
+              <option value="posted">Posted</option>
+              <option value="failed">Failed</option>
+              <option value="duplicate">Duplicate</option>
+            </select>
+            <input type="text" id="queueSearch" placeholder="Search filename or caption..." style="flex:1;min-width:200px;padding:8px 12px;">
+            <button id="retrySelected" class="secondary" disabled>Retry Selected</button>
+            <button id="cancelSelected" class="ghost" disabled>Cancel Selected</button>
+            <button id="rescheduleSelected" class="ghost" disabled>Reschedule Selected</button>
+          </div>
+          <div id="queueStats" style="margin:10px 0;"></div>
+          <div id="queueList"></div>
+        </section>
+
+        <section class="card" id="reportsCard">
+          <div class="card-header">
+            <div class="card-icon blue">📊</div>
+            <div>
+              <div class="step-num">Reports</div>
+              <h2>Posting Analytics</h2>
+            </div>
+          </div>
+          <p class="sub">Understand what works. See success rates, best posting times, and common errors across your queue.</p>
+          <div class="row-between" style="margin-bottom:12px;">
+            <label>Range
+              <select id="reportRange">
+                <option value="7d">Last 7 days</option>
+                <option value="14d">Last 14 days</option>
+                <option value="30d">Last 30 days</option>
+                <option value="90d">Last 90 days</option>
+              </select>
+            </label>
+            <button id="refreshReports" class="ghost"><span class="spinner"></span><span class="btn-text">🔄 Refresh</span></button>
+          </div>
+          <div id="reportSummary" style="margin-bottom:12px;"></div>
+          <div id="reportAnalytics"></div>
+        </section>
+
+        <section class="card" id="notificationsCard">
+          <div class="card-header">
+            <div class="card-icon green">🔔</div>
+            <div>
+              <div class="step-num">Notifications</div>
+              <h2>Webhook Settings</h2>
+            </div>
+          </div>
+          <p class="sub">Get alerts in Discord, Slack, Telegram, or email when posts succeed, fail, or hit rate limits.</p>
+          <div class="grid2">
+            <label>Discord Webhook
+              <input type="text" id="discord_webhook" placeholder="https://discord.com/api/webhooks/..." autocomplete="off">
+            </label>
+            <label>Slack Webhook
+              <input type="text" id="slack_webhook" placeholder="https://hooks.slack.com/services/..." autocomplete="off">
+            </label>
+            <label>Telegram Bot Token
+              <input type="text" id="telegram_bot_token" placeholder="123456:ABC-DEF..." autocomplete="off">
+            </label>
+            <label>Telegram Chat ID
+              <input type="text" id="telegram_chat_id" placeholder="@channel or 123456789" autocomplete="off">
+            </label>
+            <label>Email Address
+              <input type="email" id="email_address" placeholder="you@example.com" autocomplete="off">
+            </label>
+          </div>
+          <div class="row-between" style="margin-top:12px;flex-wrap:wrap;gap:10px;">
+            <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="notify_on_success"> Notify on success</label>
+            <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="notify_on_failure"> Notify on failure</label>
+            <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="notify_on_rate_limit"> Notify on rate limit</label>
+            <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="notify_on_summary"> Daily summary</label>
+          </div>
+          <div class="row-between" style="margin-top:12px;">
+            <span id="notifyMsg" class="chip"></span>
+            <div style="display:flex;gap:8px;">
+              <button id="testNotification" class="ghost"><span class="spinner"></span><span class="btn-text">Send Test</span></button>
+              <button id="saveNotifications" class="primary"><span class="spinner"></span><span class="btn-text">Save Settings</span></button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" id="previewCard">
+          <div class="card-header">
+            <div class="card-icon blue">📅</div>
+            <div>
+              <div class="step-num">Step 4</div>
+              <h2>Schedule Planner</h2>
+            </div>
+          </div>
+          <p class="sub">Drag any video to a different day to reschedule it. Use bulk spread to auto-distribute all queued videos across a campaign.</p>
+
+          <div class="planner-toolbar">
+            <div class="planner-range">
+              <label>Show
+                <select id="previewDays">
+                  <option value="7" selected>7 days</option>
+                  <option value="14">14 days</option>
+                  <option value="30">30 days</option>
+                </select>
+              </label>
+            </div>
+            <div class="planner-bulk">
+              <label>Start
+                <input type="date" id="campaignStart">
+              </label>
+              <label>End (optional)
+                <input type="date" id="campaignEnd">
+              </label>
+              <button id="bulkSpread" class="primary sm"><span class="spinner"></span><span class="btn-text">⚡ Spread All Queued</span></button>
+            </div>
+          </div>
+          <div id="bulkMsg" class="chip" style="margin:8px 0;"></div>
+          <div id="previewGrid"></div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <div id="toasts" role="status" aria-live="polite" aria-atomic="false"></div>
+
+  <!-- License / server-mode auth + credits modal -->
+  <div class="modal-overlay" id="licenseModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="licenseModalTitle" style="max-width:460px;">
+      <div class="modal-header">
+        <h3 id="licenseModalTitle">Sign in</h3>
+        <button class="modal-close" id="licenseModalClose" type="button" aria-label="Close sign in dialog">✕</button>
       </div>
-      <div id="queueList"></div>
-    </section>
+      <div id="licenseModalBody" style="padding:18px;display:flex;flex-direction:column;gap:14px;">
 
-    <section class="card" id="previewCard">
-      <h2>5 · Next 7 Days Plan</h2>
-      <p class="sub">Pattern slots (grey) + assigned videos (blue) — your next week at a glance.</p>
-      <div id="previewGrid"></div>
-    </section>
-  </main>
+        <div id="licenseAuthPane">
+          <div class="tabs" style="display:flex;gap:8px;margin-bottom:12px;">
+            <button id="tabLoginBtn" class="primary" style="flex:1;">Login</button>
+            <button id="tabSignupBtn" class="ghost" style="flex:1;">Sign up</button>
+          </div>
+          <label style="display:block;font-size:13px;margin-bottom:4px;">Email</label>
+          <input type="email" id="licenseEmailInput" placeholder="you@example.com" autocomplete="username" style="width:100%;margin-bottom:10px;">
+          <label style="display:block;font-size:13px;margin-bottom:4px;">Password</label>
+          <input type="password" id="licensePassInput" placeholder="••••••••" autocomplete="current-password" style="width:100%;margin-bottom:14px;">
+          <button id="licenseSubmitBtn" class="primary" style="width:100%;"><span class="spinner"></span><span class="btn-text">Login</span></button>
+        </div>
 
-  <script src="app.js?v=6"></script>
+        <div id="licenseAccountPane" class="hidden">
+          <div class="card" style="padding:14px;margin-bottom:12px;">
+            <div style="font-size:13px;color:#64748b;">Signed in as</div>
+            <div id="licenseAccountEmail" style="font-weight:600;"></div>
+            <div style="margin-top:8px;font-size:15px;">⚡ <b id="licenseAccountCredits">0</b> credits</div>
+          </div>
+
+          <div style="font-size:13px;margin:6px 0;font-weight:600;">Connect a Facebook token to the server</div>
+          <p class="sub" style="font-size:12px;margin-bottom:6px;">In server mode your page token is stored on the license server and never on this machine, so posting always spends a credit.</p>
+          <textarea id="licenseTokenInput" placeholder="Paste Facebook user token (pages_manage_posts, publish_video)" rows="2" aria-label="Facebook user token" style="width:100%;margin-bottom:8px;"></textarea>
+          <button id="licenseConnectBtn" class="primary" style="width:100%;margin-bottom:14px;"><span class="spinner"></span><span class="btn-text">Connect token</span></button>
+          <div id="licenseServerPages" class="sub" style="font-size:12px;margin-bottom:14px;"></div>
+
+          <div style="font-size:13px;margin:6px 0;font-weight:600;">Buy credits</div>
+          <div style="display:flex;gap:8px;margin-bottom:14px;">
+            <button class="ghost buyPack" data-price="100" style="flex:1;">100</button>
+            <button class="ghost buyPack" data-price="500" style="flex:1;">500</button>
+            <button class="ghost buyPack" data-price="1000" style="flex:1;">1000</button>
+          </div>
+
+          <button id="licenseLogoutBtn" class="ghost" style="width:100%;">Log out</button>
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+
+  <div class="modal-overlay" id="videoModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-header">
+        <h3 id="modalTitle">Video Preview</h3>
+        <button class="modal-close" id="modalClose" type="button" aria-label="Close video preview">✕</button>
+      </div>
+      <video id="modalVideo" controls></video>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="verifyModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="verifyModalTitle" style="max-width:640px;">
+      <div class="modal-header">
+        <h3 id="verifyModalTitle">🔍 Metadata Match Report</h3>
+        <button class="modal-close" id="verifyClose" type="button" aria-label="Close match report">✕</button>
+      </div>
+      <div id="verifyBody"></div>
+    </div>
+  </div>
+
+  <script src="app.js?v=21"></script>
 </body>
 </html>

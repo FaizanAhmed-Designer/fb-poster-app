@@ -41,21 +41,31 @@ function isRateLimit(err) {
     /\(#368\)|rate limit|temporarily blocked|temporarily unavailable/i.test(String(err?.message || ''));
 }
 
+async function checkTokenScopes(token) {
+  const dbg = await fbGet(`https://graph.facebook.com/${API}/debug_token?input_token=${encodeURIComponent(token)}&access_token=${encodeURIComponent(token)}`);
+  const scopes = dbg?.data?.scopes || [];
+  const hasPost = scopes.includes('pages_manage_posts') || scopes.includes('publish_video');
+  return { hasPost, scopes };
+}
+
 async function resolvePageToken(token) {
   const me = await fbGet(`https://graph.facebook.com/${API}/me?fields=name,id&access_token=${encodeURIComponent(token)}`);
   if (!me || me.error || !me.id) throw new Error(me?.error?.message || 'Invalid Facebook token');
-  if (me.id.startsWith('Page') || (me.name && /^Page\b/.test(me.name))) {
-    const info = await fbGet(`https://graph.facebook.com/${API}/${me.id}?fields=name,id,access_token&access_token=${encodeURIComponent(token)}`);
-    if (info && !info.error && info.access_token) {
-      const page = { id: info.id, name: info.name, access_token: info.access_token };
-      return { user: null, page, pages: [page] };
-    }
+  const accounts = await fbGet(`https://graph.facebook.com/${API}/me/accounts?fields=id,name,access_token&access_token=${encodeURIComponent(token)}`);
+  const pages = (accounts?.data || []).filter(p => p.access_token);
+  if (pages.length) {
+    const { hasPost } = await checkTokenScopes(pages[0].access_token);
+    if (!hasPost) throw new Error('Token is missing pages_manage_posts permission. Regenerate your token with pages_manage_posts scope enabled in Meta Business Suite or Graph API Explorer.');
+    return { user: { id: me.id, name: me.name }, page: pages[0], pages };
   }
-  const accounts = await fbGet(`https://graph.facebook.com/${API}/me/accounts?access_token=${encodeURIComponent(token)}`);
-  const pages = accounts?.data || [];
-  if (!pages.length) throw new Error(accounts?.error?.message || 'No pages found for this token');
-  const page = pages[0];
-  return { user: { id: me.id, name: me.name }, page, pages };
+  const info = await fbGet(`https://graph.facebook.com/${API}/${me.id}?fields=name,id,access_token&access_token=${encodeURIComponent(token)}`);
+  if (info && !info.error && info.access_token) {
+    const { hasPost } = await checkTokenScopes(info.access_token);
+    if (!hasPost) throw new Error('Page token is missing pages_manage_posts permission. Regenerate your token with pages_manage_posts scope enabled.');
+    const page = { id: info.id, name: info.name, access_token: info.access_token };
+    return { user: null, page, pages: [page] };
+  }
+  throw new Error(accounts?.error?.message || 'No pages found — token needs pages_manage_posts permission');
 }
 
 async function getUploadStatus({ videoId, token }) {

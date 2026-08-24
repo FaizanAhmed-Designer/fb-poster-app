@@ -1,23 +1,75 @@
 const DEFAULT_SETTINGS = {
   reels_per_day: 3,
   min_gap_minutes: 120,
-  jitter_min: 10,
-  jitter_max: 60,
+  jitter_min: 0,
+  jitter_max: 0,
   pattern: ['12:00', '15:00', '19:00'],
-  auto_schedule: true,
+  auto_schedule: false,
+  ai_enabled: false,
+  ai_model: 'llama-3.3-70b-versatile',
+  ai_api_key: '',
+  delete_after_post: true,
+  weekly_enabled: false,
+  weekly_pattern: null,
+  sync_folder: '',
+  timezone: 'Europe/London',
+  ai_prompt: '',
 };
+
+const AI_MODELS = ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b'];
+
+// Timezones we support (UK + USA audiences only).
+const ALLOWED_TIMEZONES = [
+  'Europe/London',
+  'America/New_York',
+  'America/Chicago',
+  'America/Denver',
+  'America/Los_Angeles',
+  'America/Phoenix',
+  'America/Anchorage',
+  'Pacific/Honolulu',
+];
+
+function validTimezone(tz) {
+  return typeof tz === 'string' && ALLOWED_TIMEZONES.includes(tz);
+}
 
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const MAX_PATTERN = 4;
+const DAY_KEYS = ['0', '1', '2', '3', '4', '5', '6'];
 
 function validTime(t) {
   return typeof t === 'string' && TIME_RE.test(t);
+}
+
+function sortTimes(times) {
+  return [...times].sort((a, b) => {
+    const [ah, am] = a.split(':').map(Number);
+    const [bh, bm] = b.split(':').map(Number);
+    return (ah * 60 + am) - (bh * 60 + bm);
+  });
 }
 
 function validatePattern(entries) {
   if (!Array.isArray(entries)) return null;
   const times = [...new Set(entries.filter(validTime))].slice(0, MAX_PATTERN);
   return times.length ? times : null;
+}
+
+// Weekly pattern: { "0": ["09:00"], "1": [], ... } keyed by JS day-of-week (0=Sun).
+// A day with an empty array means "no posts that day". Returns null if input is unusable.
+function validateWeeklyPattern(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const out = {};
+  let anyValid = false;
+  for (const key of DAY_KEYS) {
+    const raw = obj[key];
+    if (!Array.isArray(raw)) { out[key] = []; continue; }
+    const times = sortTimes([...new Set(raw.filter(validTime))]).slice(0, MAX_PATTERN);
+    out[key] = times;
+    if (times.length) anyValid = true;
+  }
+  return anyValid ? out : null;
 }
 
 function mergeSettings(row) {
@@ -28,6 +80,13 @@ function mergeSettings(row) {
   };
   const minGap = num(r.min_gap_minutes, DEFAULT_SETTINGS.min_gap_minutes);
   const jitterMin = Math.min(120, Math.max(0, num(r.jitter_min, DEFAULT_SETTINGS.jitter_min)));
+  let weekly = null;
+  if (r.weekly_pattern != null) {
+    const parsed = typeof r.weekly_pattern === 'string'
+      ? (() => { try { return JSON.parse(r.weekly_pattern); } catch { return null; } })()
+      : r.weekly_pattern;
+    weekly = validateWeeklyPattern(parsed);
+  }
   return {
     reels_per_day: Math.min(4, Math.max(1, num(r.reels_per_day, DEFAULT_SETTINGS.reels_per_day))),
     min_gap_minutes: Math.min(240, Math.max(60, minGap)),
@@ -35,13 +94,84 @@ function mergeSettings(row) {
     jitter_max: Math.min(120, Math.max(jitterMin, num(r.jitter_max, DEFAULT_SETTINGS.jitter_max))),
     pattern: validatePattern(r.pattern) || [...DEFAULT_SETTINGS.pattern],
     auto_schedule: typeof r.auto_schedule === 'boolean' ? r.auto_schedule : DEFAULT_SETTINGS.auto_schedule,
+    ai_enabled: typeof r.ai_enabled === 'boolean' ? r.ai_enabled : DEFAULT_SETTINGS.ai_enabled,
+    ai_model: AI_MODELS.includes(r.ai_model) ? r.ai_model : DEFAULT_SETTINGS.ai_model,
+    ai_api_key: typeof r.ai_api_key === 'string' ? r.ai_api_key : DEFAULT_SETTINGS.ai_api_key,
+    delete_after_post: typeof r.delete_after_post === 'boolean' ? r.delete_after_post : DEFAULT_SETTINGS.delete_after_post,
+    weekly_enabled: typeof r.weekly_enabled === 'boolean' ? r.weekly_enabled : DEFAULT_SETTINGS.weekly_enabled,
+    weekly_pattern: weekly,
+    sync_folder: typeof r.sync_folder === 'string' ? r.sync_folder : DEFAULT_SETTINGS.sync_folder,
+    timezone: validTimezone(r.timezone) ? r.timezone : DEFAULT_SETTINGS.timezone,
+    ai_prompt: typeof r.ai_prompt === 'string' ? r.ai_prompt.slice(0, 2000) : DEFAULT_SETTINGS.ai_prompt,
   };
 }
 
 function minutesToMs(m) { return m * 60 * 1000; }
 function randInt(a, b) { return Math.floor(Math.random() * (b - a + 1)) + a; }
 
-function planSchedule(s, count, now) {
+// Returns the offset (ms) of a timezone at a given instant: (wall-clock-as-UTC) - instant.
+function tzOffsetMs(tz, date) {
+  try {
+    const dtf = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, hour12: false,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+    });
+    const map = {};
+    for (const p of dtf.formatToParts(date)) map[p.type] = p.value;
+    let hour = Number(map.hour);
+    if (hour === 24) hour = 0;
+    const asUTC = Date.UTC(Number(map.year), Number(map.month) - 1, Number(map.day), hour, Number(map.minute), Number(map.second));
+    return asUTC - date.getTime();
+  } catch { return 0; }
+}
+
+// Build the UTC instant for a wall-clock time (h:m) on the calendar day `day`
+// interpreted in timezone `tz`. Falls back to server-local time if tz missing.
+function zonedSlot(day, h, m, tz) {
+  if (!tz) return new Date(day.getFullYear(), day.getMonth(), day.getDate(), h, m);
+  const guessUTC = Date.UTC(day.getFullYear(), day.getMonth(), day.getDate(), h, m);
+  const off1 = tzOffsetMs(tz, new Date(guessUTC));
+  let utc = guessUTC - off1;
+  const off2 = tzOffsetMs(tz, new Date(utc));
+  if (off2 !== off1) utc = guessUTC - off2;
+  return new Date(utc);
+}
+
+// Format a Date's wall-clock "HH:MM" as seen in timezone `tz`.
+function formatInZone(date, tz) {
+  if (!tz) return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+  try {
+    const dtf = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour12: false, hour: '2-digit', minute: '2-digit' });
+    const map = {};
+    for (const p of dtf.formatToParts(date)) map[p.type] = p.value;
+    let hh = map.hour === '24' ? '00' : map.hour;
+    return `${hh}:${map.minute}`;
+  } catch {
+    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+  }
+}
+
+// Returns {year, month, date, dow} of an instant as seen in timezone `tz`.
+function zonedDayParts(date, tz) {
+  if (!tz) return { year: date.getFullYear(), month: date.getMonth(), date: date.getDate(), dow: date.getDay() };
+  try {
+    const dtf = new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short' });
+    const map = {};
+    for (const p of dtf.formatToParts(date)) map[p.type] = p.value;
+    const dowMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    return { year: Number(map.year), month: Number(map.month) - 1, date: Number(map.day), dow: dowMap[map.weekday] };
+  } catch {
+    return { year: date.getFullYear(), month: date.getMonth(), date: date.getDate(), dow: date.getDay() };
+  }
+}
+
+// Returns the list of daily slot times ("HH:MM") for a given day-of-week (0=Sun),
+// honoring a weekly pattern when enabled, otherwise the flat daily pattern.
+function slotsForDay(s, dow) {
+  if (s.weekly_enabled && s.weekly_pattern) {
+    return sortTimes(s.weekly_pattern[String(dow)] || []).slice(0, s.reels_per_day);
+  }
   const slots = [...s.pattern];
   while (slots.length && slots.length < s.reels_per_day) {
     const last = slots[slots.length - 1].split(':').map(Number);
@@ -49,31 +179,87 @@ function planSchedule(s, count, now) {
     if (m >= 24 * 60) break;
     slots.push(`${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`);
   }
-  const daySlots = slots.slice(0, s.reels_per_day);
+  return sortTimes(slots.slice(0, s.reels_per_day));
+}
+
+// Core planner. Produces `count` future Date slots starting from `now`, walking
+// forward day-by-day, honoring per-day slots, min-gap and jitter. Supports an
+// optional campaign window: `startDate` (don't post before) and `endDate`
+// (don't post after). Returns as many slots as fit (may be < count if endDate caps it).
+function planSchedule(s, count, now, opts = {}) {
+  const tz = s.timezone || null;
+  const startBoundary = opts.startDate ? new Date(opts.startDate) : now;
+  const effectiveNow = startBoundary > now ? startBoundary : now;
+  const endBoundary = opts.endDate ? new Date(opts.endDate) : null;
   const times = [];
-  let day = new Date(now);
-  day.setSeconds(0, 0);
+  const dp0 = zonedDayParts(effectiveNow, tz);
+  let cursor = { year: dp0.year, month: dp0.month, date: dp0.date, dow: dp0.dow };
   let prev = null;
   let guard = 0;
   while (times.length < count) {
-    if (++guard > 2000) throw new Error('planSchedule: could not fit schedule');
+    if (++guard > 3660) break; // ~10 years of days; avoid infinite loop on empty patterns
+    const dayObj = { getFullYear: () => cursor.year, getMonth: () => cursor.month, getDate: () => cursor.date };
+    const daySlots = slotsForDay(s, cursor.dow);
     for (const t of daySlots) {
       const [h, m] = t.split(':').map(Number);
-      const slot = new Date(day.getFullYear(), day.getMonth(), day.getDate(), h, m);
-      if (slot > now) {
+      const slot = zonedSlot(dayObj, h, m, tz);
+      if (slot > effectiveNow) {
         let cand = new Date(slot.getTime() + randInt(s.jitter_min, s.jitter_max) * 60000);
         if (prev) {
           const minAt = prev.getTime() + minutesToMs(s.min_gap_minutes);
           if (cand.getTime() < minAt) cand = new Date(minAt);
         }
+        if (endBoundary && cand > endBoundary) return times;
         times.push(cand);
         prev = cand;
         if (times.length >= count) break;
       }
     }
-    day = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
+    const next = new Date(Date.UTC(cursor.year, cursor.month, cursor.date + 1, 12));
+    cursor = { year: next.getUTCFullYear(), month: next.getUTCMonth(), date: next.getUTCDate(), dow: next.getUTCDay() };
+    const nextMidnight = zonedSlot({ getFullYear: () => cursor.year, getMonth: () => cursor.month, getDate: () => cursor.date }, 0, 0, tz);
+    if (endBoundary && nextMidnight > endBoundary) break;
+  }
+  // Backward-compatible contract: without a campaign end date, the caller expects
+  // exactly `count` slots. If the pattern is degenerate (e.g. empty), fail loudly
+  // instead of returning a short list. With an endDate, a partial list is valid.
+  if (!endBoundary && times.length < count) {
+    throw new Error('could not fit schedule — check your posting pattern/times');
   }
   return times;
 }
 
-module.exports = { DEFAULT_SETTINGS, validTime, validatePattern, mergeSettings, planSchedule };
+// How many posts can physically fit between now (or startDate) and endDate given
+// the pattern + reels_per_day. Used to warn the user before a bulk spread.
+function capacityInRange(s, now, startDate, endDate) {
+  const tz = s.timezone || null;
+  const start = startDate ? new Date(startDate) : now;
+  const end = endDate ? new Date(endDate) : null;
+  if (!end) return Infinity;
+  const effectiveNow = start > now ? start : now;
+  const dp0 = zonedDayParts(effectiveNow, tz);
+  let cursor = { year: dp0.year, month: dp0.month, date: dp0.date, dow: dp0.dow };
+  let capacity = 0;
+  let guard = 0;
+  for (;;) {
+    if (++guard > 3660) break;
+    const dayStart = zonedSlot({ getFullYear: () => cursor.year, getMonth: () => cursor.month, getDate: () => cursor.date }, 0, 0, tz);
+    if (dayStart > end) break;
+    const dayObj = { getFullYear: () => cursor.year, getMonth: () => cursor.month, getDate: () => cursor.date };
+    for (const t of slotsForDay(s, cursor.dow)) {
+      const [h, m] = t.split(':').map(Number);
+      const slot = zonedSlot(dayObj, h, m, tz);
+      if (slot > effectiveNow && slot <= end) capacity++;
+    }
+    const next = new Date(Date.UTC(cursor.year, cursor.month, cursor.date + 1, 12));
+    cursor = { year: next.getUTCFullYear(), month: next.getUTCMonth(), date: next.getUTCDate(), dow: next.getUTCDay() };
+  }
+  return capacity;
+}
+
+module.exports = {
+  DEFAULT_SETTINGS, AI_MODELS, DAY_KEYS, ALLOWED_TIMEZONES,
+  validTime, validTimezone, validatePattern, validateWeeklyPattern, sortTimes,
+  mergeSettings, slotsForDay, planSchedule, capacityInRange,
+  zonedSlot, formatInZone, zonedDayParts,
+};

@@ -6,12 +6,10 @@ const multer = require('multer');
 require('dotenv').config();
 
 process.on('uncaughtException', (err) => {
-  console.error('[CRASH] Uncaught Exception:', err);
-  process.exit(1);
+  console.error('[ERROR] Uncaught Exception (server continues):', err);
 });
 process.on('unhandledRejection', (reason) => {
-  console.error('[CRASH] Unhandled Rejection:', reason);
-  process.exit(1);
+  console.error('[ERROR] Unhandled Rejection (server continues):', reason);
 });
 
 const app = express();
@@ -21,7 +19,10 @@ const LOCAL_USER = 'local-user';
 
 const UPLOAD_ROOT = path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOAD_ROOT, { recursive: true });
+const BACKUP_ROOT = path.join(__dirname, 'backups');
+fs.mkdirSync(BACKUP_ROOT, { recursive: true });
 const MAX_FOLDER_VIDEO_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
+const ADMIN_API_KEY = process.env.ADMIN_API_KEY || 'change-me-admin-key';
 
 function hashFile(fp) {
   return new Promise((resolve, reject) => {
@@ -38,201 +39,591 @@ app.get('/terms', (req, res) => res.sendFile(path.join(__dirname, 'terms.html'))
 app.get('/health', (req, res) => res.json({ ok: true, service: 'fb-poster', now: new Date().toISOString() }));
 app.get('/api/health', (req, res) => res.json({ ok: true, service: 'fb-poster', now: new Date().toISOString() }));
 
-const { resolvePageToken } = require('./fb.cjs');
+function parseSemver(v) {
+  const m = String(v || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+function isNewerVersion(a, b) {
+  const va = parseSemver(a), vb = parseSemver(b);
+  if (!va || !vb) return false;
+  for (let i = 0; i < 3; i++) { if (vb[i] !== va[i]) return vb[i] > va[i]; }
+  return false;
+}
+function readAppVersion() {
+  try { return String(require('./package.json').version || '0.0.0'); } catch { return '0.0.0'; }
+}
+function readLatestRelease() {
+  try {
+    const raw = fs.readFileSync(path.join(__dirname, 'latest.json'), 'utf8');
+    const j = JSON.parse(raw);
+    return { version: String(j.version || ''), notes: String(j.notes || ''), url: String(j.url || '') };
+  } catch { return null; }
+}
+
+app.get('/api/version', (req, res) => {
+  const current = readAppVersion();
+  const latest = readLatestRelease();
+  const updateAvailable = !!(latest && latest.version && isNewerVersion(current, latest.version));
+  res.json({
+    ok: true,
+    current,
+    latest: latest ? latest.version : current,
+    updateAvailable,
+    notes: updateAvailable ? latest.notes : '',
+    url: updateAvailable ? latest.url : '',
+    checkedAt: new Date().toISOString(),
+  });
+});
+
 const { pool, init } = require('./localdb.cjs');
 const { startScheduler, postNow } = require('./scheduler.cjs');
 
-const { DEFAULT_SETTINGS, mergeSettings, validatePattern, planSchedule } = require('./scheduling.cjs');
+const { DEFAULT_SETTINGS, AI_MODELS, DAY_KEYS, mergeSettings, validatePattern, validateWeeklyPattern, planSchedule, capacityInRange, slotsForDay, formatInZone, zonedDayParts } = require('./scheduling.cjs');
 const { getUsage24h, getUsage1h } = require('./limits.cjs');
+const { generateCaption, formatCaption } = require('./aicaption.cjs');
+const accounts = require('./accounts.cjs');
+const license = require('./licenseClient.cjs');
+const { notifyChannels } = require('./notify.cjs');
 
-async function getSettings() {
-  const { rows } = await pool.query('select * from settings where user_id = $1', [LOCAL_USER]);
-  return mergeSettings(rows[0]);
+// Per-page settings resolver (each page keeps its own schedule/pattern).
+async function getSettings(pageId) {
+  return accounts.getPageSettings(pageId, LOCAL_USER);
 }
 
-// ---------- Facebook ----------
+// ---------- Accounts (each account holds one token + its pages) ----------
 
-app.post('/api/fb/connect', async (req, res) => {
+app.get('/api/accounts', async (req, res) => {
+  try {
+    const list = await accounts.listAccounts(LOCAL_USER);
+    res.json({ accounts: list });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/accounts', async (req, res) => {
+  try {
+    const acc = await accounts.createAccount(req.body?.name, LOCAL_USER);
+    res.json({ ok: true, account: acc });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+app.patch('/api/accounts/:id', async (req, res) => {
+  try {
+    const ok = await accounts.renameAccount(req.params.id, req.body?.name, LOCAL_USER);
+    if (!ok) return res.status(404).json({ error: 'Account not found' });
+    res.json({ ok: true });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+app.delete('/api/accounts/:id', async (req, res) => {
+  try {
+    const ok = await accounts.deleteAccount(req.params.id, LOCAL_USER);
+    if (!ok) return res.status(404).json({ error: 'Account not found' });
+    res.json({ ok: true });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// Attach/refresh a token to an account. Its pages appear under the account.
+app.post('/api/accounts/:id/connect', async (req, res) => {
   const token = String(req.body?.token || '').trim();
   if (!token) return res.status(400).json({ error: 'Token required' });
   try {
-    const { user, page, pages } = await resolvePageToken(token);
-    await pool.query(
-      `insert into fb_profile (user_id, fb_user_token, fb_page_token, fb_page_id, fb_page_name, fb_pages, token_expires_at)
-       values ($1,$2,$3,$4,$5,$6, now() + interval '60 days')
-       on conflict (user_id) do update set
-         fb_user_token = excluded.fb_user_token,
-         fb_page_token = excluded.fb_page_token,
-         fb_page_id = excluded.fb_page_id,
-         fb_page_name = excluded.fb_page_name,
-         fb_pages = excluded.fb_pages,
-         token_expires_at = excluded.token_expires_at`,
-      [LOCAL_USER, user ? token : null, page.access_token, page.id, page.name, JSON.stringify(pages)]
-    );
-    res.json({ connected: true, page: { id: page.id, name: page.name }, pages: pages.map(p => ({ id: p.id, name: p.name })) });
+    const r = await accounts.connectToken(req.params.id, token, LOCAL_USER);
+    res.json({ ok: true, ...r });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// Remove the token but KEEP the account, its pages' queue and stats intact.
+app.post('/api/accounts/:id/disconnect', async (req, res) => {
+  try {
+    await accounts.disconnectToken(req.params.id, LOCAL_USER);
+    res.json({ ok: true });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+async function validPageId(pageId) {
+  const resolved = await accounts.resolvePageAcrossAccounts(pageId, LOCAL_USER);
+  return resolved ? { id: pageId, name: resolved.pageName } : null;
+}
+
+// ---------- Settings (per-page) ----------
+
+app.get('/api/settings', async (req, res) => {
+  const pageId = String(req.query?.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  if (!await validPageId(pageId)) return res.status(400).json({ error: 'Invalid page — connect its account first' });
+  try {
+    const s = await getSettings(pageId);
+    res.json({ ...s, ai_api_key: s.ai_api_key ? '••••••••' + s.ai_api_key.slice(-4) : '', ai_api_key_set: !!s.ai_api_key });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/settings', async (req, res) => {
+  const b = req.body || {};
+  const pageId = String(b.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  if (!await validPageId(pageId)) return res.status(400).json({ error: 'Invalid page — connect its account first' });
+  try {
+    await accounts.savePageSettings(pageId, b, LOCAL_USER);
+    const rawKey = String(b.ai_api_key || '').trim();
+    if (rawKey && !rawKey.startsWith('••••')) await accounts.setAppAiKey(rawKey, LOCAL_USER);
+
+    // Apply the freshly-saved Step-1 times to existing DRAFT posts (queued rows
+    // that have no scheduled_for yet), so the times set above flow down onto them.
+    let scheduledDrafts = 0;
+    try {
+      const s = await getSettings(pageId);
+      const { rows: drafts } = await pool.query(
+        `select id from queue where user_id = $1 and page_id = $2 and status = 'queued' and scheduled_for is null
+         order by created_at`,
+        [LOCAL_USER, pageId]
+      );
+      if (drafts.length) {
+        const times = planSchedule(s, drafts.length, new Date());
+        const applied = Math.min(times.length, drafts.length);
+        for (let i = 0; i < applied; i++) {
+          await pool.query(
+            `update queue set scheduled_for = $1, status = 'queued', error = null where id = $2 and scheduled_for is null`,
+            [times[i].toISOString(), drafts[i].id]
+          );
+        }
+        scheduledDrafts = applied;
+      }
+    } catch (schedErr) {
+      console.error('[settings] draft scheduling skipped:', schedErr.message);
+    }
+
+    res.json({ ok: true, scheduledDrafts });
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
 });
 
-app.get('/api/fb/status', async (req, res) => {
-  const { rows } = await pool.query('select * from fb_profile where user_id = $1', [LOCAL_USER]);
-  const p = rows[0];
-  res.json({
-    connected: !!(p?.fb_page_id),
-    page: p?.fb_page_id ? { id: p.fb_page_id, name: p.fb_page_name } : null,
-    pages: (p?.fb_pages || []).map(x => ({ id: x.id, name: x.name })),
-    tokenExpiresAt: p?.token_expires_at || null,
-  });
-});
-
-app.post('/api/fb/select', async (req, res) => {
-  const pageId = String(req.body?.pageId || '');
-  const { rows } = await pool.query('select fb_pages from fb_profile where user_id = $1', [LOCAL_USER]);
-  const pages = rows[0]?.fb_pages || [];
-  const page = pages.find(p => p.id === pageId);
-  if (!page) return res.status(400).json({ error: 'Page not found' });
-  await pool.query('update fb_profile set fb_page_id = $1, fb_page_name = $2, fb_page_token = $3 where user_id = $4',
-    [page.id, page.name, page.access_token, LOCAL_USER]);
-  res.json({ ok: true, page: { id: page.id, name: page.name } });
-});
-
-app.post('/api/fb/disconnect', async (req, res) => {
-  await pool.query('delete from fb_profile where user_id = $1', [LOCAL_USER]);
-  res.json({ ok: true, connected: false });
-});
-
-// ---------- Settings ----------
-
-app.get('/api/settings', async (req, res) => {
-  res.json(await getSettings());
-});
-
-app.post('/api/settings', async (req, res) => {
-  const b = req.body || {};
-  const pattern = validatePattern(b.pattern);
-  if (!pattern) return res.status(400).json({ error: 'Pattern required — at least one valid time like 12:00' });
-  const s = {
-    reels_per_day: Math.min(4, Math.max(1, Number(b.reels_per_day) || 3)),
-    min_gap_minutes: Math.min(240, Math.max(60, Number(b.min_gap_minutes) || 120)),
-    jitter_min: Math.min(120, Math.max(0, Number(b.jitter_min) || 10)),
-    jitter_max: Math.min(120, Math.max(Number(b.jitter_min) || 10, Number(b.jitter_max) || 60)),
-    pattern,
-    auto_schedule: b.auto_schedule !== false,
-  };
-  await pool.query(
-    `insert into settings (user_id, reels_per_day, min_gap_minutes, jitter_min, jitter_max, pattern, auto_schedule, updated_at)
-     values ($1,$2,$3,$4,$5,$6::jsonb,$7, now())
-     on conflict (user_id) do update set
-       reels_per_day = excluded.reels_per_day,
-       min_gap_minutes = excluded.min_gap_minutes,
-       jitter_min = excluded.jitter_min,
-       jitter_max = excluded.jitter_max,
-       pattern = excluded.pattern,
-       auto_schedule = excluded.auto_schedule,
-       updated_at = now()`,
-    [LOCAL_USER, s.reels_per_day, s.min_gap_minutes, s.jitter_min, s.jitter_max, JSON.stringify(s.pattern), s.auto_schedule]
-  );
-  res.json({ ok: true });
-});
-
 // ---------- Folder load (direct filesystem access) ----------
 
-app.post('/api/folder/load', async (req, res) => {
+function parseMetaMap(raw) {
+  try {
+    const parsed = JSON.parse(String(raw || '').replace(/^\uFEFF/, ''));
+    const out = {};
+    const add = (k, context, caption) => {
+      const key = String(k || '').trim();
+      if (!key) return;
+      out[key] = { context: String(context || ''), caption: String(caption || '') };
+    };
+    const pickName = (o) => o.file || o.filename || o.fileName || o.name || o.video || o.key || o.id || '';
+    const pickCaption = (o) => o.caption || o.text || o.description || o.desc || '';
+    const pickContext = (o) => o.context || o.prompt || o.topic || o.title || o.description || '';
+
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (item && typeof item === 'object') add(pickName(item), pickContext(item), pickCaption(item));
+      }
+      return out;
+    }
+    if (parsed && typeof parsed === 'object') {
+      const nested = Array.isArray(parsed.videos) ? parsed.videos : (Array.isArray(parsed.items) ? parsed.items : null);
+      if (nested) {
+        for (const item of nested) {
+          if (item && typeof item === 'object') add(pickName(item), pickContext(item), pickCaption(item));
+        }
+        return out;
+      }
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === 'string') add(k, v, '');
+        else if (v && typeof v === 'object') add(k, pickContext(v), pickCaption(v));
+      }
+    }
+    return out;
+  } catch { return {}; }
+}
+
+// Normalize a filename/key so metadata matches even when the user typed it with a
+// different case, extra spaces, punctuation, or without the .mp4 extension.
+function normalizeMetaKey(k) {
+  return String(k || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.[a-z0-9]+$/i, '')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+// Build a forgiving lookup from a metaMap keyed by original file names.
+function buildMetaLookup(metaMap) {
+  const lut = new Map();
+  for (const [k, v] of Object.entries(metaMap)) {
+    const nk = normalizeMetaKey(k);
+    if (!lut.has(nk)) lut.set(nk, { key: k, val: v });
+  }
+  return lut;
+}
+
+// Resolve metadata for a given file name using the forgiving lookup.
+function resolveMeta(lut, fileName) {
+  const hit = lut.get(normalizeMetaKey(fileName));
+  return hit || null;
+}
+
+async function autoGenerateCaptions(ids, pageId) {
+  const s = await getSettings(pageId);
+  if (!s.ai_enabled || !s.ai_api_key) return;
+  let first = true;
+  for (const id of ids) {
+    try {
+      const { rows } = await pool.query(`select * from queue where id = $1 and status = 'queued'`, [id]);
+      const row = rows[0];
+      if (!row || row.caption) continue;
+      if (!first) await new Promise(r => setTimeout(r, 1500));
+      first = false;
+      const parsed = await generateCaption({ apiKey: s.ai_api_key, model: s.ai_model, context: row.meta_context, fileName: row.file_name, customPrompt: s.ai_prompt });
+      await pool.query(`update queue set caption = $2 where id = $1 and status = 'queued'`, [id, formatCaption(parsed).slice(0, 2200)]);
+      console.log(`[AI] caption generated for ${row.file_name}`);
+    } catch (e) { console.error('[AI] caption failed', id, e.message); }
+  }
+}
+
+app.post('/api/folder/verify', async (req, res) => {
   const folder = String(req.body?.path || '').trim();
+  const pageId = String(req.body?.pageId || '');
   if (!folder) return res.status(400).json({ error: 'Folder path required' });
+  if (!await validPageId(pageId)) return res.status(400).json({ error: 'Invalid page — connect Facebook first' });
   let entries;
   try { entries = fs.readdirSync(folder, { withFileTypes: true }); }
   catch { return res.status(400).json({ error: 'Folder not found or not accessible' }); }
 
-  const files = entries.filter(e => e.isFile() && /\.mp4$/i.test(e.name)).map(e => e.name);
-  let captionMap = {};
-  const meta = entries.find(e => e.isFile() && /^metadata\.json$/i.test(e.name));
-  if (meta) {
-    try { captionMap = JSON.parse(fs.readFileSync(path.join(folder, meta.name), 'utf8').replace(/^\uFEFF/, '')); } catch { /* ignore */ }
+  const files = entries.filter(e => e.isFile() && /\.mp4$/i.test(e.name)).map(e => e.name).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const metaEntry = entries.find(e => e.isFile() && /^metadata\.json$/i.test(e.name));
+
+  const { rows: existing } = await pool.query('select file_hash, file_name from queue where user_id = $1 and page_id = $2', [LOCAL_USER, pageId]);
+  const existingHashes = new Map(existing.map(r => [r.file_hash, r.file_name]));
+  const { rows: postedRows } = await pool.query('select file_hash, file_name from posted_log where user_id = $1 and page_id = $2', [LOCAL_USER, pageId]);
+  const postedHashes = new Map(postedRows.map(r => [r.file_hash, r.file_name]));
+  const { rows: delRows } = await pool.query('select file_hash from deleted_log where user_id = $1 and page_id = $2', [LOCAL_USER, pageId]);
+  const deletedHashes = new Set(delRows.map(r => r.file_hash));
+
+  const buildVideos = async (metaMap) => {
+    const lut = buildMetaLookup(metaMap);
+    const usedKeys = new Set();
+    const videos = [];
+    for (let i = 0; i < files.length; i++) {
+      const name = files[i];
+      const fp = path.join(folder, name);
+      const hit = resolveMeta(lut, name);
+      const m = hit ? hit.val : null;
+      if (hit) usedKeys.add(hit.key);
+      let dupOf = null;
+      let alreadyPosted = false;
+      let previouslyDeleted = false;
+      try {
+        const hash = await hashFile(fp);
+        if (existingHashes.has(hash)) dupOf = existingHashes.get(hash);
+        if (postedHashes.has(hash)) alreadyPosted = true;
+        if (deletedHashes.has(hash)) previouslyDeleted = true;
+      } catch { /* unreadable file */ }
+      videos.push({
+        file: name,
+        willBeRenamedTo: `video-${i + 1}.mp4`,
+        matched: !!m,
+        context: m ? m.context : '',
+        caption: m ? m.caption : '',
+        duplicateOnPage: dupOf,
+        alreadyPosted,
+        previouslyDeleted,
+      });
+    }
+    return { videos, unmatchedMeta: Object.keys(metaMap).filter(k => !usedKeys.has(k)) };
+  };
+
+  if (!metaEntry) {
+    const { videos } = await buildVideos({});
+    return res.json({ hasMeta: false, videos, unmatchedMeta: [] });
   }
-  const queued = [], duplicates = [], tooBig = [];
-  for (const name of files) {
+  let metaMap = {};
+  try { metaMap = parseMetaMap(fs.readFileSync(path.join(folder, metaEntry.name), 'utf8')); } catch { /* ignore */ }
+  const { videos, unmatchedMeta } = await buildVideos(metaMap);
+  res.json({ hasMeta: true, videos, unmatchedMeta });
+});
+
+app.post('/api/folder/load', async (req, res) => {
+  const folder = String(req.body?.path || '').trim();
+  const pageId = String(req.body?.pageId || '');
+  if (!folder) return res.status(400).json({ error: 'Folder path required' });
+  const page = await validPageId(pageId);
+  if (!page) return res.status(400).json({ error: 'Invalid page — connect Facebook first' });
+  try {
+    const result = await importFolder(folder, pageId, page);
+    res.json(result);
+  } catch (e) {
+    res.status(e.httpStatus || 500).json({ error: e.message });
+  }
+});
+
+// Core folder import: safe-rename all mp4s to video-N.mp4, dedup against the
+// queue AND the permanent posted_log (so renamed/already-posted content is
+// skipped), insert into queue, auto-schedule and AI-caption per page settings.
+async function importFolder(folder, pageId, page) {
+  let entries;
+  try { entries = fs.readdirSync(folder, { withFileTypes: true }); }
+  catch { const err = new Error('Folder not found or not accessible'); err.httpStatus = 400; throw err; }
+
+  const files = entries.filter(e => e.isFile() && /\.mp4$/i.test(e.name)).map(e => e.name).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const metaEntry = entries.find(e => e.isFile() && /^metadata\.json$/i.test(e.name));
+  let metaMap = {};
+  if (metaEntry) {
+    try {
+      const metaRaw = await fs.promises.readFile(path.join(folder, metaEntry.name), 'utf8');
+      metaMap = parseMetaMap(metaRaw);
+    } catch { /* ignore */ }
+  }
+
+  const rename = [];
+  const loadLut = buildMetaLookup(metaMap);
+  try {
+    // Pass 1: if file is already named video-N.mp4 in correct order, skip. Otherwise rename to unique temp.
+    const tmpNames = new Array(files.length);
+    for (let i = 0; i < files.length; i++) {
+      const oldName = files[i];
+      const targetName = `video-${i + 1}.mp4`;
+      if (oldName === targetName) { tmpNames[i] = oldName; continue; }
+      const tmp = `__renaming_${i}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`;
+      let lastErr = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try { fs.renameSync(path.join(folder, oldName), path.join(folder, tmp)); lastErr = null; break; }
+        catch (e) { lastErr = e; await new Promise(r => setTimeout(r, 200 * (attempt + 1))); }
+      }
+      if (lastErr) throw lastErr;
+      tmpNames[i] = tmp;
+    }
+    // Pass 2: move temp names to final video-N.mp4
+    const newMetaMap = {};
+    for (let i = 0; i < files.length; i++) {
+      const oldName = files[i];
+      const newName = `video-${i + 1}.mp4`;
+      const hit = resolveMeta(loadLut, oldName);
+      if (hit) newMetaMap[newName] = hit.val;
+      if (tmpNames[i] === newName) { rename.push({ old: oldName, new: newName }); continue; }
+      let lastErr = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try { fs.renameSync(path.join(folder, tmpNames[i]), path.join(folder, newName)); lastErr = null; break; }
+        catch (e) { lastErr = e; await new Promise(r => setTimeout(r, 200 * (attempt + 1))); }
+      }
+      if (lastErr) throw lastErr;
+      rename.push({ old: oldName, new: newName });
+    }
+    metaMap = newMetaMap;
+    if (metaEntry) {
+      const out = {};
+      for (const [k, v] of Object.entries(metaMap)) out[k] = v.caption ? { context: v.context, caption: v.caption } : v.context;
+      try {
+        fs.writeFileSync(path.join(folder, metaEntry.name), JSON.stringify(out, null, 2), 'utf8');
+      } catch { /* non-fatal: metadata already applied to queue */ }
+    }
+  } catch (e) {
+    const err = new Error(`Could not rename videos in folder: ${e.message}`); err.httpStatus = 500; throw err;
+  }
+
+  const queued = [], duplicates = [], tooBig = [], alreadyPosted = [], previouslyDeleted = [];
+  const { rows: postedRows } = await pool.query('select file_hash from posted_log where user_id = $1 and page_id = $2', [LOCAL_USER, pageId]);
+  const postedHashes = new Set(postedRows.map(r => r.file_hash));
+  const { rows: deletedRows } = await pool.query('select file_hash from deleted_log where user_id = $1 and page_id = $2', [LOCAL_USER, pageId]);
+  const deletedHashes = new Set(deletedRows.map(r => r.file_hash));
+  for (const { old, new: name } of rename) {
     const fp = path.join(folder, name);
-    const stat = fs.statSync(fp);
-    if (stat.size > MAX_FOLDER_VIDEO_BYTES) { tooBig.push(name); continue; }
-    const hash = await hashFile(fp);
-    const caption = String(captionMap[name] || captionMap[name.toLowerCase()] || '').slice(0, 2200);
+    let stat, hash;
+    try {
+      stat = fs.statSync(fp);
+      if (stat.size > MAX_FOLDER_VIDEO_BYTES) { tooBig.push(name); continue; }
+      hash = await hashFile(fp);
+    } catch { continue; }
+    if (postedHashes.has(hash)) { alreadyPosted.push(`${old} → ${name}`); continue; }
+    if (deletedHashes.has(hash)) { previouslyDeleted.push(`${old} → ${name}`); continue; }
+    // Re-sync safety: if this exact content (by hash) is already queued for this
+    // page, the rename may have changed its file path. Refresh the stored path so
+    // the scheduler posts the correct physical file instead of a stale one.
+    const refreshed = await pool.query(
+      `update queue set file_path = $1, file_name = $2
+       where user_id = $3 and page_id = $4 and file_hash = $5 and status in ('queued','failed')
+       returning id`,
+      [fp, name, LOCAL_USER, pageId, hash]
+    );
+    if (refreshed.rowCount) { duplicates.push(`${old} → ${name}`); continue; }
+    const m = metaMap[name] || { context: '', caption: '' };
+    const caption = m.caption.slice(0, 2200);
     try {
       const { rows } = await pool.query(
-        `insert into queue (user_id, file_path, file_name, file_hash, caption, file_size)
-         values ($1,$2,$3,$4,$5,$6) returning id, created_at`,
-        [LOCAL_USER, fp, name, hash, caption, stat.size]
+        `insert into queue (user_id, file_path, file_name, file_hash, caption, file_size, meta_context, source_folder, page_id)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id, created_at`,
+        [LOCAL_USER, fp, name, hash, caption, stat.size, m.context.slice(0, 2000), folder, pageId]
       );
       queued.push(rows[0].id);
     } catch (e) {
-      if (e.code === '23505') duplicates.push(name);
-      else return res.status(500).json({ error: e.message });
+      if (e.code === '23505') duplicates.push(`${old} → ${name}`);
+      else { const err = new Error(e.message); err.httpStatus = 500; throw err; }
     }
   }
   let scheduled = 0;
-  const s = await getSettings();
+  const s = await getSettings(pageId);
   if (s.auto_schedule && queued.length) {
-    const { rows } = await pool.query(`update queue set status = 'queued', scheduled_for = $2::timestamptz where id = $1 returning scheduled_for`, [queued[0], new Date()]);
     const times = planSchedule(s, queued.length, new Date());
     for (let i = 0; i < queued.length; i++) {
       if (times[i]) await pool.query('update queue set scheduled_for = $2 where id = $1', [queued[i], times[i].toISOString()]);
     }
     scheduled = Math.min(queued.length, times.length);
   }
-  res.json({ queued: queued.length, duplicates: duplicates.length, scheduled, skipped: files.length - queued.length - duplicates.length - tooBig.length, tooBig: tooBig.length });
+  const nonMp4 = entries.filter(e => e.isFile() && !/\.mp4$/i.test(e.name) && !/^metadata\.json$/i.test(e.name)).length;
+  const { rows: noCap } = queued.length
+    ? await pool.query(`select id from queue where id = ANY($1::uuid[]) and caption = ''`, [queued])
+    : { rows: [] };
+  if (s.ai_enabled && s.ai_api_key && noCap.length) {
+    autoGenerateCaptions(noCap.map(r => r.id), pageId).catch(e => console.error('[AI] batch failed', e.message));
+  }
+  return { queued: queued.length, duplicates: duplicates.length, alreadyPosted: alreadyPosted.length, previouslyDeleted: previouslyDeleted.length, scheduled, skipped: nonMp4, tooBig: tooBig.length, renamed: rename.length, aiCaptions: s.ai_enabled ? noCap.length : 0, page: page.name };
+}
+
+// Manual sync trigger: import from the folder linked to this page in settings.
+app.post('/api/folder/sync', async (req, res) => {
+  const pageId = String(req.body?.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  const page = await validPageId(pageId);
+  if (!page) return res.status(400).json({ error: 'Invalid page — connect Facebook first' });
+  const s = await getSettings(pageId);
+  if (!s.sync_folder) return res.status(400).json({ error: 'No folder linked to this page — set a sync folder first' });
+  try {
+    const result = await importFolder(s.sync_folder, pageId, page);
+    res.json({ ...result, syncFolder: s.sync_folder });
+  } catch (e) {
+    res.status(e.httpStatus || 500).json({ error: e.message });
+  }
 });
 
 // ---------- Queue ----------
 
 app.get('/api/queue', async (req, res) => {
-  const { rows } = await pool.query(
-    'select * from queue where user_id = $1 order by created_at desc limit 500',
-    [LOCAL_USER]
-  );
-  res.json({ rows });
+  const pageId = String(req.query.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  try {
+    const { rows } = await pool.query(
+      'select * from queue where user_id = $1 and page_id = $2 order by created_at desc limit 500',
+      [LOCAL_USER, pageId]
+    );
+    res.json({ rows });
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.get('/api/limits', async (req, res) => {
-  res.json(await getUsage24h(pool, LOCAL_USER));
+  const pageId = String(req.query?.pageId || '') || null;
+  try {
+    res.json(await getUsage24h(pool, LOCAL_USER, Date.now(), pageId));
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.get('/api/schedule/preview', async (req, res) => {
-  const s = await getSettings();
+  const pageId = String(req.query.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  try {
+  const numDays = Math.min(60, Math.max(1, Number(req.query.days) || 7));
+  const s = await getSettings(pageId);
   const { rows } = await pool.query(
-    `select file_name, scheduled_for, status from queue
-     where user_id = $1 and status in ('queued','processing') and scheduled_for is not null
+    `select id, file_name, scheduled_for, status from queue
+     where user_id = $1 and page_id = $2 and status in ('queued','processing') and scheduled_for is not null
      order by scheduled_for`,
-    [LOCAL_USER]
+    [LOCAL_USER, pageId]
   );
   const days = [];
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  for (let i = 0; i < 7; i++) {
-    const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
-    const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    const label = i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : d.toLocaleDateString('en-US', { weekday: 'short' });
-    const slots = (s.pattern || []).slice(0, s.reels_per_day);
+  const tz = s.timezone || null;
+  const nowParts = zonedDayParts(new Date(), tz);
+  const startBase = new Date(Date.UTC(nowParts.year, nowParts.month, nowParts.date, 12));
+  for (let i = 0; i < numDays; i++) {
+    const dref = new Date(Date.UTC(startBase.getUTCFullYear(), startBase.getUTCMonth(), startBase.getUTCDate() + i, 12));
+    const y = dref.getUTCFullYear(), mo = dref.getUTCMonth(), da = dref.getUTCDate(), dow = dref.getUTCDay();
+    const iso = `${y}-${String(mo + 1).padStart(2, '0')}-${String(da).padStart(2, '0')}`;
+    const label = i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : dref.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+    const slots = slotsForDay(s, dow);
     const posts = rows
       .filter(r => {
-        const rd = new Date(r.scheduled_for);
-        return rd.getFullYear() === d.getFullYear() && rd.getMonth() === d.getMonth() && rd.getDate() === d.getDate();
+        const p = zonedDayParts(new Date(r.scheduled_for), tz);
+        return p.year === y && p.month === mo && p.date === da;
       })
       .map(r => {
         const rd = new Date(r.scheduled_for);
         return {
-          time: `${String(rd.getHours()).padStart(2, '0')}:${String(rd.getMinutes()).padStart(2, '0')}`,
+          id: r.id,
+          time: formatInZone(rd, tz),
           name: r.file_name,
           status: r.status,
         };
       });
-    days.push({ date: iso, label, slots, posts });
+    days.push({ date: iso, label, dow, slots, posts });
   }
-  res.json({ days });
+  res.json({ days, weekly_enabled: s.weekly_enabled, reels_per_day: s.reels_per_day, timezone: s.timezone });
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-async function budgetBlock() {
-  const [u24, u1h] = await Promise.all([getUsage24h(pool, LOCAL_USER), getUsage1h(pool, LOCAL_USER)]);
+// Move a single queued video to a specific date+time (drag/drop reschedule).
+app.post('/api/schedule/reschedule', async (req, res) => {
+  const pageId = String(req.body?.pageId || '');
+  const id = req.body?.id;
+  const when = String(req.body?.when || '');
+  if (!pageId || !id || !when) return res.status(400).json({ error: 'id, when and pageId required' });
+  const target = new Date(when);
+  if (isNaN(target.getTime())) return res.status(400).json({ error: 'Invalid date/time' });
+  if (target.getTime() < Date.now() - 60000) return res.status(400).json({ error: 'Cannot schedule in the past' });
+  const row = await getRowForPage(id, pageId);
+  if (!row) return res.status(404).json({ error: 'Video not found on this page' });
+  if (!['queued', 'failed'].includes(row.status)) return res.status(409).json({ error: `Cannot reschedule a ${row.status} video` });
+  try {
+    await pool.query(
+      `update queue set scheduled_for = $1, status = 'queued', error = null where id = $2`,
+      [target.toISOString(), id]
+    );
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Bulk apply a schedule across all queued videos of a page: evenly spread them
+// across the pattern, optionally within a campaign window (startDate..endDate).
+app.post('/api/schedule/apply', async (req, res) => {
+  const pageId = String(req.body?.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  try {
+  const s = await getSettings(pageId);
+  const startDate = req.body?.startDate ? new Date(req.body.startDate) : null;
+  const endDate = req.body?.endDate ? new Date(req.body.endDate) : null;
+  if (startDate && isNaN(startDate.getTime())) return res.status(400).json({ error: 'Invalid start date' });
+  if (endDate && isNaN(endDate.getTime())) return res.status(400).json({ error: 'Invalid end date' });
+  if (startDate && endDate && endDate < startDate) return res.status(400).json({ error: 'End date must be after start date' });
+
+  const { rows } = await pool.query(
+    `select id from queue where user_id = $1 and page_id = $2 and status = 'queued'
+     order by coalesce(scheduled_for, created_at)`,
+    [LOCAL_USER, pageId]
+  );
+  if (!rows.length) return res.status(400).json({ error: 'No queued videos to schedule on this page' });
+
+  const now = new Date();
+  const capacity = capacityInRange(s, now, startDate, endDate);
+  const times = planSchedule(s, rows.length, now, { startDate, endDate });
+  if (!times.length) return res.status(400).json({ error: 'No available slots in the selected range' });
+
+  const applied = Math.min(times.length, rows.length);
+  for (let i = 0; i < applied; i++) {
+    await pool.query('update queue set scheduled_for = $1, status = \'queued\', error = null where id = $2', [times[i].toISOString(), rows[i].id]);
+  }
+  res.json({
+    ok: true,
+    scheduled: applied,
+    total: rows.length,
+    overflow: rows.length - applied,
+    capacity: Number.isFinite(capacity) ? capacity : null,
+    firstAt: times[0].toISOString(),
+    lastAt: times[applied - 1].toISOString(),
+  });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+async function budgetBlock(pageId = null) {
+  const [u24, u1h] = await Promise.all([
+    getUsage24h(pool, LOCAL_USER, Date.now(), pageId),
+    getUsage1h(pool, LOCAL_USER, Date.now(), pageId),
+  ]);
   if (u24.used >= u24.limit || u1h.used >= u1h.limit) {
     return {
       blocked: true,
@@ -243,58 +634,356 @@ async function budgetBlock() {
   return { blocked: false, limits: { daily: u24, hourly: u1h } };
 }
 
+async function getRowForPage(rowId, pageId) {
+  const { rows } = await pool.query(
+    'select * from queue where id = $1 and user_id = $2 and page_id = $3',
+    [rowId, LOCAL_USER, pageId]
+  );
+  return rows[0] || null;
+}
+
 app.post('/api/queue/:id/now', async (req, res) => {
-  const b = await budgetBlock();
+  const pageId = String(req.body?.pageId || '');
+  const row = await getRowForPage(req.params.id, pageId);
+  if (!row) return res.status(404).json({ error: 'Video not found on this page' });
+  const b = await budgetBlock(pageId);
   if (b.blocked) return res.status(429).json({ error: b.message, limits: b.limits });
   try {
     await postNow(req.params.id);
     res.json({ ok: true });
   } catch (e) {
-    res.status(e.message === 'Row is already being processed' ? 409 : 400).json({ error: e.message });
+    const code = (e.antiBurst || e.busy) ? 429 : e.message === 'Row is already being processed' ? 409 : 400;
+    res.status(code).json({ error: e.message });
   }
 });
 
 app.post('/api/queue/:id/retry', async (req, res) => {
-  const b = await budgetBlock();
+  const pageId = String(req.body?.pageId || '');
+  const row = await getRowForPage(req.params.id, pageId);
+  if (!row) return res.status(404).json({ error: 'Video not found on this page' });
+  const b = await budgetBlock(pageId);
   if (b.blocked) return res.status(429).json({ error: b.message, limits: b.limits });
   try {
     await postNow(req.params.id);
     res.json({ ok: true });
   } catch (e) {
-    res.status(e.message === 'Row is already being processed' ? 409 : 400).json({ error: e.message });
+    const code = (e.antiBurst || e.busy) ? 429 : e.message === 'Row is already being processed' ? 409 : 400;
+    res.status(code).json({ error: e.message });
   }
 });
 
 app.patch('/api/queue/:id/schedule', async (req, res) => {
+  const pageId = String(req.body?.pageId || '');
   const when = new Date(req.body?.scheduled_for);
   if (isNaN(when)) return res.status(400).json({ error: 'Bad time' });
-  await pool.query(
-    `update queue set scheduled_for = $3 where id = $1 and user_id = $2 and status in ('queued','failed')`,
-    [req.params.id, LOCAL_USER, when.toISOString()]
-  );
-  res.json({ ok: true });
+  try {
+    const { rowCount } = await pool.query(
+      `update queue set scheduled_for = $3 where id = $1 and user_id = $2 and page_id = $4 and status in ('queued','failed')`,
+      [req.params.id, LOCAL_USER, when.toISOString(), pageId]
+    );
+    if (!rowCount) return res.status(404).json({ error: 'Video not found on this page' });
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.patch('/api/queue/:id/caption', async (req, res) => {
+  const pageId = String(req.body?.pageId || '');
   const caption = String(req.body?.caption || '').slice(0, 2200);
-  await pool.query(
-    `update queue set caption = $3 where id = $1 and user_id = $2 and status in ('queued','failed')`,
-    [req.params.id, LOCAL_USER, caption]
-  );
-  res.json({ ok: true });
+  try {
+    const { rowCount } = await pool.query(
+      `update queue set caption = $3 where id = $1 and user_id = $2 and page_id = $4 and status in ('queued','failed')`,
+      [req.params.id, LOCAL_USER, caption, pageId]
+    );
+    if (!rowCount) return res.status(404).json({ error: 'Video not found on this page' });
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/queue/:id/ai-caption', async (req, res) => {
+  try {
+    const pageId = String(req.body?.pageId || '');
+    const s = await getSettings(pageId);
+    if (!s.ai_api_key) return res.status(400).json({ error: 'AI API key not set — add your Groq API key in Settings' });
+    const { rows } = await pool.query(`select * from queue where id = $1 and user_id = $2 and page_id = $3 and status in ('queued','failed')`, [req.params.id, LOCAL_USER, pageId]);
+    if (!rows.length) return res.status(404).json({ error: 'Video not found on this page' });
+    const row = rows[0];
+    const parsed = await generateCaption({ apiKey: s.ai_api_key, model: s.ai_model, context: row.meta_context, fileName: row.file_name, customPrompt: s.ai_prompt });
+    const caption = formatCaption(parsed).slice(0, 2200);
+    await pool.query(`update queue set caption = $2 where id = $1`, [row.id, caption]);
+    res.json({ ok: true, caption });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/queue/ai-caption-all', async (req, res) => {
+  try {
+    const pageId = String(req.body?.pageId || '');
+    if (!pageId) return res.status(400).json({ error: 'pageId required' });
+    const s = await getSettings(pageId);
+    if (!s.ai_api_key) return res.status(400).json({ error: 'AI API key not set — add your Groq API key in Settings' });
+    const { rows } = await pool.query(`select * from queue where user_id = $1 and page_id = $2 and status in ('queued','failed') and caption = '' order by created_at`, [LOCAL_USER, pageId]);
+    let done = 0, failed = 0;
+    let first = true;
+    for (const row of rows) {
+      try {
+        if (!first) await new Promise(r => setTimeout(r, 1500));
+        first = false;
+        const parsed = await generateCaption({ apiKey: s.ai_api_key, model: s.ai_model, context: row.meta_context, fileName: row.file_name, customPrompt: s.ai_prompt });
+        await pool.query(`update queue set caption = $2 where id = $1 and status in ('queued','failed')`, [row.id, formatCaption(parsed).slice(0, 2200)]);
+        done++;
+      } catch { failed++; }
+    }
+    res.json({ ok: true, generated: done, failed, total: rows.length });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
 });
 
 app.delete('/api/queue/:id', async (req, res) => {
+  const pageId = String(req.query.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  const deleteSource = req.query.deleteSource === '1' || req.query.deleteSource === 'true';
+  try {
   const { rows } = await pool.query(
-    `delete from queue where id = $1 and user_id = $2 and status in ('queued','failed','duplicate') returning file_path`,
-    [req.params.id, LOCAL_USER]
+    `delete from queue where id = $1 and user_id = $2 and page_id = $3 and status in ('queued','failed','duplicate') returning file_path, file_hash, file_name`,
+    [req.params.id, LOCAL_USER, pageId]
   );
+  if (!rows.length) return res.status(404).json({ error: 'Video not found on this page (it may already be posted or was removed)' });
+  let sourceRemoved = 0;
   for (const row of rows) {
-    if (row.file_path && row.file_path.startsWith(UPLOAD_ROOT + path.sep)) {
-      fs.unlink(row.file_path, () => {});
+    if (row.file_hash) {
+      await pool.query(
+        `insert into deleted_log (user_id, page_id, file_hash, file_name)
+         values ($1,$2,$3,$4) on conflict (user_id, page_id, file_hash) do nothing`,
+        [LOCAL_USER, pageId, row.file_hash, row.file_name || '']
+      ).catch(() => {});
+    }
+    if (row.file_path) {
+      const inUploads = row.file_path.startsWith(UPLOAD_ROOT + path.sep);
+      if (inUploads || deleteSource) {
+        try { fs.unlinkSync(row.file_path); sourceRemoved++; } catch { /* already gone */ }
+      }
     }
   }
-  res.json({ ok: true });
+  res.json({ ok: true, deleted: rows.length, sourceRemoved });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Undo delete suppression for a page: forget deleted hashes so that folder
+// re-load / auto-sync can bring those videos back into the queue.
+app.post('/api/queue/clear-deleted', async (req, res) => {
+  const pageId = String(req.body?.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  try {
+    const { rowCount } = await pool.query(
+      `delete from deleted_log where user_id = $1 and page_id = $2`,
+      [LOCAL_USER, pageId]
+    );
+    res.json({ ok: true, cleared: rowCount });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Remove all already-posted rows for a page. Their hash stays in posted_log so
+// the same content is never re-imported, and any leftover source file is deleted.
+app.post('/api/queue/clear-posted', async (req, res) => {
+  const pageId = String(req.body?.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  try {
+  const { rows } = await pool.query(
+    `delete from queue where user_id = $1 and page_id = $2 and status = 'posted' returning file_path, file_hash, file_name`,
+    [LOCAL_USER, pageId]
+  );
+  for (const row of rows) {
+    if (row.file_hash) {
+      await pool.query(
+        `insert into posted_log (user_id, page_id, file_hash, file_name)
+         values ($1,$2,$3,$4) on conflict (user_id, page_id, file_hash) do nothing`,
+        [LOCAL_USER, pageId, row.file_hash, row.file_name || '']
+      ).catch(() => {});
+    }
+    if (row.file_path) fs.unlink(row.file_path, () => {});
+  }
+  res.json({ ok: true, cleared: rows.length });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ---------- Phase 2: Queue search, filters and stats ----------
+
+app.get('/api/queue/search', async (req, res) => {
+  const pageId = String(req.query.pageId || '');
+  const status = String(req.query.status || '');
+  const search = String(req.query.search || '').trim();
+  const from = req.query.from ? new Date(req.query.from) : null;
+  const to = req.query.to ? new Date(req.query.to) : null;
+  const limit = Math.min(500, Number(req.query.limit) || 200);
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  try {
+    const params = [LOCAL_USER, pageId];
+    const where = ['user_id = $1', 'page_id = $2'];
+    if (status) { const i = params.length + 1; where.push(`status = $${i}`); params.push(status); }
+    if (search) { const i = params.length + 1; where.push(`(file_name ilike $${i} or caption ilike $${i})`); params.push(`%${search}%`); }
+    if (from) { const i = params.length + 1; where.push(`created_at >= $${i}`); params.push(from.toISOString()); }
+    if (to) { const i = params.length + 1; where.push(`created_at <= $${i}`); params.push(to.toISOString()); }
+    const { rows } = await pool.query(
+      `select * from queue where ${where.join(' and ')} order by created_at desc limit $${params.length + 1}`,
+      [...params, limit]
+    );
+    res.json({ rows });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/queue/stats', async (req, res) => {
+  const pageId = String(req.query.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  try {
+    const { rows } = await pool.query(
+      `select status, count(*) as count, coalesce(sum(file_size),0) as total_size
+       from queue where user_id = $1 and page_id = $2 group by status`,
+      [LOCAL_USER, pageId]
+    );
+    const stats = { queued: 0, processing: 0, posted: 0, failed: 0, duplicate: 0, total: 0, totalSize: 0 };
+    for (const r of rows) {
+      stats[r.status] = Number(r.count);
+      stats.total += Number(r.count);
+      stats.totalSize += Number(r.total_size || 0);
+    }
+    res.json(stats);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/queue/bulk-action', async (req, res) => {
+  const pageId = String(req.body?.pageId || '');
+  const action = String(req.body?.action || '');
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  if (!ids.length) return res.status(400).json({ error: 'ids required' });
+  try {
+    if (action === 'retry') {
+      const eligible = await pool.query(`select id from queue where id = ANY($1::uuid[]) and user_id = $2 and page_id = $3 and status in ('failed','queued')`, [ids, LOCAL_USER, pageId]);
+      for (const r of eligible.rows) {
+        await pool.query(`update queue set status = 'queued', error = null, started_at = null where id = $1`, [r.id]);
+      }
+      return res.json({ ok: true, retried: eligible.rowCount });
+    }
+    if (action === 'cancel') {
+      const { rowCount } = await pool.query(`delete from queue where id = ANY($1::uuid[]) and user_id = $2 and page_id = $3 and status in ('queued','failed','duplicate') returning id`, [ids, LOCAL_USER, pageId]);
+      return res.json({ ok: true, deleted: rowCount });
+    }
+    if (action === 'reschedule') {
+      const when = req.body?.when ? new Date(req.body.when) : null;
+      if (!when || isNaN(when.getTime())) return res.status(400).json({ error: 'Invalid date/time' });
+      const { rowCount } = await pool.query(`update queue set scheduled_for = $1, status = 'queued', error = null where id = ANY($2::uuid[]) and user_id = $3 and page_id = $4 and status in ('queued','failed')`, [when.toISOString(), ids, LOCAL_USER, pageId]);
+      return res.json({ ok: true, rescheduled: rowCount });
+    }
+    res.status(400).json({ error: 'Unsupported bulk action' });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ---------- Phase 2: Reports & analytics ----------
+
+app.get('/api/reports/summary', async (req, res) => {
+  const pageId = String(req.query.pageId || '');
+  const range = String(req.query.range || '7d');
+  const days = range === '30d' ? 30 : range === '90d' ? 90 : 7;
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  try {
+    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+    const { rows } = await pool.query(
+      `select status, count(*) as count, coalesce(sum(file_size),0) as total_size, max(posted_at) as last_posted_at
+       from queue where user_id = $1 and page_id = $2 and created_at >= $3 group by status`,
+      [LOCAL_USER, pageId, since]
+    );
+    const summary = { days, posted: 0, failed: 0, queued: 0, processing: 0, duplicate: 0, totalSize: 0, successRate: 0, lastPostedAt: null };
+    for (const r of rows) {
+      summary[r.status] = Number(r.count);
+      summary.totalSize += Number(r.total_size || 0);
+      if (r.status === 'posted' && r.last_posted_at && (!summary.lastPostedAt || new Date(r.last_posted_at) > new Date(summary.lastPostedAt))) summary.lastPostedAt = r.last_posted_at;
+    }
+    const total = summary.posted + summary.failed;
+    summary.successRate = total ? Math.round((summary.posted / total) * 100) : 0;
+    res.json(summary);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/reports/analytics', async (req, res) => {
+  const pageId = String(req.query.pageId || '');
+  const days = Math.min(90, Math.max(7, Number(req.query.days) || 30));
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  try {
+    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+    const { rows } = await pool.query(
+      `select posted_at, file_name, caption, error from queue where user_id = $1 and page_id = $2 and status in ('posted','failed') and posted_at >= $3 order by posted_at asc`,
+      [LOCAL_USER, pageId, since.toISOString()]
+    );
+    const byHour = new Array(24).fill(0);
+    const byDow = new Array(7).fill(0);
+    const errors = [];
+    let postedCount = 0;
+    let failedCount = 0;
+    for (const r of rows) {
+      if (r.status === 'posted') {
+        postedCount++;
+        const d = new Date(r.posted_at);
+        byHour[d.getHours()] += 1;
+        byDow[d.getDay()] += 1;
+      } else {
+        failedCount++;
+        if (r.error) errors.push({ time: r.posted_at, file: r.file_name, error: String(r.error).slice(0, 200) });
+      }
+    }
+    const bestHour = byHour.indexOf(Math.max(...byHour));
+    const bestDow = byDow.indexOf(Math.max(...byDow));
+    const daysArr = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+    res.json({ days, postedCount, failedCount, successRate: postedCount + failedCount ? Math.round((postedCount / (postedCount + failedCount)) * 100) : 0, bestHour, bestDowLabel: daysArr[bestDow], byHour, byDow, topErrors: errors.slice(0, 50) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ---------- Phase 2: Notifications ----------
+
+app.get('/api/notifications/settings', async (req, res) => {
+  try {
+    const { rows } = await pool.query('select * from notification_settings where user_id = $1', [LOCAL_USER]);
+    const settings = rows[0] || { user_id: LOCAL_USER };
+    res.json(settings);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/notifications/settings', async (req, res) => {
+  const b = req.body || {};
+  try {
+    await pool.query(
+      `insert into notification_settings (user_id, discord_webhook, slack_webhook, telegram_bot_token, telegram_chat_id, email_address, notify_on_success, notify_on_failure, notify_on_rate_limit, notify_on_summary)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       on conflict (user_id) do update set
+         discord_webhook = excluded.discord_webhook,
+         slack_webhook = excluded.slack_webhook,
+         telegram_bot_token = excluded.telegram_bot_token,
+         telegram_chat_id = excluded.telegram_chat_id,
+         email_address = excluded.email_address,
+         notify_on_success = excluded.notify_on_success,
+         notify_on_failure = excluded.notify_on_failure,
+         notify_on_rate_limit = excluded.notify_on_rate_limit,
+         notify_on_summary = excluded.notify_on_summary,
+         updated_at = now()`,
+      [LOCAL_USER, String(b.discord_webhook || ''), String(b.slack_webhook || ''), String(b.telegram_bot_token || ''), String(b.telegram_chat_id || ''), String(b.email_address || ''), !!b.notify_on_success, !!b.notify_on_failure, !!b.notify_on_rate_limit, !!b.notify_on_summary]
+    );
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/notifications/log', async (req, res) => {
+  try {
+    const { rows } = await pool.query('select * from webhook_log where user_id = $1 order by sent_at desc limit 100', [LOCAL_USER]);
+    res.json({ rows });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/notifications/send-test', async (req, res) => {
+  try {
+    await notifyChannels('Easy FB Poster', 'Test notification from FB Poster');
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ---------- Manual upload (dropzone fallback) ----------
@@ -306,30 +995,48 @@ const storage = multer.diskStorage({
 const upload = multer({ storage, limits: { fileSize: 500 * 1024 * 1024 } });
 
 app.post('/api/upload', upload.fields([{ name: 'files', maxCount: 200 }, { name: 'metadata', maxCount: 1 }]), async (req, res) => {
+  const pageId = String(req.body?.pageId || '');
+  const page = await validPageId(pageId);
+  if (!page) return res.status(400).json({ error: 'Invalid page — connect Facebook first' });
   const uploaded = (req.files?.files || []);
   const files = uploaded.filter(f => /\.mp4$/i.test(f.originalname));
   const skipped = uploaded.filter(f => !/\.mp4$/i.test(f.originalname)).map(f => f.originalname);
+  // Non-mp4 files are stored to disk by multer but never queued — remove them so
+  // the uploads folder doesn't leak junk. The metadata file is cleaned up below.
+  for (const f of uploaded) {
+    if (!/\.mp4$/i.test(f.originalname)) fs.unlink(f.path, () => {});
+  }
   let captionMap = {};
+  let contextMap = {};
   const metaFile = req.files?.metadata?.[0];
   const metaText = metaFile ? fs.readFileSync(metaFile.path, 'utf8') : String(req.body.metadata || '');
-  try { captionMap = JSON.parse(metaText.replace(/^\uFEFF/, '')); } catch { /* ignore */ }
+  try {
+    const parsed = parseMetaMap(metaText);
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v.caption) captionMap[k] = v.caption;
+      if (v.context) contextMap[k] = v.context;
+    }
+  } catch { /* ignore */ }
+  if (metaFile) fs.unlink(metaFile.path, () => {});
   const queued = [], duplicates = [];
   for (const f of files) {
     const hash = await hashFile(f.path);
-    const caption = String(captionMap[f.originalname] || captionMap[f.originalname.toLowerCase()] || '').slice(0, 2200);
+    const key = f.originalname;
+    const caption = String(captionMap[key] || captionMap[key.toLowerCase()] || '').slice(0, 2200);
+    const metaContext = String(contextMap[key] || contextMap[key.toLowerCase()] || '').slice(0, 2000);
     try {
       const { rows } = await pool.query(
-        `insert into queue (user_id, file_path, file_name, file_hash, caption, file_size)
-         values ($1,$2,$3,$4,$5,$6) returning id`,
-        [LOCAL_USER, f.path, f.originalname, hash, caption, f.size]
+        `insert into queue (user_id, file_path, file_name, file_hash, caption, file_size, page_id, meta_context)
+         values ($1,$2,$3,$4,$5,$6,$7,$8) returning id`,
+        [LOCAL_USER, f.path, f.originalname, hash, caption, f.size, pageId, metaContext]
       );
       queued.push(rows[0].id);
     } catch (e) {
-      if (e.code === '23505') { duplicates.push(f.originalname); fs.unlinkSync(f.path); }
+      if (e.code === '23505') { duplicates.push(f.originalname); fs.unlink(f.path, () => {}); }
       else return res.status(500).json({ error: e.message });
     }
   }
-  const s = await getSettings();
+  const s = await getSettings(pageId);
   let scheduled = 0;
   if (s.auto_schedule && queued.length) {
     const times = planSchedule(s, queued.length, new Date());
@@ -338,7 +1045,7 @@ app.post('/api/upload', upload.fields([{ name: 'files', maxCount: 200 }, { name:
     }
     scheduled = Math.min(queued.length, times.length);
   }
-  res.json({ rows: [], queued: queued.length, duplicates, skipped, scheduled });
+  res.json({ queued: queued.length, duplicates: duplicates.length, skipped: skipped.length, scheduled });
 });
 
 // ---------- Thumbnail (resolve file path from DB only) ----------
@@ -351,6 +1058,149 @@ app.get('/uploads/:id', async (req, res) => {
   res.sendFile(rows[0].file_path, err => { if (err && !res.headersSent) res.status(404).json({ error: 'File missing' }); });
 });
 
+// ---------- License / server-mode (credits + auth proxy) ----------
+// These endpoints back the front-end login/credits UI. In LOCAL mode the app
+// works without any of this; in SERVER mode posting goes through the license
+// server's credit-gated /post proxy (see scheduler.postViaServer).
+
+app.get('/api/license/status', async (req, res) => {
+  try {
+    const serverMode = license.isServerMode();
+    const session = await license.getSession();
+    res.json({
+      serverMode,
+      serverUrl: license.serverUrl(),
+      loggedIn: !!session?.jwt,
+      email: session?.email || '',
+      credits: session ? session.credits : 0,
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/license/signup', async (req, res) => {
+  const email = String(req.body?.email || '').trim();
+  const password = String(req.body?.password || '');
+  if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+  try { res.json({ ok: true, ...(await license.signup(email, password)) }); }
+  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
+});
+
+app.post('/api/license/login', async (req, res) => {
+  const email = String(req.body?.email || '').trim();
+  const password = String(req.body?.password || '');
+  if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+  try { res.json({ ok: true, ...(await license.login(email, password)) }); }
+  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
+});
+
+app.post('/api/license/logout', async (req, res) => {
+  try { await license.logout(); res.json({ ok: true }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/license/me', async (req, res) => {
+  try { res.json({ ok: true, ...(await license.me()) }); }
+  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
+});
+
+app.post('/api/license/connect', async (req, res) => {
+  const token = String(req.body?.token || '').trim();
+  if (!token) return res.status(400).json({ error: 'Token required' });
+  try { res.json({ ok: true, ...(await license.connectFbToken(token)) }); }
+  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
+});
+
+app.get('/api/license/pages', async (req, res) => {
+  try { res.json({ ok: true, ...(await license.listServerPages()) }); }
+  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
+});
+
+app.post('/api/license/checkout', async (req, res) => {
+  const priceId = String(req.body?.priceId || '').trim();
+  if (!priceId) return res.status(400).json({ error: 'priceId required' });
+  try { res.json({ ok: true, ...(await license.checkout(priceId)) }); }
+  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
+});
+
+function adminOnly(req, res, next) {
+  const key = String(req.headers['x-admin-key'] || '');
+  if (key !== ADMIN_API_KEY) return res.status(403).json({ error: 'Forbidden' });
+  next();
+}
+
+app.post('/api/admin/backup', adminOnly, async (req, res) => {
+  try {
+    const pgDump = process.env.PG_DUMP || 'pg_dump';
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const outFile = path.join(BACKUP_ROOT, `fb_poster-${timestamp}.sql`);
+    const args = [
+      '-h', process.env.PG_HOST || '127.0.0.1',
+      '-p', String(Number(process.env.PG_PORT || 5433)),
+      '-U', process.env.PG_USER || 'outreachpro',
+      '-d', process.env.PG_DATABASE || 'fb_poster',
+      '-F', 'p',
+      '-f', outFile,
+    ];
+    const child = require('child_process').spawnSync(pgDump, args, {
+      env: { ...process.env, PGPASSWORD: process.env.PG_PASSWORD || 'outreachpro' },
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+    if (child.status !== 0) {
+      const msg = (child.stderr && child.stderr.toString()) || 'pg_dump failed';
+      return res.status(500).json({ error: msg.slice(0, 1000) });
+    }
+    const stat = fs.statSync(outFile);
+    res.json({ ok: true, file: path.basename(outFile), size: stat.size, path: outFile });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get('/api/admin/backups', adminOnly, (req, res) => {
+  try {
+    const files = fs.readdirSync(BACKUP_ROOT)
+      .filter(f => f.endsWith('.sql'))
+      .map(f => {
+        const p = path.join(BACKUP_ROOT, f);
+        return { file: f, size: fs.statSync(p).size, mtime: fs.statSync(p).mtime };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+    res.json({ ok: true, backups: files });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/admin/restore', adminOnly, async (req, res) => {
+  try {
+    const { file } = req.body || {};
+    if (!file) return res.status(400).json({ error: 'file required' });
+    const src = path.join(BACKUP_ROOT, file);
+    if (!fs.existsSync(src)) return res.status(404).json({ error: 'backup not found' });
+    const psql = process.env.PG_PSQL || 'psql';
+    const args = [
+      '-h', process.env.PG_HOST || '127.0.0.1',
+      '-p', String(Number(process.env.PG_PORT || 5433)),
+      '-U', process.env.PG_USER || 'outreachpro',
+      '-d', process.env.PG_DATABASE || 'fb_poster',
+      '-f', src,
+    ];
+    const child = require('child_process').spawnSync(psql, args, {
+      env: { ...process.env, PGPASSWORD: process.env.PG_PASSWORD || 'outreachpro' },
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+    if (child.status !== 0) {
+      const msg = (child.stderr && child.stderr.toString()) || 'psql restore failed';
+      return res.status(500).json({ error: msg.slice(0, 1000) });
+    }
+    res.json({ ok: true, restored: file });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ---------- Static + start ----------
 
 app.use((req, res, next) => {
@@ -359,18 +1209,73 @@ app.use((req, res, next) => {
 });
 app.use(express.static(path.join(__dirname, 'public')));
 
+// Final error-handling middleware. Catches synchronous throws, multer errors
+// (e.g. file too large), and anything forwarded via next(err) so the server
+// never leaks a stack trace or hangs a request.
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  console.error('[ERROR]', req.method, req.path, '-', err.message);
+  const status = err.status || err.httpStatus || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
+  res.status(status).json({ error: err.message || 'Internal server error' });
+});
+
 const PORT = process.env.PORT || 8081;
 init().then(() => {
   console.log('[FB-POSTER] DB init OK, starting HTTP server...');
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[FB-POSTER] listening on http://0.0.0.0:${PORT}`);
+    console.log(`[FB-POSTER] listening on http://127.0.0.1:${PORT}  (also http://localhost:${PORT})`);
     console.log('[FB-POSTER] Starting scheduler...');
-    const { startScheduler } = require('./scheduler.cjs');
     startScheduler();
     console.log('[FB-POSTER] Scheduler started OK');
+    startFolderSync();
+    console.log('[FB-POSTER] Folder auto-sync started OK');
   });
   server.on('error', (err) => console.error('[FB-POSTER] Server error:', err));
 }).catch(e => {
+  // Turn cryptic pg driver errors into a clear, actionable message so a boot
+  // failure explains itself instead of silently restart-looping.
+  console.error('\n[FB-POSTER] ===== STARTUP FAILED =====');
   console.error('[FB-POSTER] DB init failed:', e.message);
-  process.exit(1);
+  const host = process.env.PG_HOST || '127.0.0.1';
+  const port = process.env.PG_PORT || 5433;
+  if (e.code === 'ECONNREFUSED' || e.code === 'ETIMEDOUT') {
+    console.error(`[FB-POSTER] Cause : PostgreSQL is not reachable at ${host}:${port}.`);
+    console.error('[FB-POSTER] Fix   : Start the PostgreSQL service, or check PG_HOST / PG_PORT in your .env.');
+  } else if (e.code === '28P01' || e.code === '28000') {
+    console.error('[FB-POSTER] Cause : PostgreSQL rejected the username/password.');
+    console.error('[FB-POSTER] Fix   : Check PG_USER / PG_PASSWORD in your .env.');
+  } else if (e.code === '3D000') {
+    console.error('[FB-POSTER] Cause : The database does not exist and could not be auto-created.');
+    console.error('[FB-POSTER] Fix   : Ensure the PG_USER has CREATE DATABASE privilege, or create it manually.');
+  } else if (e.code === '42501') {
+    console.error('[FB-POSTER] Cause : The PostgreSQL user lacks permission to create the database or tables.');
+    console.error('[FB-POSTER] Fix   : Grant privileges, or create the database manually and re-run.');
+  } else {
+    console.error(`[FB-POSTER] Cause : Unexpected error (code ${e.code || 'n/a'}).`);
+  }
+  console.error('[FB-POSTER] ===========================\n');
+  // Config/credential problems will never fix themselves on restart, so signal
+  // the launcher to STOP looping (exit 2) instead of spamming every 5 seconds.
+  const fatalConfig = ['ECONNREFUSED', 'ETIMEDOUT', '28P01', '28000', '3D000', '42501'].includes(e.code);
+  process.exit(fatalConfig ? 2 : 1);
 });
+
+// Every 5 minutes, scan each page that has a linked sync_folder and import any
+// new content automatically (dedup + posted_log keep it idempotent).
+function startFolderSync() {
+  const tick = async () => {
+    try {
+      const { rows } = await pool.query(
+        `select page_id, sync_folder from page_settings where user_id = $1 and sync_folder is not null and sync_folder <> ''`,
+        [LOCAL_USER]
+      );
+      for (const r of rows) {
+        const page = await validPageId(r.page_id);
+        if (!page) continue;
+        try { await importFolder(r.sync_folder, r.page_id, page); }
+        catch (e) { console.error(`[SYNC] ${r.page_id} failed:`, e.message); }
+      }
+    } catch (e) { console.error('[SYNC] tick failed:', e.message); }
+  };
+  setInterval(() => { tick().catch(() => {}); }, 5 * 60 * 1000);
+}

@@ -1,0 +1,184 @@
+const { pool } = require('./localdb.cjs');
+const { resolvePageToken } = require('./fb.cjs');
+const { mergeSettings, validatePattern, validateWeeklyPattern, validTimezone, AI_MODELS, DEFAULT_SETTINGS } = require('./scheduling.cjs');
+
+const LOCAL_USER = 'local-user';
+
+async function listAccounts(userId = LOCAL_USER) {
+  const { rows } = await pool.query(
+    'select id, name, fb_pages, token_expires_at, created_at from accounts where user_id = $1 order by created_at',
+    [userId]
+  );
+  return rows.map(a => ({
+    id: a.id,
+    name: a.name,
+    tokenExpiresAt: a.token_expires_at,
+    hasToken: Array.isArray(a.fb_pages) && a.fb_pages.length > 0,
+    pages: (a.fb_pages || []).map(p => ({ id: p.id, name: p.name })),
+  }));
+}
+
+async function getAccount(accountId, userId = LOCAL_USER) {
+  const { rows } = await pool.query('select * from accounts where id = $1 and user_id = $2', [accountId, userId]);
+  return rows[0] || null;
+}
+
+async function createAccount(name, userId = LOCAL_USER) {
+  const { rows } = await pool.query(
+    'insert into accounts (user_id, name) values ($1, $2) returning id, name',
+    [userId, String(name || 'Account').slice(0, 80)]
+  );
+  return rows[0];
+}
+
+async function renameAccount(accountId, name, userId = LOCAL_USER) {
+  const { rowCount } = await pool.query(
+    'update accounts set name = $3 where id = $1 and user_id = $2',
+    [accountId, userId, String(name || 'Account').slice(0, 80)]
+  );
+  return rowCount > 0;
+}
+
+async function deleteAccount(accountId, userId = LOCAL_USER) {
+  const { rowCount } = await pool.query('delete from accounts where id = $1 and user_id = $2', [accountId, userId]);
+  return rowCount > 0;
+}
+
+// Attach/refresh a token on an account. Merges newly discovered pages with any
+// pages already stored on this account so re-connecting the same token keeps data.
+async function connectToken(accountId, token, userId = LOCAL_USER) {
+  const acc = await getAccount(accountId, userId);
+  if (!acc) throw new Error('Account not found');
+  const { user, pages } = await resolvePageToken(token);
+
+  const mergedById = new Map();
+  for (const p of (acc.fb_pages || [])) if (p && p.id) mergedById.set(p.id, p);
+  for (const p of pages) if (p && p.id) mergedById.set(p.id, { ...(mergedById.get(p.id) || {}), ...p });
+  const mergedPages = [...mergedById.values()];
+
+  await pool.query(
+    `update accounts set fb_user_token = $3, fb_pages = $4::jsonb, token_expires_at = now() + interval '60 days'
+     where id = $1 and user_id = $2`,
+    [accountId, userId, user ? token : acc.fb_user_token, JSON.stringify(mergedPages)]
+  );
+
+  const resumed = await resumePages(mergedPages.map(p => p.id).filter(Boolean), userId, accountId);
+  return { pages: mergedPages.map(p => ({ id: p.id, name: p.name })), added: pages.length, resumed };
+}
+
+// When a token reconnects to a page whose data survived an account deletion,
+// re-link the queue to the current account and requeue any rows that only
+// failed because the page had no connected token, so posting auto-resumes.
+async function resumePages(pageIds, userId = LOCAL_USER, accountId = null) {
+  if (!pageIds.length) return 0;
+  if (accountId) {
+    await pool.query(
+      `update queue set account_id = $3 where user_id = $1 and page_id = any($2::text[])`,
+      [userId, pageIds, accountId]
+    );
+  }
+  const { rowCount } = await pool.query(
+    `update queue set status = 'queued', error = null, started_at = null,
+       scheduled_for = coalesce(scheduled_for, now())
+     where user_id = $1 and page_id = any($2::text[])
+       and status = 'failed'
+       and error = 'Page not connected — reconnect its account token'`,
+    [userId, pageIds]
+  );
+  return rowCount;
+}
+
+// Remove the token from an account WITHOUT deleting the account or its queue/stats.
+async function disconnectToken(accountId, userId = LOCAL_USER) {
+  await pool.query(
+    'update accounts set fb_user_token = null, token_expires_at = null where id = $1 and user_id = $2',
+    [accountId, userId]
+  );
+  return true;
+}
+
+// ---------- Per-page settings ----------
+
+async function getAppAiKey(userId = LOCAL_USER) {
+  const { rows } = await pool.query('select ai_api_key from app_config where user_id = $1', [userId]);
+  return rows[0]?.ai_api_key || '';
+}
+
+async function setAppAiKey(key, userId = LOCAL_USER) {
+  await pool.query(
+    `insert into app_config (user_id, ai_api_key) values ($1, $2)
+     on conflict (user_id) do update set ai_api_key = excluded.ai_api_key`,
+    [userId, String(key || '').slice(0, 200)]
+  );
+}
+
+// Returns fully-merged settings for a page (falls back to defaults). The AI key
+// is global (app_config) and stitched in so downstream code keeps working.
+async function getPageSettings(pageId, userId = LOCAL_USER) {
+  const { rows } = await pool.query('select * from page_settings where user_id = $1 and page_id = $2', [userId, pageId]);
+  const aiKey = await getAppAiKey(userId);
+  return mergeSettings({ ...(rows[0] || {}), ai_api_key: aiKey });
+}
+
+async function savePageSettings(pageId, body, userId = LOCAL_USER) {
+  const pattern = validatePattern(body.pattern);
+  if (!pattern) throw new Error('Pattern required — at least one valid time like 12:00');
+  const jitterMin = Math.min(120, Math.max(0, Number(body.jitter_min) || 0));
+  const s = {
+    reels_per_day: Math.min(4, Math.max(1, Number(body.reels_per_day) || 3)),
+    min_gap_minutes: Math.min(240, Math.max(60, Number(body.min_gap_minutes) || 120)),
+    jitter_min: jitterMin,
+    jitter_max: Math.min(120, Math.max(jitterMin, Number(body.jitter_max) || 0)),
+    pattern,
+    auto_schedule: body.auto_schedule === true,
+    ai_enabled: body.ai_enabled === true,
+    ai_model: AI_MODELS.includes(body.ai_model) ? body.ai_model : DEFAULT_SETTINGS.ai_model,
+    delete_after_post: body.delete_after_post !== false,
+    weekly_enabled: body.weekly_enabled === true,
+    weekly_pattern: validateWeeklyPattern(body.weekly_pattern),
+    sync_folder: typeof body.sync_folder === 'string' ? body.sync_folder.trim().slice(0, 1000) : '',
+    timezone: validTimezone(body.timezone) ? body.timezone : DEFAULT_SETTINGS.timezone,
+    ai_prompt: typeof body.ai_prompt === 'string' ? body.ai_prompt.slice(0, 2000) : '',
+  };
+  await pool.query(
+    `insert into page_settings (user_id, page_id, reels_per_day, min_gap_minutes, jitter_min, jitter_max, pattern, auto_schedule, ai_enabled, ai_model, delete_after_post, weekly_enabled, weekly_pattern, sync_folder, timezone, ai_prompt, updated_at)
+     values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16, now())
+     on conflict (user_id, page_id) do update set
+       reels_per_day = excluded.reels_per_day,
+       min_gap_minutes = excluded.min_gap_minutes,
+       jitter_min = excluded.jitter_min,
+       jitter_max = excluded.jitter_max,
+       pattern = excluded.pattern,
+       auto_schedule = excluded.auto_schedule,
+       ai_enabled = excluded.ai_enabled,
+       ai_model = excluded.ai_model,
+       delete_after_post = excluded.delete_after_post,
+       weekly_enabled = excluded.weekly_enabled,
+       weekly_pattern = excluded.weekly_pattern,
+       sync_folder = excluded.sync_folder,
+       timezone = excluded.timezone,
+       ai_prompt = excluded.ai_prompt,
+       updated_at = now()`,
+    [userId, pageId, s.reels_per_day, s.min_gap_minutes, s.jitter_min, s.jitter_max, JSON.stringify(s.pattern),
+     s.auto_schedule, s.ai_enabled, s.ai_model, s.delete_after_post, s.weekly_enabled,
+     s.weekly_pattern ? JSON.stringify(s.weekly_pattern) : null, s.sync_folder, s.timezone, s.ai_prompt]
+  );
+  return s;
+}
+
+// Given a page id, find which account owns it and return {accountId, pageToken, pageName}.
+async function resolvePageAcrossAccounts(pageId, userId = LOCAL_USER) {
+  const { rows } = await pool.query('select id, fb_pages from accounts where user_id = $1', [userId]);
+  for (const a of rows) {
+    const page = (a.fb_pages || []).find(p => p.id === pageId);
+    if (page && page.access_token) return { accountId: a.id, pageToken: page.access_token, pageName: page.name };
+  }
+  return null;
+}
+
+module.exports = {
+  LOCAL_USER,
+  listAccounts, getAccount, createAccount, renameAccount, deleteAccount,
+  connectToken, disconnectToken, resumePages,
+  getAppAiKey, setAppAiKey, getPageSettings, savePageSettings, resolvePageAcrossAccounts,
+};

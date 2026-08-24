@@ -5,3 +5,7 @@ uploads/
 *.vbs
 test-publish*.cjs
 poster-jwt.cjs
+.trae/
+*.dump
+*.sql.bak
+backups/
