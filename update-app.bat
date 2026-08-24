@@ -41,16 +41,27 @@ for /f "tokens=1-4 delims=/: " %%a in ("%date% %time%") do set ts=%%a%%b%%c-%%d
 set BACKUP_FILE=%APP_DIR%backups\fb_poster-pre-update-%ts%.sql
 set PGPASSWORD=%PG_PASSWORD%
 
-where pg_dump >nul 2>&1
-if errorlevel 1 (
-  echo [ERROR] pg_dump not found in PATH.
-  echo Install PostgreSQL tools or add them to your system PATH.
-  echo You can also set PG_DUMP environment variable to the full path.
+rem ---- Locate pg_dump: PATH, then PG_DUMP env, then common install dirs ----
+set "PGDUMP="
+if defined PG_DUMP if exist "%PG_DUMP%" set "PGDUMP=%PG_DUMP%"
+if not defined PGDUMP (
+  where pg_dump >nul 2>&1
+  if not errorlevel 1 set "PGDUMP=pg_dump"
+)
+if not defined PGDUMP if exist "C:\pgsql16\bin\pg_dump.exe" set "PGDUMP=C:\pgsql16\bin\pg_dump.exe"
+if not defined PGDUMP (
+  for /d %%d in ("C:\Program Files\PostgreSQL\*") do (
+    if not defined PGDUMP if exist "%%d\bin\pg_dump.exe" set "PGDUMP=%%d\bin\pg_dump.exe"
+  )
+)
+if not defined PGDUMP (
+  echo [ERROR] pg_dump not found.
+  echo Install PostgreSQL client tools or set PG_DUMP to the full path of pg_dump.exe.
   pause
   exit /b 1
 )
 
-pg_dump -h %PG_HOST% -p %PG_PORT% -U %PG_USER% -d %PG_DATABASE% -F p -f "%BACKUP_FILE%"
+"%PGDUMP%" -h %PG_HOST% -p %PG_PORT% -U %PG_USER% -d %PG_DATABASE% -F p -f "%BACKUP_FILE%"
 if errorlevel 1 (
   echo [WARNING] pg_dump failed. Make sure PostgreSQL is running on %PG_HOST%:%PG_PORT%.
   echo If you want to continue without backup, press any key...

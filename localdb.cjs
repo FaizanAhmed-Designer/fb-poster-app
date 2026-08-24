@@ -247,6 +247,13 @@ const MIGRATIONS = [
     )`);
     await p.query(`create index if not exists webhook_log_user_idx on webhook_log (user_id, sent_at)`);
   },
+  async (p) => {
+    await p.query(`create table if not exists app_config (
+      user_id text primary key,
+      ai_api_key text not null default '',
+      updated_at timestamptz not null default now()
+    )`);
+  },
 ];
 
 async function runMigrations(pool) {
