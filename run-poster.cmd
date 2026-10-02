@@ -6,6 +6,9 @@ set PORT=8081
 set "NODE=%ProgramFiles%\nodejs\node.exe"
 if not exist "%NODE%" set "NODE=node"
 
+REM --- Make project-local ffprobe visible for Reel duration/resolution checks ---
+set "PATH=%~dp0tools\bin;%PATH%"
+
 :loop
 echo [WATCHDOG] Starting FB Poster server at %date% %time%
 "%NODE%" server.cjs

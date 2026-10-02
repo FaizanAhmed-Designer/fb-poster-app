@@ -9,6 +9,9 @@ set APP_MODE=local
 set PORT=8081
 set PG_PORT=5433
 
+REM --- Make project-local ffprobe visible for Reel duration/resolution checks ---
+set "PATH=%~dp0tools\bin;%PATH%"
+
 REM --- Preflight: stop any old instance of THIS server so a stale crash-looping
 REM --- window (running pre-fix code) can't hold things hostage or confuse you.
 echo [LOCAL MODE] Preflight: clearing any previous FB Poster instance...

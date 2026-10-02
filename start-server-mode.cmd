@@ -9,6 +9,9 @@ REM  posting license server se hoti hai aur har post 1 credit kharch karta hai.
 REM =====================================================================
 cd /d "%~dp0"
 
+REM --- Make project-local ffprobe visible for Reel duration/resolution checks ---
+set "PATH=%~dp0tools\bin;%PATH%"
+
 echo [SERVER MODE] Launching License Server on http://127.0.0.1:8090 ...
 start "FB License Server" cmd /k "cd /d %~dp0license-server && node server.cjs"
 
