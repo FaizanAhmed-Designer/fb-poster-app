@@ -1,0 +1,58 @@
+const fs = require('fs');
+const path = require('path');
+const { pool } = require('./localdb.cjs');
+
+const LOG_DIR = path.join(__dirname, 'logs');
+const LOG_FILE = path.join(LOG_DIR, 'app.log');
+
+function ensureLogDir() {
+  try { fs.mkdirSync(LOG_DIR, { recursive: true }); } catch {}
+}
+
+function writeLog(level, message, meta = {}) {
+  try {
+    ensureLogDir();
+    const entry = {
+      ts: new Date().toISOString(),
+      level,
+      message,
+      ...meta,
+    };
+    const line = JSON.stringify(entry) + '\n';
+    fs.appendFileSync(LOG_FILE, line, 'utf8');
+  } catch (e) {
+    console.error('[LOGGER] write failed', e.message);
+  }
+}
+
+function logInfo(message, meta = {}) {
+  console.log(`[INFO] ${message}${Object.keys(meta).length ? ' ' + JSON.stringify(meta) : ''}`);
+  writeLog('info', message, meta);
+}
+function logWarn(message, meta = {}) {
+  console.warn(`[WARN] ${message}${Object.keys(meta).length ? ' ' + JSON.stringify(meta) : ''}`);
+  writeLog('warn', message, meta);
+}
+function logError(message, meta = {}) {
+  console.error(`[ERROR] ${message}${Object.keys(meta).length ? ' ' + JSON.stringify(meta) : ''}`);
+  writeLog('error', message, meta);
+}
+
+async function recordMonitorEvent({ kind, severity = 'info', title, message = '', detail = {} }) {
+  try {
+    await pool.query(
+      `insert into monitor_events (kind, severity, title, message, detail)
+       values ($1, $2, $3, $4, $5::jsonb)`,
+      [kind, severity, title, message, JSON.stringify(detail)]
+    );
+  } catch (e) {
+    logError('monitor event record failed', { error: e.message, kind, title });
+  }
+}
+
+module.exports = {
+  logInfo,
+  logWarn,
+  logError,
+  recordMonitorEvent,
+};

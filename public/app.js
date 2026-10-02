@@ -20,6 +20,10 @@ function showToast(msg, type = 'info') {
   $('toasts').appendChild(el);
   setTimeout(() => { el.classList.add('removing'); setTimeout(() => el.remove(), 300); }, 4000);
 }
+function debounce(fn, ms) {
+  let t;
+  return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
+}
 
 function setLoading(btn, loading) { if (btn) { btn.classList.toggle('loading', loading); btn.disabled = loading; } }
 
@@ -65,20 +69,259 @@ $('verifyClose').onclick = closeVerifyModal;
 $('verifyModal').onclick = e => { if (e.target === $('verifyModal')) closeVerifyModal(); };
 document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeVideoModal(); closeVerifyModal(); } });
 
-function showHome() { $('homeView').classList.remove('hidden'); $('pageView').classList.add('hidden'); }
+function showHome() {
+  $('homeView').classList.remove('hidden');
+  $('pageView').classList.add('hidden');
+  $('monitorView').classList.add('hidden');
+  stopMonitorPolling();
+  renderSidebar();
+  renderHomeStatusReport();
+}
 function showPage(page) {
   $('homeView').classList.add('hidden');
   $('pageView').classList.remove('hidden');
   $('pageTitle').textContent = page.name;
   $('pageAvatar').textContent = (page.name || '?').charAt(0).toUpperCase();
   $('folderPageName').textContent = page.name;
+  $('monitorView').classList.add('hidden');
+  stopMonitorPolling();
+  renderSidebar();
+}
+function showMonitor() {
+  $('homeView').classList.add('hidden');
+  $('pageView').classList.add('hidden');
+  $('monitorView').classList.remove('hidden');
+  state.currentPageId = null;
+  renderSidebar();
+  refreshMonitor();
+  startMonitorPolling();
 }
 function currentPage() { return state.pages.find(p => p.id === state.currentPageId) || null; }
 
+// ---------- System Monitor ----------
+function formatTimeAgo(iso) {
+  if (!iso) return 'never';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return 'never';
+  const diff = Math.max(0, Date.now() - d.getTime());
+  const s = Math.round(diff / 1000);
+  if (s < 5) return 'just now';
+  if (s < 60) return `${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const days = Math.round(h / 24);
+  return `${days}d ago`;
+}
+
+function formatClock(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '—';
+  return d.toLocaleString();
+}
+
+async function refreshMonitor() {
+  const view = $('monitorView');
+  if (!view || view.classList.contains('hidden')) return;
+  try {
+    const [status, summary] = await Promise.all([
+      api('/api/monitor/status'),
+      api('/api/monitor/summary').catch(() => ({ counts: {}, recent: {} }))
+    ]);
+    const healthy = status.healthy;
+    const ageMs = status.last_tick_age_ms;
+    let ageLabel = 'never';
+    if (ageMs != null) {
+      const s = Math.round(ageMs / 1000);
+      ageLabel = s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`;
+    }
+    $('monitorHealthIcon').textContent = healthy ? '●' : '○';
+    $('monitorHealthIcon').className = 'monitor-icon ' + (healthy ? 'ok' : (status.started ? 'warn' : 'err'));
+    $('monitorHealthTitle').textContent = healthy ? 'Healthy' : (status.started ? 'Issue' : 'Stopped');
+    $('monitorHealthSub').textContent = status.started ? `Tick every 60s · last ${ageLabel}` : 'Monitor is not running';
+    $('monitorLastTick').textContent = status.last_tick_at ? formatClock(status.last_tick_at) : '—';
+    $('monitorLastTickSub').textContent = status.last_tick_at ? `${ageLabel} · ${status.last_tick_ok ? 'ok' : 'with error'}` : 'No ticks yet';
+    const c = (summary && summary.counts) || {};
+    const r = (summary && summary.recent) || {};
+    $('monitorRecov24').textContent = (r.recoveries || 0);
+    $('monitorTokenAlerts').textContent = (r.tokenAlerts || 0);
+    $('monitorErrors24').textContent = (c.error || 0);
+    $('monitorTickCount').textContent = status.tick_count || 0;
+    updateHeartbeatChip(status);
+    loadMonitorEvents();
+  } catch (e) {
+    $('monitorHealthIcon').textContent = '○';
+    $('monitorHealthIcon').className = 'monitor-icon err';
+    $('monitorHealthTitle').textContent = 'Unavailable';
+    $('monitorHealthSub').textContent = e.message;
+  }
+}
+
+function updateHeartbeatChip(status) {
+  const chip = $('heartbeatChip');
+  if (!chip) return;
+  if (!status || !status.started) {
+    chip.className = 'chip heartbeat stopped';
+    chip.textContent = 'Monitor stopped';
+    return;
+  }
+  const ageMs = status.last_tick_age_ms;
+  const ok = status.healthy && ageMs != null && ageMs < 5 * 60_000;
+  chip.className = 'chip heartbeat ' + (ok ? 'live' : (status.last_tick_ok ? 'warn' : 'err'));
+  let age = '—';
+  if (ageMs != null) {
+    const s = Math.round(ageMs / 1000);
+    age = s < 60 ? `${s}s` : `${Math.round(s / 60)}m`;
+  }
+  chip.textContent = ok ? `Monitor · live ${age}` : `Monitor · ${status.last_tick_ok ? `stale ${age}` : 'tick error'}`;
+}
+
+async function renderHomeStatusReport() {
+  const box = $('homeStatusContent');
+  const report = $('homeStatusReport');
+  if (!box || !report) return;
+  box.innerHTML = '<div class="status-loading">Loading system report...</div>';
+  try {
+    const [health, ready] = await Promise.all([
+      api('/health').catch(e => ({ ok: false, error: e.message })),
+      api('/ready').catch(e => ({ ok: false, error: e.message }))
+    ]);
+    const serverOk = !health.error;
+    const dbOk = ready.db === true;
+    const monitorOk = ready.monitor && ready.monitor.started;
+    const monitorHealthy = ready.monitor && ready.monitor.healthy;
+    const accounts = state.accounts || [];
+    const pages = accounts.flatMap(a => a.pages || []);
+    const queuePromise = Promise.all(
+      pages.map(p => api(`/api/queue?pageId=${encodeURIComponent(p.id)}`).catch(() => ({ rows: [] })))
+    );
+    const queueResults = await queuePromise;
+    let totalPending = 0, totalPosted = 0, totalFailed = 0;
+    queueResults.forEach(r => {
+      const rows = r.rows || [];
+      totalPending += rows.filter(x => x.status === 'queued' || x.status === 'processing').length;
+      totalPosted += rows.filter(x => x.status === 'posted').length;
+      totalFailed += rows.filter(x => x.status === 'failed').length;
+    });
+    const renderStatus = (ok) => `<span class="chip ${ok ? 'ok' : 'err'}">${ok ? 'OK' : 'Issue'}</span>`;
+    const renderMonitor = () => {
+      if (!ready.monitor) return '<span class="chip">No data</span>';
+      if (!ready.monitor.started) return '<span class="chip err">Stopped</span>';
+      return monitorHealthy
+        ? '<span class="chip ok">Healthy</span>'
+        : '<span class="chip warn">Unhealthy</span>';
+    };
+    box.innerHTML = `
+      <div class="status-grid">
+        <div class="status-item">
+          <div class="status-label">Server</div>
+          <div class="status-value">${renderStatus(serverOk)}</div>
+          <div class="status-meta">${serverOk ? 'Responding' : esc(health.error || 'unreachable')}</div>
+        </div>
+        <div class="status-item">
+          <div class="status-label">Database</div>
+          <div class="status-value">${renderStatus(dbOk)}</div>
+          <div class="status-meta">${dbOk ? 'Connected' : esc(ready.error || 'unreachable')}</div>
+        </div>
+        <div class="status-item">
+          <div class="status-label">Monitor</div>
+          <div class="status-value">${renderMonitor()}</div>
+          <div class="status-meta">${ready.monitor && ready.monitor.started ? `Tick ${ready.monitor.last_tick_age_ms != null ? Math.round(ready.monitor.last_tick_age_ms / 1000) + 's ago' : '—'}` : 'Not running'}</div>
+        </div>
+        <div class="status-item">
+          <div class="status-label">Accounts</div>
+          <div class="status-value"><span class="chip">${accounts.length} account(s)</span></div>
+          <div class="status-meta">${pages.length} page(s) connected</div>
+        </div>
+        <div class="status-item">
+          <div class="status-label">Queue</div>
+          <div class="status-value"><span class="chip">${totalPending} pending</span></div>
+          <div class="status-meta">${totalPosted} posted · ${totalFailed} failed</div>
+        </div>
+      </div>
+      <div class="status-actions" style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="ghost small" onclick="renderHomeStatusReport()">Refresh</button>
+        <button class="ghost small" onclick="showMonitor()">Open Monitor</button>
+      </div>`;
+    report.classList.remove('hidden');
+  } catch (e) {
+    box.innerHTML = `<div class="status-error">Could not load system report: ${esc(e.message)}</div>`;
+    report.classList.remove('hidden');
+  }
+}
+
+async function loadMonitorEvents() {
+  const box = $('monitorEvents');
+  if (!box) return;
+  const kind = $('monitorFilterKind').value;
+  const sev = $('monitorFilterSeverity').value;
+  const lim = $('monitorFilterLimit').value;
+  const q = ($('monitorSearch').value || '').trim().toLowerCase();
+  const params = new URLSearchParams();
+  if (kind) params.set('kind', kind);
+  if (sev) params.set('severity', sev);
+  if (lim) params.set('limit', lim);
+  try {
+    const { events } = await api('/api/monitor/events?' + params.toString());
+    const filtered = q
+      ? events.filter(e =>
+          (e.title || '').toLowerCase().includes(q) ||
+          (e.message || '').toLowerCase().includes(q) ||
+          (e.kind || '').toLowerCase().includes(q))
+      : events;
+    renderMonitorEvents(filtered);
+    $('monitorEventCount').textContent = `${filtered.length} event${filtered.length === 1 ? '' : 's'}`;
+  } catch (e) {
+    box.innerHTML = `<div class="monitor-empty">Could not load events: ${esc(e.message)}</div>`;
+  }
+}
+
+function renderMonitorEvents(events) {
+  const box = $('monitorEvents');
+  if (!box) return;
+  if (!events.length) {
+    box.innerHTML = '<div class="monitor-empty">No events match these filters yet.</div>';
+    return;
+  }
+  box.innerHTML = events.map(ev => {
+    const sev = (ev.severity || 'info').toLowerCase();
+    const detailJson = ev.detail && Object.keys(ev.detail).length
+      ? `<pre class="monitor-detail">${esc(JSON.stringify(ev.detail, null, 2))}</pre>`
+      : '';
+    return `<div class="monitor-row">
+      <div class="monitor-time"><div>${formatClock(ev.occurred_at)}</div><div class="muted">${formatTimeAgo(ev.occurred_at)}</div></div>
+      <div class="monitor-body"><div class="monitor-title">${esc(ev.title)}</div>${ev.message ? `<div class="monitor-msg">${esc(ev.message)}</div>` : ''}${detailJson}</div>
+      <div class="monitor-meta"><span class="badge sev-${esc(sev)}">${esc(sev)}</span><span class="monitor-kind">${esc(ev.kind)}</span></div>
+    </div>`;
+  }).join('');
+}
+
+let monitorPollTimer = null;
+function startMonitorPolling() {
+  stopMonitorPolling();
+  monitorPollTimer = setInterval(() => {
+    refreshMonitor();
+  }, 15000);
+}
+function stopMonitorPolling() {
+  if (monitorPollTimer) { clearInterval(monitorPollTimer); monitorPollTimer = null; }
+}
+
 function renderSidebar() {
   const nav = $('pageNav');
-  if (!state.accounts.length) { nav.innerHTML = '<div class="sidebar-empty">No accounts yet.<br>Add an account to start.</div>'; return; }
-  nav.innerHTML = state.accounts.map(acc => {
+  const onMonitor = !$('monitorView').classList.contains('hidden');
+  const monitorLink = `<button class="page-item monitor-link ${onMonitor ? 'active' : ''}" data-nav="monitor">
+    <span class="p-avatar">M</span>
+    <span class="p-name">System Monitor</span>
+  </button>`;
+  if (!state.accounts.length) {
+    nav.innerHTML = `${monitorLink}<div class="sidebar-empty">No accounts yet.<br>Add an account to start.</div>`;
+    const m = nav.querySelector('[data-nav="monitor"]'); if (m) m.onclick = showMonitor;
+    return;
+  }
+  nav.innerHTML = monitorLink + state.accounts.map(acc => {
     const open = state.expanded[acc.id] !== false;
     const pagesHtml = acc.pages.map(p => `
       <button class="page-item ${p.id === state.currentPageId ? 'active' : ''}" data-page="${esc(p.id)}">
@@ -99,7 +342,12 @@ function renderSidebar() {
   nav.querySelectorAll('[data-acc-toggle]').forEach(el => {
     el.onclick = () => { const id = el.dataset.accToggle; state.expanded[id] = state.expanded[id] === false; renderSidebar(); refreshPageCounts(); };
   });
-  nav.querySelectorAll('.page-item').forEach(btn => { btn.onclick = () => switchPage(btn.dataset.page); });
+  const monitorBtn = nav.querySelector('[data-nav="monitor"]');
+  if (monitorBtn) monitorBtn.onclick = showMonitor;
+  nav.querySelectorAll('.page-item').forEach(btn => {
+    if (btn.dataset.nav === 'monitor') return;
+    btn.onclick = () => switchPage(btn.dataset.page);
+  });
 }
 
 async function refreshPageCounts() {
@@ -133,6 +381,7 @@ function switchPage(pageId) {
   if (!page) return;
   showPage(page);
   renderSidebar();
+  stopMonitorPolling();
   lastQueueSig = '';
   allRows = [];
   $('queueList').innerHTML = '';
@@ -168,8 +417,32 @@ async function boot() {
     } else { state.currentPageId = null; showHome(); }
     refreshPageCounts();
   } catch (e) { showToast(e.message, 'error'); showHome(); }
+  startMonitorPolling();
+  renderHomeStatusReport();
 }
 boot();
+
+// ---------- Monitor UI ----------
+$('monitorRefresh').onclick = () => refreshMonitor();
+$('monitorCsvLink').onclick = async () => {
+  try {
+    const res = await fetch('/api/monitor/events.csv');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'monitor-events.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (e) { showToast('CSV export failed: ' + e.message, 'error'); }
+};
+['change', 'input'].forEach(evt => {
+  $('monitorFilterKind').addEventListener(evt, () => loadMonitorEvents());
+  $('monitorFilterSeverity').addEventListener(evt, () => loadMonitorEvents());
+  $('monitorFilterLimit').addEventListener(evt, () => loadMonitorEvents());
+  $('monitorSearch').addEventListener('input', debounce(loadMonitorEvents, 250));
+});
 
 // ---------- License / server-mode (auth + credits) ----------
 const licenseState = { serverMode: false, loggedIn: false, email: '', credits: 0, authTab: 'login' };
@@ -289,6 +562,21 @@ if ($('licenseAuthBtn')) {
 }
 
 
+function daysLeft(iso) {
+  if (!iso) return null;
+  const diff = new Date(iso).getTime() - Date.now();
+  if (diff <= 0) return 0;
+  return Math.ceil(diff / (1000 * 60 * 60 * 24));
+}
+
+function tokenStatusChip(acc) {
+  const days = daysLeft(acc.tokenExpiresAt);
+  if (days === null) return acc.hasToken ? '<span class="chip warn">Token active</span>' : '<span class="chip">No token</span>';
+  if (days <= 0) return '<span class="chip err">Token expired</span>';
+  if (days <= 7) return `<span class="chip warn">Expires in ${days}d</span>`;
+  return `<span class="chip ok">Expires in ${days}d</span>`;
+}
+
 function renderAccountsList() {
   const box = $('accountsList');
   if (!box) return;
@@ -299,6 +587,7 @@ function renderAccountsList() {
         <div>
           <div class="account-card-name">${esc(acc.name)}</div>
           <div class="account-card-sub">${acc.hasToken ? `${acc.pages.length} page(s) connected` : 'No token connected yet'}</div>
+          <div class="account-card-sub">${tokenStatusChip(acc)}</div>
         </div>
         <div class="account-card-actions">
           <button class="ghost small" data-rename="${esc(acc.id)}">Rename</button>
@@ -306,15 +595,20 @@ function renderAccountsList() {
         </div>
       </div>
       <div class="account-card-connect">
-        <input type="password" class="acc-token" data-token="${esc(acc.id)}" placeholder="EAAG... paste this account's token" autocomplete="off">
-        <button class="primary small" data-connect="${esc(acc.id)}"><span class="spinner"></span><span class="btn-text">${acc.hasToken ? 'Refresh' : 'Connect'}</span></button>
-        ${acc.hasToken ? `<button class="ghost small" data-disconnect="${esc(acc.id)}">Disconnect</button>` : ''}
+        ${acc.hasToken ? `
+          <button class="primary small" data-refresh="${esc(acc.id)}"><span class="spinner"></span><span class="btn-text">Refresh Token</span></button>
+          <button class="ghost small" data-disconnect="${esc(acc.id)}">Disconnect</button>
+        ` : `
+          <input type="password" class="acc-token" data-token="${esc(acc.id)}" placeholder="EAAG... paste this account's token" autocomplete="off">
+          <button class="primary small" data-connect="${esc(acc.id)}"><span class="spinner"></span><span class="btn-text">Connect</span></button>
+        `}
       </div>
       ${acc.pages.length ? `<div class="account-card-pages">${acc.pages.map(p => `<span class="pg-chip">${esc(p.name)}</span>`).join('')}</div>` : ''}
     </div>`).join('');
 
   box.querySelectorAll('[data-connect]').forEach(b => b.onclick = () => connectAccount(b.dataset.connect, box.querySelector(`[data-token="${CSS.escape(b.dataset.connect)}"]`), b));
   box.querySelectorAll('[data-disconnect]').forEach(b => b.onclick = () => disconnectAccount(b.dataset.disconnect));
+  box.querySelectorAll('[data-refresh]').forEach(b => b.onclick = () => refreshTokenAccount(b.dataset.refresh, b));
   box.querySelectorAll('[data-rename]').forEach(b => b.onclick = () => renameAccount(b.dataset.rename));
   box.querySelectorAll('[data-delacc]').forEach(b => b.onclick = () => deleteAccount(b.dataset.delacc));
 }
@@ -339,6 +633,16 @@ async function disconnectAccount(accId) {
     showToast('Token disconnected — data preserved', 'info');
     await boot();
   } catch (e) { showToast(e.message, 'error'); }
+}
+
+async function refreshTokenAccount(accId, btn) {
+  setLoading(btn, true);
+  try {
+    const r = await api(`/api/accounts/${accId}/refresh-token`, { method: 'POST' });
+    showToast(`Token refreshed — expires ${new Date(r.expiresAt).toLocaleDateString()}`, 'success');
+    await boot();
+  } catch (e) { showToast(e.message, 'error'); }
+  setLoading(btn, false);
 }
 
 async function renameAccount(accId) {
@@ -812,12 +1116,16 @@ let allRows = [];
 let lastQueueSig = '';
 let queueFilterStatus = '';
 let queueSearch = '';
+let queueSortOrder = 'desc';
+let visibleCount = 10;
+let lastFetchedPageId = '';
 
 document.querySelectorAll('#queueTabs .tab').forEach(tab => {
   tab.onclick = () => {
     document.querySelectorAll('#queueTabs .tab').forEach(t => t.classList.remove('active'));
     tab.classList.add('active');
     currentTab = tab.dataset.tab;
+    visibleCount = 10;
     renderQueueList();
   };
 });
@@ -832,6 +1140,8 @@ function filteredRows() {
   if (currentTab === 'queued') rows = rows.filter(r => r.status === 'queued' || r.status === 'processing');
   else if (currentTab === 'failed') rows = rows.filter(r => r.status === 'failed');
   else if (currentTab === 'posted') rows = rows.filter(r => r.status === 'posted');
+  const dir = queueSortOrder === 'asc' ? 1 : -1;
+  rows = [...rows].sort((a, b) => dir * (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()));
   return rows;
 }
 
@@ -875,8 +1185,18 @@ function renderQueueList() {
   const list = $('queueList');
   const msgs = { all: 'No videos yet on this page.', queued: 'No queued videos.', failed: 'No failed videos. 🎉', posted: 'Nothing posted yet.' };
   if (!rows.length) { list.innerHTML = `<div class="empty-state"><div class="empty-icon">🎬</div><p>${msgs[currentTab]}</p></div>`; return; }
-  list.innerHTML = rows.map(rowHtml).join('');
+  const shown = rows.slice(0, visibleCount);
+  const remaining = rows.length - shown.length;
+  let html = shown.map(rowHtml).join('');
+  if (remaining > 0) {
+    html += `<div style="text-align:center;padding:12px;">
+      <button id="showMoreBtn" class="secondary" style="min-width:220px;padding:10px 16px;">Show more (${remaining} more)</button>
+    </div>`;
+  }
+  list.innerHTML = html;
   bindQueueEvents();
+  const showMoreBtn = $('showMoreBtn');
+  if (showMoreBtn) showMoreBtn.onclick = () => { visibleCount += 15; renderQueueList(); };
 }
 
 function bindQueueEvents() {
@@ -1010,6 +1330,8 @@ async function refreshQueue() {
     if (queueSearch) params.set('search', queueSearch);
     const { rows } = await api(`/api/queue/search?${params.toString()}`);
     if (reqPageId !== state.currentPageId) return;
+    if (lastFetchedPageId !== reqPageId) { visibleCount = 10; lastQueueSig = ''; }
+    lastFetchedPageId = reqPageId;
     allRows = rows;
     const pending = rows.filter(r => r.status === 'queued' || r.status === 'processing').length;
     const posted = rows.filter(r => r.status === 'posted').length;
@@ -1224,13 +1546,18 @@ setInterval(() => { if (state.currentPageId) refreshQueueStats(); }, 8000);
 function bindQueueFilters() {
   const statusFilter = $('queueFilterStatus');
   const searchInput = $('queueSearch');
+  const sortSel = $('queueSort');
   if (statusFilter) {
     statusFilter.value = queueFilterStatus;
-    statusFilter.onchange = () => { queueFilterStatus = statusFilter.value; lastQueueSig = ''; renderQueueList(); refreshQueueStats(); };
+    statusFilter.onchange = () => { queueFilterStatus = statusFilter.value; visibleCount = 10; lastQueueSig = ''; renderQueueList(); refreshQueueStats(); };
   }
   if (searchInput) {
     searchInput.value = queueSearch;
-    searchInput.oninput = () => { queueSearch = searchInput.value; lastQueueSig = ''; renderQueueList(); };
+    searchInput.oninput = () => { queueSearch = searchInput.value; visibleCount = 10; lastQueueSig = ''; renderQueueList(); };
+  }
+  if (sortSel) {
+    sortSel.value = queueSortOrder;
+    sortSel.onchange = () => { queueSortOrder = sortSel.value; lastQueueSig = ''; renderQueueList(); };
   }
 }
 

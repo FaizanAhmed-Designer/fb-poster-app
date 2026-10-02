@@ -5,12 +5,34 @@ const express = require('express');
 const multer = require('multer');
 require('dotenv').config();
 
+const { logInfo, logWarn, logError } = require('./logger.cjs');
+const { pool, init } = require('./localdb.cjs');
+const { stopMonitor } = require('./monitor.cjs');
+const { stopScheduler } = require('./scheduler.cjs');
+
 process.on('uncaughtException', (err) => {
-  console.error('[ERROR] Uncaught Exception (server continues):', err);
+  logError('Uncaught Exception', { error: err.message, stack: err.stack });
 });
 process.on('unhandledRejection', (reason) => {
-  console.error('[ERROR] Unhandled Rejection (server continues):', reason);
+  logError('Unhandled Rejection', { reason: String(reason) });
 });
+
+async function gracefulShutdown(signal) {
+  logWarn(`Received ${signal} — shutting down gracefully`);
+  try {
+    stopScheduler();
+    stopMonitor();
+    await pool.end();
+    logInfo('Shutdown complete');
+  } catch (e) {
+    logError('Shutdown error', { error: e.message });
+  } finally {
+    process.exit(0);
+  }
+}
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGHUP', () => gracefulShutdown('SIGHUP'));
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
@@ -37,7 +59,117 @@ function hashFile(fp) {
 app.get('/privacy', (req, res) => res.sendFile(path.join(__dirname, 'privacy-policy.html')));
 app.get('/terms', (req, res) => res.sendFile(path.join(__dirname, 'terms.html')));
 app.get('/health', (req, res) => res.json({ ok: true, service: 'fb-poster', now: new Date().toISOString() }));
+app.get('/ready', async (req, res) => {
+  try {
+    const snap = getMonitorSnapshot();
+    const { rows } = await pool.query('select 1');
+    res.json({ ok: rows.length === 1, db: true, monitor: snap });
+  } catch (e) {
+    res.status(503).json({ ok: false, db: false, error: e.message });
+  }
+});
 app.get('/api/health', (req, res) => res.json({ ok: true, service: 'fb-poster', now: new Date().toISOString() }));
+
+app.get('/api/monitor/status', (req, res) => {
+  const snap = getMonitorSnapshot();
+  const ageMs = snap.last_tick_at ? Date.now() - new Date(snap.last_tick_at).getTime() : null;
+  res.json({
+    ...snap,
+    last_tick_age_ms: ageMs,
+    healthy: snap.started && ageMs != null && ageMs < 5 * 60_000 && snap.last_tick_ok,
+  });
+});
+
+app.get('/api/monitor/events', async (req, res) => {
+  const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 100));
+  const kind = String(req.query.kind || '').trim();
+  const severity = String(req.query.severity || '').trim();
+  const params = [];
+  let where = '';
+  if (kind) { params.push(kind); where += ` and kind = $${params.length}`; }
+  if (severity) { params.push(severity); where += ` and severity = $${params.length}`; }
+  try {
+    const { rows } = await pool.query(
+      `select id, kind, severity, title, message, detail, occurred_at
+         from monitor_events
+        where 1=1 ${where}
+        order by occurred_at desc
+        limit ${limit}`,
+      params
+    );
+    res.json({ events: rows, count: rows.length });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/monitor/summary', async (req, res) => {
+  try {
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const { rows: byKind } = await pool.query(
+      `select kind, severity, count(*)::int as cnt
+         from monitor_events
+        where occurred_at >= $1
+        group by kind, severity
+        order by kind`,
+      [since]
+    );
+    const { rows: bySeverity } = await pool.query(
+      `select severity, count(*)::int as cnt
+         from monitor_events
+        where occurred_at >= $1
+        group by severity`,
+      [since]
+    );
+    const { rows: rec } = await pool.query(
+      `select count(*)::int as cnt
+         from monitor_events
+        where kind = 'recovery' and severity in ('warn','error') and occurred_at >= $1`,
+      [since]
+    );
+    const { rows: tok } = await pool.query(
+      `select count(*)::int as cnt
+         from monitor_events
+        where kind = 'token' and severity in ('warn','error') and occurred_at >= $1`,
+      [since]
+    );
+    const { rows: errs } = await pool.query(
+      `select count(*)::int as cnt
+         from monitor_events
+        where severity = 'error' and occurred_at >= $1`,
+      [since]
+    );
+    res.json({
+      window: '24h',
+      totals: { by_kind: byKind, by_severity: bySeverity },
+      recovered_24h: rec[0]?.cnt || 0,
+      token_alerts_24h: tok[0]?.cnt || 0,
+      errors_24h: errs[0]?.cnt || 0,
+      snapshot: getMonitorSnapshot(),
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/monitor/events.csv', async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `select occurred_at, kind, severity, title, message, detail
+         from monitor_events
+        order by occurred_at desc
+        limit 1000`
+    );
+    const esc = (v) => {
+      if (v == null) return '';
+      const s = String(v);
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const lines = ['occurred_at,kind,severity,title,message,detail'];
+    for (const r of rows) {
+      lines.push([r.occurred_at?.toISOString?.() || '', r.kind, r.severity, esc(r.title), esc(r.message), esc(JSON.stringify(r.detail || {}))].join(','));
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="monitor-events.csv"');
+    res.send(lines.join('\n'));
+  } catch (e) { res.status(500).send(`error: ${e.message}`); }
+});
 
 function parseSemver(v) {
   const m = String(v || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
@@ -75,10 +207,10 @@ app.get('/api/version', (req, res) => {
   });
 });
 
-const { pool, init } = require('./localdb.cjs');
 const { startScheduler, postNow } = require('./scheduler.cjs');
+const { startMonitor, getMonitorSnapshot, recordEvent } = require('./monitor.cjs');
 
-const { DEFAULT_SETTINGS, AI_MODELS, DAY_KEYS, mergeSettings, validatePattern, validateWeeklyPattern, planSchedule, capacityInRange, slotsForDay, formatInZone, zonedDayParts } = require('./scheduling.cjs');
+const { DEFAULT_SETTINGS, AI_MODELS, DAY_KEYS, mergeSettings, validatePattern, validateWeeklyPattern, planSchedule, capacityInRange, slotsForDay, formatInZone, zonedDayParts, nextFreeStart } = require('./scheduling.cjs');
 const { getUsage24h, getUsage1h } = require('./limits.cjs');
 const { generateCaption, formatCaption } = require('./aicaption.cjs');
 const accounts = require('./accounts.cjs');
@@ -140,9 +272,42 @@ app.post('/api/accounts/:id/disconnect', async (req, res) => {
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
+// Validate stored token and extend expiry by 60 days without changing pages/queue.
+app.post('/api/accounts/:id/refresh-token', async (req, res) => {
+  try {
+    const r = await accounts.refreshToken(req.params.id, LOCAL_USER);
+    res.json(r);
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
 async function validPageId(pageId) {
   const resolved = await accounts.resolvePageAcrossAccounts(pageId, LOCAL_USER);
   return resolved ? { id: pageId, name: resolved.pageName } : null;
+}
+
+// Plan `count` NEW slots for a page without double-booking: start after the last
+// future slot already occupied by queued/processing rows, respecting min_gap_minutes.
+// This keeps every upload/import/folder-sync aligned with the per-day pattern the
+// user configured, instead of re-planning from "now" and stacking on the same slots.
+async function planTimesForPage(s, pageId, count) {
+  const { rows } = await pool.query(
+    `select scheduled_for from queue
+     where user_id = $1 and page_id = $2 and status in ('queued','processing') and scheduled_for is not null`,
+    [LOCAL_USER, pageId]
+  );
+  const start = nextFreeStart(s, rows.map(r => r.scheduled_for), new Date());
+  return planSchedule(s, count, new Date(), start ? { startDate: start.toISOString() } : {});
+}
+
+function scheduleSignature(s) {
+  return JSON.stringify({
+    reels_per_day: s.reels_per_day,
+    min_gap_minutes: s.min_gap_minutes,
+    pattern: [...s.pattern].sort(),
+    weekly_enabled: !!s.weekly_enabled,
+    weekly_pattern: s.weekly_pattern ? Object.fromEntries(Object.entries(s.weekly_pattern).map(([k, v]) => [k, [...v].sort()])) : null,
+    timezone: s.timezone,
+  });
 }
 
 // ---------- Settings (per-page) ----------
@@ -163,36 +328,60 @@ app.post('/api/settings', async (req, res) => {
   if (!pageId) return res.status(400).json({ error: 'pageId required' });
   if (!await validPageId(pageId)) return res.status(400).json({ error: 'Invalid page — connect its account first' });
   try {
+    const beforeSig = scheduleSignature(await getSettings(pageId));
     await accounts.savePageSettings(pageId, b, LOCAL_USER);
     const rawKey = String(b.ai_api_key || '').trim();
     if (rawKey && !rawKey.startsWith('••••')) await accounts.setAppAiKey(rawKey, LOCAL_USER);
 
-    // Apply the freshly-saved Step-1 times to existing DRAFT posts (queued rows
-    // that have no scheduled_for yet), so the times set above flow down onto them.
+    // If a scheduling-relevant setting changed (reels/day, times, gap, weekly
+    // pattern, timezone) the new timing is authoritative: re-plan ALL queued
+    // videos so posting actually follows what was just saved. Otherwise only
+    // give fresh DRAFT rows (queued with no time yet) their slots, continuing
+    // after whatever is already scheduled.
     let scheduledDrafts = 0;
+    let replannedAll = 0;
     try {
       const s = await getSettings(pageId);
-      const { rows: drafts } = await pool.query(
-        `select id from queue where user_id = $1 and page_id = $2 and status = 'queued' and scheduled_for is null
-         order by created_at`,
-        [LOCAL_USER, pageId]
-      );
-      if (drafts.length) {
-        const times = planSchedule(s, drafts.length, new Date());
-        const applied = Math.min(times.length, drafts.length);
-        for (let i = 0; i < applied; i++) {
-          await pool.query(
-            `update queue set scheduled_for = $1, status = 'queued', error = null where id = $2 and scheduled_for is null`,
-            [times[i].toISOString(), drafts[i].id]
-          );
+      const scheduleChanged = scheduleSignature(s) !== beforeSig;
+      if (scheduleChanged) {
+        const { rows } = await pool.query(
+          `select id from queue where user_id = $1 and page_id = $2 and status = 'queued'
+           order by coalesce(scheduled_for, created_at)`,
+          [LOCAL_USER, pageId]
+        );
+        if (rows.length) {
+          const times = planSchedule(s, rows.length, new Date());
+          for (let i = 0; i < Math.min(times.length, rows.length); i++) {
+            await pool.query(
+              `update queue set scheduled_for = $1, status = 'queued', error = null where id = $2`,
+              [times[i].toISOString(), rows[i].id]
+            );
+          }
+          replannedAll = Math.min(times.length, rows.length);
         }
-        scheduledDrafts = applied;
+      } else {
+        const { rows: drafts } = await pool.query(
+          `select id from queue where user_id = $1 and page_id = $2 and status = 'queued' and scheduled_for is null
+           order by created_at`,
+          [LOCAL_USER, pageId]
+        );
+        if (drafts.length) {
+          const times = await planTimesForPage(s, pageId, drafts.length);
+          const applied = Math.min(times.length, drafts.length);
+          for (let i = 0; i < applied; i++) {
+            await pool.query(
+              `update queue set scheduled_for = $1, status = 'queued', error = null where id = $2 and scheduled_for is null`,
+              [times[i].toISOString(), drafts[i].id]
+            );
+          }
+          scheduledDrafts = applied;
+        }
       }
     } catch (schedErr) {
       console.error('[settings] draft scheduling skipped:', schedErr.message);
     }
 
-    res.json({ ok: true, scheduledDrafts });
+    res.json({ ok: true, scheduledDrafts, replannedAll });
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
@@ -316,6 +505,7 @@ app.post('/api/folder/verify', async (req, res) => {
         const hash = await hashFile(fp);
         if (existingHashes.has(hash)) dupOf = existingHashes.get(hash);
         if (postedHashes.has(hash)) alreadyPosted = true;
+        if (postedNames.has(name)) alreadyPosted = true;
         if (deletedHashes.has(hash)) previouslyDeleted = true;
       } catch { /* unreadable file */ }
       videos.push({
@@ -425,6 +615,14 @@ async function importFolder(folder, pageId, page) {
   const postedHashes = new Set(postedRows.map(r => r.file_hash));
   const { rows: deletedRows } = await pool.query('select file_hash from deleted_log where user_id = $1 and page_id = $2', [LOCAL_USER, pageId]);
   const deletedHashes = new Set(deletedRows.map(r => r.file_hash));
+  // Also treat any 'posted'/'failed' row in queue itself as "do not re-insert"
+  // even when the on-disk file_hash differs (e.g. user rotated files in the
+  // folder). This guards against duplicate UI rows after re-imports.
+  const { rows: postedQueueRows } = await pool.query(
+    `select file_name from queue where user_id = $1 and page_id = $2 and status in ('posted','failed')`,
+    [LOCAL_USER, pageId]
+  );
+  const postedNames = new Set(postedQueueRows.map(r => r.file_name));
   for (const { old, new: name } of rename) {
     const fp = path.join(folder, name);
     let stat, hash;
@@ -435,6 +633,10 @@ async function importFolder(folder, pageId, page) {
     } catch { continue; }
     if (postedHashes.has(hash)) { alreadyPosted.push(`${old} → ${name}`); continue; }
     if (deletedHashes.has(hash)) { previouslyDeleted.push(`${old} → ${name}`); continue; }
+    // Same file_name (e.g. video-13.mp4) already posted or failed on this page
+    // with a *different* on-disk content (user rotated files): treat as duplicate
+    // so we never get two rows with the same filename in the UI.
+    if (postedNames.has(name)) { duplicates.push(`${old} → ${name}`); continue; }
     // Re-sync safety: if this exact content (by hash) is already queued for this
     // page, the rename may have changed its file path. Refresh the stored path so
     // the scheduler posts the correct physical file instead of a stale one.
@@ -504,7 +706,25 @@ app.get('/api/queue', async (req, res) => {
       'select * from queue where user_id = $1 and page_id = $2 order by created_at desc limit 500',
       [LOCAL_USER, pageId]
     );
-    res.json({ rows });
+    // Defensive coalesce: if same file_name + status=posted appears twice
+    // (e.g. legacy data from before the import-dedup fix), keep the earliest
+    // row so the UI never shows duplicate cards.
+    const seen = new Map();
+    const coalesced = [];
+    for (const r of rows) {
+      const key = r.status === 'posted' ? `posted:${r.file_name}` : null;
+      if (!key) { coalesced.push(r); continue; }
+      const prev = seen.get(key);
+      if (!prev) { seen.set(key, r); coalesced.push(r); continue; }
+      const prevTs = prev.created_at ? new Date(prev.created_at).getTime() : Infinity;
+      const curTs = r.created_at ? new Date(r.created_at).getTime() : Infinity;
+      if (curTs < prevTs) {
+        const idx = coalesced.lastIndexOf(prev);
+        if (idx >= 0) coalesced[idx] = r;
+        seen.set(key, r);
+      }
+    }
+    res.json({ rows: coalesced });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1043,7 +1263,7 @@ app.post('/api/upload', upload.fields([{ name: 'files', maxCount: 200 }, { name:
   const s = await getSettings(pageId);
   let scheduled = 0;
   if (s.auto_schedule && queued.length) {
-    const times = planSchedule(s, queued.length, new Date());
+    const times = await planTimesForPage(s, pageId, queued.length);
     for (let i = 0; i < queued.length; i++) {
       if (times[i]) await pool.query('update queue set scheduled_for = $2 where id = $1', [queued[i], times[i].toISOString()]);
     }
@@ -1213,14 +1433,27 @@ app.use((req, res, next) => {
 });
 app.use(express.static(path.join(__dirname, 'public')));
 
+class AppError extends Error {
+  constructor(message, statusCode = 500, code = 'INTERNAL_ERROR') {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+    this.isOperational = true;
+    Error.captureStackTrace(this, this.constructor);
+  }
+}
+
+const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
 // Final error-handling middleware. Catches synchronous throws, multer errors
 // (e.g. file too large), and anything forwarded via next(err) so the server
 // never leaks a stack trace or hangs a request.
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
-  console.error('[ERROR]', req.method, req.path, '-', err.message);
-  const status = err.status || err.httpStatus || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
-  res.status(status).json({ error: err.message || 'Internal server error' });
+  const status = err.statusCode || err.httpStatus || err.status || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
+  const code = err.code || (status === 413 ? 'PAYLOAD_TOO_LARGE' : status === 404 ? 'NOT_FOUND' : 'INTERNAL_ERROR');
+  logError('HTTP error', { status, code, method: req.method, path: req.path, message: err.message, stack: process.env.NODE_ENV === 'development' ? err.stack : undefined });
+  res.status(status).json({ error: err.message || 'Internal server error', code });
 });
 
 const PORT = process.env.PORT || 8081;
@@ -1231,9 +1464,15 @@ init().then(() => {
     console.log('[FB-POSTER] Starting scheduler...');
     startScheduler();
     console.log('[FB-POSTER] Scheduler started OK');
+    console.log('[FB-POSTER] Starting monitor...');
+    startMonitor();
+    console.log('[FB-POSTER] Monitor started OK');
     startFolderSync();
     console.log('[FB-POSTER] Folder auto-sync started OK');
   });
+  server.timeout = 30000;
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
   server.on('error', (err) => console.error('[FB-POSTER] Server error:', err));
 }).catch(e => {
   // Turn cryptic pg driver errors into a clear, actionable message so a boot

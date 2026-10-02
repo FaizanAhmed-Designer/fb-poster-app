@@ -229,6 +229,21 @@ function planSchedule(s, count, now, opts = {}) {
   return times;
 }
 
+// Given already-occupied future slot instants (from the queue), return the earliest
+// instant at which NEW posts may be planned: just after the last occupied slot plus
+// min_gap_minutes. Slots in the past (due backlog) don't block planning from now.
+// Returns null when nothing relevant is occupied, so callers can plan from now.
+function nextFreeStart(s, occupied, now) {
+  const nowMs = new Date(now).getTime();
+  const list = (occupied || [])
+    .map(t => new Date(t))
+    .filter(d => !isNaN(d.getTime()) && d.getTime() > nowMs - 60000)
+    .sort((a, b) => a - b);
+  if (!list.length) return null;
+  const last = list[list.length - 1];
+  return new Date(last.getTime() + minutesToMs(s.min_gap_minutes || 0));
+}
+
 // How many posts can physically fit between now (or startDate) and endDate given
 // the pattern + reels_per_day. Used to warn the user before a bulk spread.
 function capacityInRange(s, now, startDate, endDate) {
@@ -260,6 +275,6 @@ function capacityInRange(s, now, startDate, endDate) {
 module.exports = {
   DEFAULT_SETTINGS, AI_MODELS, DAY_KEYS, ALLOWED_TIMEZONES,
   validTime, validTimezone, validatePattern, validateWeeklyPattern, sortTimes,
-  mergeSettings, slotsForDay, planSchedule, capacityInRange,
+  mergeSettings, slotsForDay, planSchedule, capacityInRange, nextFreeStart,
   zonedSlot, formatInZone, zonedDayParts,
 };

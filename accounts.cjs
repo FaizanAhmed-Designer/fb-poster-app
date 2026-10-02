@@ -97,6 +97,28 @@ async function disconnectToken(accountId, userId = LOCAL_USER) {
   return true;
 }
 
+// Validate the currently stored token and extend its expiry by 60 days.
+// Does NOT touch queue/pages — just confirms the token still works.
+async function refreshToken(accountId, userId = LOCAL_USER) {
+  const acc = await getAccount(accountId, userId);
+  if (!acc) throw new Error('Account not found');
+  const token = acc.fb_user_token;
+  if (!token) throw new Error('No token connected — reconnect this account first');
+
+  const { validateToken } = require('./fb.cjs');
+  const ok = await validateToken(token);
+  if (!ok) throw new Error('Token is invalid or expired — please reconnect');
+
+  const { rowCount } = await pool.query(
+    `update accounts set token_expires_at = now() + interval '60 days'
+     where id = $1 and user_id = $2 returning token_expires_at`,
+    [accountId, userId]
+  );
+  if (!rowCount) throw new Error('Account not found');
+  const { rows } = await pool.query('select token_expires_at from accounts where id = $1', [accountId]);
+  return { ok: true, expiresAt: rows[0]?.token_expires_at || null };
+}
+
 // ---------- Per-page settings ----------
 
 async function getAppAiKey(userId = LOCAL_USER) {
@@ -179,6 +201,6 @@ async function resolvePageAcrossAccounts(pageId, userId = LOCAL_USER) {
 module.exports = {
   LOCAL_USER,
   listAccounts, getAccount, createAccount, renameAccount, deleteAccount,
-  connectToken, disconnectToken, resumePages,
+  connectToken, disconnectToken, resumePages, refreshToken,
   getAppAiKey, setAppAiKey, getPageSettings, savePageSettings, resolvePageAcrossAccounts,
 };

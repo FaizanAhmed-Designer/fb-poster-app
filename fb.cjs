@@ -48,6 +48,15 @@ async function checkTokenScopes(token) {
   return { hasPost, scopes };
 }
 
+async function validateToken(token) {
+  try {
+    const me = await fbGet(`https://graph.facebook.com/${API}/me?fields=id&access_token=${encodeURIComponent(token)}`);
+    return !!(me && !me.error && me.id);
+  } catch {
+    return false;
+  }
+}
+
 async function resolvePageToken(token) {
   const me = await fbGet(`https://graph.facebook.com/${API}/me?fields=name,id&access_token=${encodeURIComponent(token)}`);
   if (!me || me.error || !me.id) throw new Error(me?.error?.message || 'Invalid Facebook token');
@@ -219,4 +228,4 @@ async function publishVideo({ pageId, pageToken, filePath, caption, session, onP
   };
 }
 
-module.exports = { fbGet, safeJson, toFbError, classifyError, isRateLimit, resolvePageToken, publishVideo, CHUNK_SIZE, SESSION_TTL };
+module.exports = { fbGet, safeJson, toFbError, classifyError, isRateLimit, validateToken, resolvePageToken, publishVideo, getUploadStatus, CHUNK_SIZE, SESSION_TTL };

@@ -20,6 +20,7 @@
       </span>
       <span class="status-dot" id="statusDot"></span>
       <span id="statusText">Checking...</span>
+      <span id="heartbeatChip" class="chip heartbeat" style="margin-left:10px;" title="System monitor heartbeat">Monitor stopped</span>
       <span id="appVersion" class="sub" style="font-size:11px;opacity:.7;margin-left:10px;"></span>
     </div>
   </header>
@@ -63,8 +64,160 @@
     </aside>
 
     <main id="app">
+      <!-- MONITOR: live system status + recent events -->
+      <section id="monitorView" class="hidden">
+        <div class="page-banner">
+          <div class="page-banner-info">
+            <span class="page-avatar">M</span>
+            <div>
+              <h2>System Monitor</h2>
+              <span class="sub">Live health, missed-post recovery, token alerts, and full event history</span>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button id="monitorRefresh" class="ghost">Refresh</button>
+            <a id="monitorCsvLink" class="ghost" href="/api/monitor/events.csv" download>Export CSV</a>
+          </div>
+        </div>
+
+        <div class="monitor-grid" id="monitorCards">
+          <div class="card monitor-card">
+            <div class="card-header">
+              <div class="card-icon green" id="monitorHealthIcon">●</div>
+              <div>
+                <div class="step-num">Health</div>
+                <h2 id="monitorHealthTitle">Checking...</h2>
+              </div>
+            </div>
+            <p class="sub" id="monitorHealthSub">Last tick and uptime</p>
+          </div>
+
+          <div class="card monitor-card">
+            <div class="card-header">
+              <div class="card-icon amber">⏱</div>
+              <div>
+                <div class="step-num">Last tick</div>
+                <h2 id="monitorLastTick">—</h2>
+              </div>
+            </div>
+            <p class="sub" id="monitorLastTickSub">—</p>
+          </div>
+
+          <div class="card monitor-card">
+            <div class="card-header">
+              <div class="card-icon purple">⟳</div>
+              <div>
+                <div class="step-num">Recoveries (24h)</div>
+                <h2 id="monitorRecov24">0</h2>
+              </div>
+            </div>
+            <p class="sub">Missed posts rescheduled</p>
+          </div>
+
+          <div class="card monitor-card">
+            <div class="card-header">
+              <div class="card-icon blue">🔑</div>
+              <div>
+                <div class="step-num">Token alerts (24h)</div>
+                <h2 id="monitorTokenAlerts">0</h2>
+              </div>
+            </div>
+            <p class="sub">Expiring or expired accounts</p>
+          </div>
+
+          <div class="card monitor-card">
+            <div class="card-header">
+              <div class="card-icon red">!</div>
+              <div>
+                <div class="step-num">Errors (24h)</div>
+                <h2 id="monitorErrors24">0</h2>
+              </div>
+            </div>
+            <p class="sub">Across all check kinds</p>
+          </div>
+
+          <div class="card monitor-card">
+            <div class="card-header">
+              <div class="card-icon green">↑</div>
+              <div>
+                <div class="step-num">Total ticks</div>
+                <h2 id="monitorTickCount">0</h2>
+              </div>
+            </div>
+            <p class="sub">Since last server restart</p>
+          </div>
+        </div>
+
+        <section class="card" id="monitorEventsCard">
+          <div class="card-header">
+            <div class="card-icon blue">▤</div>
+            <div>
+              <div class="step-num">Event Log</div>
+              <h2>Recent Activity</h2>
+            </div>
+          </div>
+          <div class="queue-toolbar" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 12px;">
+            <select id="monitorFilterKind" style="width:auto;min-width:140px;padding:8px 12px;">
+              <option value="">All kinds</option>
+              <option value="tick">tick (heartbeat)</option>
+              <option value="recovery">recovery</option>
+              <option value="recovery_error">recovery_error</option>
+              <option value="token">token</option>
+              <option value="health">health</option>
+              <option value="lifecycle">lifecycle</option>
+            </select>
+            <select id="monitorFilterSeverity" style="width:auto;min-width:140px;padding:8px 12px;">
+              <option value="">All severities</option>
+              <option value="info">info</option>
+              <option value="warn">warn</option>
+              <option value="error">error</option>
+            </select>
+            <select id="monitorFilterLimit" style="width:auto;min-width:110px;padding:8px 12px;">
+              <option value="50">Last 50</option>
+              <option value="100" selected>Last 100</option>
+              <option value="200">Last 200</option>
+              <option value="500">Last 500</option>
+            </select>
+            <input type="text" id="monitorSearch" placeholder="Search title or message..." style="flex:1;min-width:200px;padding:8px 12px;">
+            <span id="monitorEventCount" class="chip">0 events</span>
+          </div>
+          <div id="monitorEvents"></div>
+        </section>
+
+        <section class="card" id="monitorExplainCard">
+          <div class="card-header">
+            <div class="card-icon amber">i</div>
+            <div>
+              <div class="step-num">How it works</div>
+              <h2>What the monitor does</h2>
+            </div>
+          </div>
+          <div class="monitor-explain">
+            <p><b>Heartbeat.</b> Every 60 seconds the monitor records a tick. The status card shows whether the last tick was OK or had an issue, and how long ago it ran.</p>
+            <p><b>Missed-post recovery.</b> If a scheduled post slips more than 30 minutes past its time, the monitor reschedules it to the next available slot in your daily pattern. Each recovery is logged here.</p>
+            <p><b>Token alerts.</b> Every 6 hours, accounts whose Facebook token expires within 7 days (or has already expired) trigger a warn/error event so you can refresh before posting fails.</p>
+            <p><b>Scheduler health.</b> Each tick also checks that <code>/api/health</code> is reachable. If the server stops responding, you see a red error event.</p>
+            <p><b>CSV export.</b> Top-right button — downloads the most recent 1000 events for your own records.</p>
+          </div>
+        </section>
+      </section>
+
       <!-- HOME: accounts + token connect -->
       <section id="homeView">
+        <div id="homeStatusReport" class="card status-report-card">
+          <div class="card-header">
+            <div class="card-icon blue">📊</div>
+            <div>
+              <div class="step-num">System Report</div>
+              <h2>Startup Status</h2>
+            </div>
+          </div>
+          <p class="sub">Auto-generated when the home page loads. Shows server health, database, monitor, and queue overview.</p>
+            <div id="homeStatusContent">
+              <div class="status-loading">Loading system report...</div>
+            </div>
+          </div>
+
         <div class="card connect-card">
           <div class="connect-hero">
             <div class="connect-logo">f</div>
@@ -264,6 +417,10 @@
               <option value="failed">Failed</option>
               <option value="duplicate">Duplicate</option>
             </select>
+            <select id="queueSort" style="width:auto;min-width:130px;padding:8px 12px;" title="Sort order">
+              <option value="desc">Newest first ↓</option>
+              <option value="asc">Oldest first ↑</option>
+            </select>
             <input type="text" id="queueSearch" placeholder="Search filename or caption..." style="flex:1;min-width:200px;padding:8px 12px;">
             <button id="retrySelected" class="secondary" disabled>Retry Selected</button>
             <button id="cancelSelected" class="ghost" disabled>Cancel Selected</button>
@@ -446,6 +603,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=21"></script>
+  <script src="app.js?v=23"></script>
 </body>
 </html>

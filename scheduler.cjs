@@ -6,8 +6,10 @@ const { getUsage24h, getUsage1h, getLastPostAt, antiBurstWaitMs, ANTI_BURST_MIN_
 const { planSchedule } = require('./scheduling.cjs');
 const { validateVideo } = require('./validateVideo.cjs');
 const { createSingleFlight } = require('./singleflight.cjs');
+const { getUploadStatus } = require('./fb.cjs');
 const { getPageSettings, resolvePageAcrossAccounts } = require('./accounts.cjs');
 const license = require('./licenseClient.cjs');
+const { logInfo, logWarn, logError } = require('./logger.cjs');
 
 async function logPosted(row) {
   try {
@@ -18,7 +20,7 @@ async function logPosted(row) {
        on conflict (user_id, page_id, file_hash) do update set posted_at = now(), file_name = excluded.file_name`,
       [row.user_id, row.page_id, row.file_hash, row.file_name || '']
     );
-  } catch (e) { console.error('[SCHED] posted_log insert failed', e.message); }
+  } catch (e) { logError('[SCHED] posted_log insert failed', { error: e.message, rowId: row.id }); }
 }
 
 async function cleanupAfterPost(row) {
@@ -27,14 +29,14 @@ async function cleanupAfterPost(row) {
     if (!s.delete_after_post) return;
     if (!row.file_path) return;
     if (!fs.existsSync(row.file_path)) {
-      console.log(`[SCHED] source video already gone, nothing to delete: ${row.file_name}`);
+      logInfo(`[SCHED] source video already gone, nothing to delete`, { file: row.file_name });
       return;
     }
     let lastErr = null;
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         fs.unlinkSync(row.file_path);
-        console.log(`[SCHED] deleted posted video after post: ${row.file_name}`);
+        logInfo(`[SCHED] deleted posted video after post`, { file: row.file_name });
         lastErr = null;
         break;
       } catch (err) {
@@ -42,8 +44,8 @@ async function cleanupAfterPost(row) {
         await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
       }
     }
-    if (lastErr) console.error('[SCHED] delete after post failed', row.file_name, lastErr.message);
-  } catch (e) { console.error('[SCHED] cleanup error', e.message); }
+    if (lastErr) logError('[SCHED] delete after post failed', { error: lastErr.message, file: row.file_name });
+  } catch (e) { logError('[SCHED] cleanup error', { error: e.message, rowId: row.id }); }
 }
 
 // Next available slot for a specific page, using that page's own schedule.
@@ -57,7 +59,7 @@ async function nextDaySlot(userId, pageId, now = new Date()) {
     const times = planSchedule(s, 1, tomorrow);
     if (times && times[0]) return times[0];
   } catch (e) {
-    console.error('[SCHED] nextDaySlot planSchedule failed, using fallback slot', e.message);
+    logError('[SCHED] nextDaySlot planSchedule failed, using fallback slot', { error: e.message, userId, pageId });
   }
   return new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 12, 0, 0);
 }
@@ -73,17 +75,12 @@ async function processRow(row, opts = {}) {
     try {
       return await doProcessRow(row, opts);
     } catch (err) {
-      // Safety net: never leave a row stuck in 'processing' after an unexpected error
-      // (DB hiccup, page-resolution throw, etc.). Revert it to 'queued' so the next
-      // tick can retry, instead of waiting for the 30-minute timeout sweep. Anti-burst
-      // rejections happen before the row is marked 'processing', so this only touches
-      // rows we actually moved into 'processing'.
       try {
         await pool.query(
           `update queue set status = 'queued', started_at = null where id = $1 and status = 'processing'`,
           [row.id]
         );
-      } catch (e2) { console.error('[SCHED] failed to revert stuck row', row.id, e2.message); }
+      } catch (e2) { logError('[SCHED] failed to revert stuck row', { error: e2.message, rowId: row.id }); }
       throw err;
     }
   });
@@ -110,6 +107,56 @@ async function doProcessRow(row, opts = {}) {
   );
   if (!took.rows.length) return false;
 
+  // Duplicate shield #1: this exact content (by hash) already went out on this
+  // page. Covers rows revived by backup restores or stale retries — never
+  // upload the same video to the same page twice.
+  try {
+    const seen = await pool.query(
+      `select 1 from posted_log where user_id = $1 and page_id = $2 and file_hash = $3 limit 1`,
+      [row.user_id, row.page_id, row.file_hash]
+    );
+    if (seen.rows.length && !row.upload_video_id) {
+      await pool.query(
+        `update queue set status = 'posted', error = null, started_at = null,
+         fb_post_id = coalesce(fb_post_id, ''), posted_at = now(),
+         upload_video_id = null, upload_offset = 0, upload_session_at = null
+         where id = $1`,
+        [row.id]
+      );
+      logInfo('[SCHED] duplicate skipped (already posted earlier)', { file: row.file_name });
+      notifyChannels('Easy FB Poster', `Duplicate skipped: ${row.file_name} was already posted on this page`);
+      return true;
+    }
+  } catch (e) { logError('[SCHED] duplicate pre-check failed, continuing', { error: e.message, rowId: row.id }); }
+
+  // Duplicate shield #1b: the same file NAME from the same SOURCE FOLDER was
+  // already posted on this page (user choice: "Content + Same folder check").
+  // A "day" folder that repeats a name (e.g. video-3.mp4 imported again from a
+  // *different* folder) is a fresh file and is allowed, but re-importing the
+  // exact same batch folder is treated as a duplicate so it can never repost.
+  if (row.file_name && !row.upload_video_id) {
+    try {
+      const seenName = await pool.query(
+        `select 1 from queue p
+         where p.status = 'posted' and p.user_id = $1 and p.page_id = $2
+           and p.file_name = $3 and p.source_folder = $4 limit 1`,
+        [row.user_id, row.page_id, row.file_name, row.source_folder || null]
+      );
+      if (seenName.rows.length) {
+        await pool.query(
+          `update queue set status = 'posted', error = null, started_at = null,
+           fb_post_id = coalesce(fb_post_id, ''), posted_at = now(),
+           upload_video_id = null, upload_offset = 0, upload_session_at = null
+           where id = $1`,
+          [row.id]
+        );
+        logInfo('[SCHED] duplicate name+folder skipped (already posted)', { file: row.file_name });
+        notifyChannels('Easy FB Poster', `Duplicate skipped: "${row.file_name}" was already posted from the same folder on this page`);
+        return true;
+      }
+    } catch (e) { logError('[SCHED] duplicate-name pre-check failed, continuing', { error: e.message, rowId: row.id }); }
+  }
+
   const [usage24, usage1h] = await Promise.all([
     getUsage24h(pool, row.user_id, Date.now(), row.page_id),
     getUsage1h(pool, row.user_id, Date.now(), row.page_id),
@@ -126,8 +173,8 @@ async function doProcessRow(row, opts = {}) {
       [row.id, when.toISOString()]
     );
     notifyChannels('Easy FB Poster', `Posting limit reached (${usage24.limit}/24h, ${usage1h.limit}/h) — ${row.file_name} rescheduled for ${when.toLocaleString()}`);
-    return true;
-  }
+      return true;
+    }
 
   const serverMode = license.isServerMode();
 
@@ -168,6 +215,29 @@ async function doProcessRow(row, opts = {}) {
     sessionAt: row.upload_session_at ? new Date(row.upload_session_at).getTime() : 0,
   } : null;
 
+  // Duplicate shield #2: a previous attempt may have actually PUBLISHED this reel
+  // on Facebook but died right after (crash, restart, verify timeout). Before
+  // resuming or re-finishing that upload session, ask Facebook for its real
+  // status — if it is already live, record success instead of posting twice.
+  if (session?.videoId) {
+    try {
+      const st = await getUploadStatus({ videoId: session.videoId, token: pageToken });
+      if (st?.publishing_phase?.publish_status === 'published') {
+        await pool.query(
+          `update queue set status = 'posted', fb_post_id = $2, error = null, posted_at = now(),
+           upload_video_id = null, upload_offset = 0, upload_session_at = null
+           where id = $1`,
+          [row.id, session.videoId]
+        );
+        logInfo('[SCHED] already published on Facebook — marked posted without re-upload', { file: row.file_name });
+      notifyChannels('Easy FB Poster', `Already on Facebook — skipped duplicate of ${row.file_name}`);
+      await logPosted(row);
+      await cleanupAfterPost(row);
+      return true;
+    }
+  } catch (e) { logError('[SCHED] FB status probe failed, continuing normal flow', { error: e.message, rowId: row.id }); }
+  }
+
   let lastSession = session;
   try {
     const { postId } = await postWithRetry({
@@ -183,7 +253,7 @@ async function doProcessRow(row, opts = {}) {
             `update queue set upload_video_id = $2, upload_offset = $3, upload_session_at = $4 where id = $1`,
             [row.id, lastSession.videoId, offset, new Date(lastSession.sessionAt).toISOString()]
           );
-        } catch (e) { console.error('[SCHED] progress save failed', row.id, e.message); }
+        } catch (e) { logError('[SCHED] progress save failed', { error: e.message, rowId: row.id }); }
       },
     });
     await pool.query(
@@ -216,10 +286,7 @@ async function doProcessRow(row, opts = {}) {
         [row.id, String(err.message || err).slice(0, 500), resume.videoId, resume.offset, new Date(resume.sessionAt).toISOString()]
       );
     } else {
-      await pool.query(
-        `update queue set status = 'failed', error = $2 where id = $1`,
-        [row.id, String(err.message || err).slice(0, 500)]
-      );
+      await pool.query(`update queue set status = 'failed', error = $2 where id = $1`, [row.id, String(err.message || err).slice(0, 500)]);
     }
     notifyChannels('Easy FB Poster', `Failed: ${row.file_name} - ${String(err.message || err).slice(0, 120)}`);
   }
@@ -323,11 +390,44 @@ async function runDue() {
   }
 }
 
+// Windows sleep/resume (or any timer stall) can skip the repeating tick. Node's
+// setInterval timers are paused while the OS is asleep and do NOT replay the
+// missed callbacks, so a due post would sit unnoticed until the next normal tick.
+// We track the wall-clock between ticks and, when we discover the loop was
+// "asleep" (a gap far larger than TICK_MS), we fire an immediate catch-up so
+// nothing is skipped right after the machine wakes up.
+const TICK_MS = 30_000;
+let nextTickAt = Date.now() + TICK_MS;
+let tickHandle = null;
+
 function startScheduler() {
-  setInterval(() => { runDue().catch(e => console.error('[SCHED] loop error', e.message)); }, 30_000);
-  runDue().catch(e => console.error('[SCHED] first run error', e.message));
-  console.log('[SCHED] scheduler started (auto-post scheduled, NO auto-retry on failure)');
+  if (tickHandle) return;
+  runDue().catch(e => logError('[SCHED] first run error', { error: e.message }));
+  tickHandle = setInterval(() => {
+    nextTickAt = Date.now() + TICK_MS;
+    runDue().catch(e => logError('[SCHED] loop error', { error: e.message }));
+  }, TICK_MS);
+  logInfo('[SCHED] scheduler started (30s tick, sleeps/resumes handled; NO auto-retry on failure)');
 }
+
+function stopScheduler() {
+  if (tickHandle) {
+    clearInterval(tickHandle);
+    tickHandle = null;
+    console.log('[SCHED] scheduler stopped');
+  }
+}
+
+// Wire a Node-level watchdog too: on any long stall (should not happen normally)
+// force an immediate runDue. This runs through our own tick timer rather than a
+// platform-specific power event, so it works the same on every OS.
+setInterval(() => {
+  if (Date.now() - nextTickAt > 4 * TICK_MS) {
+    logWarn('[SCHED] tick stalled; forcing immediate catch-up');
+    nextTickAt = Date.now() + TICK_MS;
+    runDue().catch(e => logError('[SCHED] loop error on stall recovery', { error: e.message }));
+  }
+}, TICK_MS).unref();
 
 async function postNow(rowId) {
   const { rows } = await pool.query('select * from queue where id = $1', [rowId]);

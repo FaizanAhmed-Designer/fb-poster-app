@@ -11,7 +11,10 @@ const PG = {
   database: process.env.PG_DATABASE || 'fb_poster',
 };
 
-const pool = new Pool({ ...PG, max: 10 });
+const pool = new Pool({ ...PG, max: 10, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000, keepAlive: true });
+pool.on('error', (err) => {
+  console.error('[DB] pool error', err.message);
+});
 const BACKUP_DIR = path.join(__dirname, 'backups');
 const PG_DUMP = process.env.PG_DUMP || 'pg_dump';
 const PG_PSQL = process.env.PG_PSQL || 'psql';
@@ -60,15 +63,27 @@ async function ensureDatabase() {
     if (e.code !== '3D000') throw e;
   }
   const admin = new Client({ host: PG.host, port: PG.port, user: PG.user, password: PG.password, database: 'postgres' });
-  await admin.connect();
-  try {
-    await admin.query(`create database "${PG.database}"`);
-    console.log(`[FB-POSTER] Created database "${PG.database}" (first-time setup)`);
-  } catch (e) {
-    if (e.code !== '42P04') throw e;
-  } finally {
-    await admin.end();
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await admin.connect();
+      try {
+        await admin.query(`create database "${PG.database}"`);
+        console.log(`[FB-POSTER] Created database "${PG.database}" (first-time setup)`);
+      } catch (e) {
+        if (e.code !== '42P04') throw e;
+      }
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+      console.warn(`[DB] ensureDatabase attempt ${attempt} failed:`, e.message);
+      await new Promise(r => setTimeout(r, 500 * attempt));
+    } finally {
+      try { await admin.end(); } catch {}
+    }
   }
+  if (lastErr) throw lastErr;
 }
 
 async function getDbVersion(pool) {
@@ -253,6 +268,19 @@ const MIGRATIONS = [
       ai_api_key text not null default '',
       updated_at timestamptz not null default now()
     )`);
+  },
+  async (p) => {
+    await p.query(`create table if not exists monitor_events (
+      id uuid primary key default gen_random_uuid(),
+      kind text not null,
+      severity text not null default 'info',
+      title text not null,
+      message text not null default '',
+      detail jsonb not null default '{}'::jsonb,
+      occurred_at timestamptz not null default now()
+    )`);
+    await p.query(`create index if not exists monitor_events_occurred_idx on monitor_events (occurred_at desc)`);
+    await p.query(`create index if not exists monitor_events_kind_idx on monitor_events (kind, occurred_at desc)`);
   },
 ];
 
