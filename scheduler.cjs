@@ -6,19 +6,21 @@ const { getUsage24h, getUsage1h, getLastPostAt, antiBurstWaitMs, ANTI_BURST_MIN_
 const { planSchedule } = require('./scheduling.cjs');
 const { validateVideo } = require('./validateVideo.cjs');
 const { createSingleFlight } = require('./singleflight.cjs');
-const { getUploadStatus } = require('./fb.cjs');
+const { getUploadStatus, getVideoPermalink } = require('./fb.cjs');
 const { getPageSettings, resolvePageAcrossAccounts } = require('./accounts.cjs');
 const license = require('./licenseClient.cjs');
 const { logInfo, logWarn, logError } = require('./logger.cjs');
 
-async function logPosted(row) {
+async function logPosted(row, permalink = null) {
   try {
     if (!row.file_hash) return;
     await pool.query(
-      `insert into posted_log (user_id, page_id, file_hash, file_name)
-       values ($1,$2,$3,$4)
-       on conflict (user_id, page_id, file_hash) do update set posted_at = now(), file_name = excluded.file_name`,
-      [row.user_id, row.page_id, row.file_hash, row.file_name || '']
+      `insert into posted_log (user_id, page_id, file_hash, file_name, fb_permalink)
+       values ($1,$2,$3,$4,$5)
+       on conflict (user_id, page_id, file_hash) do update
+         set posted_at = now(), file_name = excluded.file_name,
+             fb_permalink = coalesce(excluded.fb_permalink, posted_log.fb_permalink)`,
+      [row.user_id, row.page_id, row.file_hash, row.file_name || '', permalink]
     );
   } catch (e) { logError('[SCHED] posted_log insert failed', { error: e.message, rowId: row.id }); }
 }
@@ -125,6 +127,7 @@ async function doProcessRow(row, opts = {}) {
       );
       logInfo('[SCHED] duplicate skipped (already posted earlier)', { file: row.file_name });
       notifyChannels('Easy FB Poster', `Duplicate skipped: ${row.file_name} was already posted on this page`);
+      await cleanupAfterPost(row);
       return true;
     }
   } catch (e) { logError('[SCHED] duplicate pre-check failed, continuing', { error: e.message, rowId: row.id }); }
@@ -223,15 +226,16 @@ async function doProcessRow(row, opts = {}) {
     try {
       const st = await getUploadStatus({ videoId: session.videoId, token: pageToken });
       if (st?.publishing_phase?.publish_status === 'published') {
+        const permalink = await getVideoPermalink({ videoId: session.videoId, token: pageToken });
         await pool.query(
-          `update queue set status = 'posted', fb_post_id = $2, error = null, posted_at = now(),
+          `update queue set status = 'posted', fb_post_id = $2, fb_permalink = $3, error = null, posted_at = now(),
            upload_video_id = null, upload_offset = 0, upload_session_at = null
            where id = $1`,
-          [row.id, session.videoId]
+          [row.id, session.videoId, permalink || `https://www.facebook.com/${pageId}/videos/${session.videoId}`]
         );
         logInfo('[SCHED] already published on Facebook — marked posted without re-upload', { file: row.file_name });
       notifyChannels('Easy FB Poster', `Already on Facebook — skipped duplicate of ${row.file_name}`);
-      await logPosted(row);
+      await logPosted(row, permalink);
       await cleanupAfterPost(row);
       return true;
     }
@@ -240,7 +244,7 @@ async function doProcessRow(row, opts = {}) {
 
   let lastSession = session;
   try {
-    const { postId } = await postWithRetry({
+    const { postId, videoId, permalink } = await postWithRetry({
       pageId,
       pageToken,
       filePath: row.file_path,
@@ -256,14 +260,15 @@ async function doProcessRow(row, opts = {}) {
         } catch (e) { logError('[SCHED] progress save failed', { error: e.message, rowId: row.id }); }
       },
     });
+    const viewUrl = permalink || `https://www.facebook.com/${pageId}/videos/${videoId}`;
     await pool.query(
-      `update queue set status = 'posted', fb_post_id = $2, posted_at = now(),
+      `update queue set status = 'posted', fb_post_id = $2, fb_permalink = $3, posted_at = now(),
        upload_video_id = null, upload_offset = 0, upload_session_at = null
        where id = $1`,
-      [row.id, postId]
+      [row.id, postId, viewUrl]
     );
     notifyChannels('Easy FB Poster', `Posted: ${row.file_name}${videoWarn}`);
-    await logPosted(row);
+    await logPosted(row, viewUrl);
     await cleanupAfterPost(row);
   } catch (err) {
     if (isRateLimit(err)) {
@@ -306,14 +311,16 @@ async function postViaServer(row, pageId, videoWarn) {
       fileHash: row.file_hash,
       idempotencyKey,
     });
+    // Server mode holds the page token remotely, so no graph permalink lookup here.
+    const viewUrl = postId ? `https://www.facebook.com/${pageId}/posts/${postId}` : null;
     await pool.query(
-      `update queue set status = 'posted', fb_post_id = $2, posted_at = now(),
+      `update queue set status = 'posted', fb_post_id = $2, fb_permalink = $3, posted_at = now(),
        upload_video_id = null, upload_offset = 0, upload_session_at = null
        where id = $1`,
-      [row.id, postId || null]
+      [row.id, postId || null, viewUrl]
     );
     notifyChannels('Easy FB Poster', `Posted (server): ${row.file_name}${videoWarn}`);
-    await logPosted(row);
+    await logPosted(row, viewUrl);
     await cleanupAfterPost(row);
   } catch (err) {
     const msg = String(err.message || err);

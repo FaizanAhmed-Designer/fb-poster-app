@@ -43,9 +43,12 @@ function isRateLimit(err) {
 
 async function checkTokenScopes(token) {
   const dbg = await fbGet(`https://graph.facebook.com/${API}/debug_token?input_token=${encodeURIComponent(token)}&access_token=${encodeURIComponent(token)}`);
-  const scopes = dbg?.data?.scopes || [];
+  const data = dbg?.data || {};
+  const scopes = data.scopes || [];
   const hasPost = scopes.includes('pages_manage_posts') || scopes.includes('publish_video');
-  return { hasPost, scopes };
+  // Facebook returns 0 (or omits it) for tokens that never expire.
+  const expiresAt = Number(data.expires_at) > 0 ? new Date(Number(data.expires_at) * 1000) : null;
+  return { hasPost, scopes, expiresAt, isValid: data.is_valid !== false };
 }
 
 async function validateToken(token) {
@@ -57,21 +60,43 @@ async function validateToken(token) {
   }
 }
 
+// Pull live page tokens for every page the user token administers. Posting uses
+// these page tokens, not the user token, so this is the only way to actually
+// renew what the scheduler signs requests with.
+async function fetchFreshPageTokens(userToken) {
+  const accounts = await fbGet(`https://graph.facebook.com/${API}/me/accounts?fields=id,name,access_token,category&access_token=${encodeURIComponent(userToken)}`);
+  if (accounts?.error) throw toFbError(accounts, 'Could not read your pages from Facebook');
+  return (accounts?.data || [])
+    .filter(p => p && p.id && p.access_token)
+    .map(p => ({ id: String(p.id), name: p.name || '', access_token: p.access_token }));
+}
+
+async function getTokenExpiry(token) {
+  return (await checkTokenScopes(token)).expiresAt;
+}
+
 async function resolvePageToken(token) {
   const me = await fbGet(`https://graph.facebook.com/${API}/me?fields=name,id&access_token=${encodeURIComponent(token)}`);
   if (!me || me.error || !me.id) throw new Error(me?.error?.message || 'Invalid Facebook token');
+  const self = await checkTokenScopes(token);
   const accounts = await fbGet(`https://graph.facebook.com/${API}/me/accounts?fields=id,name,access_token&access_token=${encodeURIComponent(token)}`);
   const pages = (accounts?.data || []).filter(p => p.access_token);
   if (pages.length) {
-    const { hasPost } = await checkTokenScopes(pages[0].access_token);
-    if (!hasPost) throw new Error('Token is missing pages_manage_posts permission. Regenerate your token with pages_manage_posts scope enabled in Meta Business Suite or Graph API Explorer.');
-    return { user: { id: me.id, name: me.name }, page: pages[0], pages };
+    // Annotate every page with its real graph expiry; scope is enforced on the
+    // first page exactly as before so connecting never gets stricter.
+    const withExpiry = [];
+    for (const p of pages) {
+      const info = await checkTokenScopes(p.access_token);
+      if (withExpiry.length === 0 && !info.hasPost) throw new Error('Token is missing pages_manage_posts permission. Regenerate your token with pages_manage_posts scope enabled in Meta Business Suite or Graph API Explorer.');
+      withExpiry.push({ ...p, expiresAt: info.expiresAt });
+    }
+    return { user: { id: me.id, name: me.name, expiresAt: self.expiresAt }, page: withExpiry[0], pages: withExpiry };
   }
   const info = await fbGet(`https://graph.facebook.com/${API}/${me.id}?fields=name,id,access_token&access_token=${encodeURIComponent(token)}`);
   if (info && !info.error && info.access_token) {
-    const { hasPost } = await checkTokenScopes(info.access_token);
-    if (!hasPost) throw new Error('Page token is missing pages_manage_posts permission. Regenerate your token with pages_manage_posts scope enabled.');
-    const page = { id: info.id, name: info.name, access_token: info.access_token };
+    const scope = await checkTokenScopes(info.access_token);
+    if (!scope.hasPost) throw new Error('Page token is missing pages_manage_posts permission. Regenerate your token with pages_manage_posts scope enabled.');
+    const page = { id: info.id, name: info.name, access_token: info.access_token, expiresAt: scope.expiresAt };
     return { user: null, page, pages: [page] };
   }
   throw new Error(accounts?.error?.message || 'No pages found — token needs pages_manage_posts permission');
@@ -83,6 +108,19 @@ async function getUploadStatus({ videoId, token }) {
   });
   const j = await safeJson(res);
   return j?.status || {};
+}
+
+async function getVideoPermalink({ videoId, token }) {
+  try {
+    const res = await fetch(`https://graph.facebook.com/${API}/${videoId}?fields=permalink_url,like_count&access_token=${encodeURIComponent(token)}`, {
+      signal: AbortSignal.timeout(TIMEOUTS.status),
+    });
+    const j = await safeJson(res);
+    const u = j?.permalink_url;
+    return typeof u === 'string' && u.startsWith('http') ? u : null;
+  } catch {
+    return null;
+  }
 }
 
 async function uploadChunks({ token, videoId, filePath, fromOffset, fileSize, onProgress }) {
@@ -220,12 +258,19 @@ async function publishVideo({ pageId, pageToken, filePath, caption, session, onP
     throw Object.assign(new Error('Facebook did not publish the reel — check Meta Business Suite (drafts/failed videos)'), { code: 'DRAFT', offset, videoId });
   }
 
+  // facebook.com/reel/{post_id} lands on "content not available" — the reels API
+  // post_id is not a viewable id. Prefer the graph permalink; fall back to the
+  // page-scoped videos URL, which redirects to the reel.
+  const permalink = await getVideoPermalink({ videoId, token: pageToken });
+
   return {
     postId,
-    url: `https://www.facebook.com/reel/${postId}`,
+    videoId,
+    permalink: permalink || null,
+    url: permalink || `https://www.facebook.com/${pageId}/videos/${videoId}`,
     session: { videoId, offset, sessionAt: Date.now() },
     publishStatus: publish,
   };
 }
 
-module.exports = { fbGet, safeJson, toFbError, classifyError, isRateLimit, validateToken, resolvePageToken, publishVideo, getUploadStatus, CHUNK_SIZE, SESSION_TTL };
+module.exports = { fbGet, safeJson, toFbError, classifyError, isRateLimit, validateToken, resolvePageToken, publishVideo, getUploadStatus, getVideoPermalink, checkTokenScopes, fetchFreshPageTokens, getTokenExpiry, CHUNK_SIZE, SESSION_TTL };

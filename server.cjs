@@ -322,6 +322,26 @@ app.get('/api/settings', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Learns the daily posting pattern from real post times. Runs server-side
+// because posted_at must be read in the page's audience timezone — doing it in
+// the browser used the local clock and shifted every learned time.
+app.get('/api/learn-pattern', async (req, res) => {
+  const pageId = String(req.query?.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  if (!await validPageId(pageId)) return res.status(400).json({ error: 'Invalid page — connect its account first' });
+  try {
+    const s = await getSettings(pageId);
+    const { rows } = await pool.query(
+      `select posted_at from posted_log where user_id = $1 and page_id = $2 and posted_at is not null`,
+      [LOCAL_USER, pageId]
+    );
+    if (!rows.length) return res.json({ pattern: [], timezone: s.timezone, count: 0 });
+    const times = [...new Set(rows.map(r => formatInZone(new Date(r.posted_at), s.timezone)))];
+    times.sort();
+    res.json({ pattern: times.slice(0, s.reels_per_day), timezone: s.timezone, count: rows.length });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 app.post('/api/settings', async (req, res) => {
   const b = req.body || {};
   const pageId = String(b.pageId || '');

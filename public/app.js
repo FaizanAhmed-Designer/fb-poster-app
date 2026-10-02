@@ -639,7 +639,8 @@ async function refreshTokenAccount(accId, btn) {
   setLoading(btn, true);
   try {
     const r = await api(`/api/accounts/${accId}/refresh-token`, { method: 'POST' });
-    showToast(`Token refreshed — expires ${new Date(r.expiresAt).toLocaleDateString()}`, 'success');
+    const exp = r.expiresAt ? ` — expires ${new Date(r.expiresAt).toLocaleDateString()}` : '';
+    showToast(`${r.message || 'Tokens renewed'}${exp}`, r.ok ? 'success' : 'warning');
     await boot();
   } catch (e) { showToast(e.message, 'error'); }
   setLoading(btn, false);
@@ -927,19 +928,21 @@ if ($('autoSchedule')) $('autoSchedule').onchange = markSettingsDirty;
 });
 
 $('learnPattern').onclick = async () => {
+  const btn = $('learnPattern');
+  btn.disabled = true;
   try {
-    const { rows } = await api(`/api/queue?pageId=${encodeURIComponent(state.currentPageId)}`);
-    const posted = rows.filter(r => r.status === 'posted' && r.posted_at).map(r => new Date(r.posted_at)).sort((a, b) => a - b);
-    if (!posted.length) throw new Error('No posted videos yet on this page');
-    const pattern = [...new Set(posted.map(d => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`))].slice(0, 4);
-    renderPatternInputs(pattern);
+    const r = await api(`/api/learn-pattern?pageId=${encodeURIComponent(state.currentPageId)}`);
+    if (!r.pattern?.length) throw new Error('No posted videos yet on this page');
+    renderPatternInputs(r.pattern);
     $('settingsMsg').className = 'chip ok';
-    $('settingsMsg').textContent = `Pattern learned: ${pattern.join(', ')}`;
-    showToast('Pattern learned from your posts', 'success');
+    $('settingsMsg').textContent = `Pattern learned (${r.timezone}): ${r.pattern.join(', ')}`;
+    showToast(`Pattern learned from ${r.count} post(s) in ${r.timezone}`, 'success');
   } catch (e) {
     $('settingsMsg').className = 'chip err';
     $('settingsMsg').textContent = e.message;
     showToast(e.message, 'error');
+  } finally {
+    btn.disabled = false;
   }
 };
 
@@ -1145,6 +1148,15 @@ function filteredRows() {
   return rows;
 }
 
+// fb_post_id is often the upload video id, and facebook.com/reel/{that} 404s.
+// Prefer the stored graph permalink; fall back to the page-scoped URL.
+function viewPostLink(r) {
+  const u = /^https?:\/\//.test(r.fb_permalink || '') ? r.fb_permalink
+    : (r.fb_post_id && r.page_id ? `https://www.facebook.com/${encodeURIComponent(r.page_id)}/posts/${encodeURIComponent(r.fb_post_id)}` : '');
+  if (!u) return '';
+  return `<a class="chip ok" href="${esc(u)}" target="_blank" rel="noopener">View ↗</a>`;
+}
+
 function rowHtml(r) {
   const st = { queued: ['Queued', ''], posted: ['Posted ✓', 'ok'], failed: ['Failed', 'err'], duplicate: ['Duplicate', 'warn'], processing: ['Posting...', 'info'] }[r.status] || [r.status, ''];
   const isDraft = r.status === 'queued' && !r.scheduled_for;
@@ -1155,7 +1167,7 @@ function rowHtml(r) {
   const when = new Date(r.scheduled_for);
   const local = when.getTime() ? new Date(when.getTime() - when.getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';
   const canDelete = r.status === 'queued' || r.status === 'failed' || r.status === 'duplicate';
-  const postedLink = r.status === 'posted' && r.fb_post_id ? `<a class="chip ok" href="https://www.facebook.com/reel/${esc(r.fb_post_id)}" target="_blank">View ↗</a>` : '';
+  const postedLink = r.status === 'posted' ? viewPostLink(r) : '';
   const resumePct = r.status === 'failed' && r.upload_video_id && r.upload_offset > 0 && r.file_size > 0 ? Math.round((r.upload_offset / r.file_size) * 100) : 0;
   const retryLabel = resumePct ? `Retry (${resumePct}%)` : 'Retry';
   const aiBtn = (r.status === 'queued' || r.status === 'failed') ? `<button data-act="ai" class="ghost" title="Generate AI caption">🤖 AI</button>` : '';

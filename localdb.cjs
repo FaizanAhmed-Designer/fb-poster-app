@@ -282,6 +282,11 @@ const MIGRATIONS = [
     await p.query(`create index if not exists monitor_events_occurred_idx on monitor_events (occurred_at desc)`);
     await p.query(`create index if not exists monitor_events_kind_idx on monitor_events (kind, occurred_at desc)`);
   },
+  async (p) => {
+    // Canonical Facebook URL for a posted video. Reconstructed as {page_id}_{post_id}.
+    await p.query(`alter table queue add column if not exists fb_permalink text`);
+    await p.query(`alter table posted_log add column if not exists fb_permalink text`);
+  },
 ];
 
 async function runMigrations(pool) {

@@ -57,9 +57,9 @@ async function connectToken(accountId, token, userId = LOCAL_USER) {
   const mergedPages = [...mergedById.values()];
 
   await pool.query(
-    `update accounts set fb_user_token = $3, fb_pages = $4::jsonb, token_expires_at = now() + interval '60 days'
+    `update accounts set fb_user_token = $3, fb_pages = $4::jsonb, token_expires_at = $5
      where id = $1 and user_id = $2`,
-    [accountId, userId, user ? token : acc.fb_user_token, JSON.stringify(mergedPages)]
+    [accountId, userId, user ? token : acc.fb_user_token, JSON.stringify(mergedPages), userExpiry(user)]
   );
 
   const resumed = await resumePages(mergedPages.map(p => p.id).filter(Boolean), userId, accountId);
@@ -97,26 +97,83 @@ async function disconnectToken(accountId, userId = LOCAL_USER) {
   return true;
 }
 
+// Expiry Facebook actually reports for the connected user token. null when the
+// credential is a page token (those carry no expiring user session), so the UI
+// shows "Token active" rather than a made-up 60-day countdown.
+function userExpiry(user) {
+  const d = user && user.expiresAt;
+  return d instanceof Date && !Number.isNaN(d.getTime()) ? d : null;
+}
+
 // Validate the currently stored token and extend its expiry by 60 days.
 // Does NOT touch queue/pages — just confirms the token still works.
+// Renew the credentials posting actually uses: per-page tokens (see
+// resolvePageAcrossAccounts), not just the user token.
 async function refreshToken(accountId, userId = LOCAL_USER) {
   const acc = await getAccount(accountId, userId);
   if (!acc) throw new Error('Account not found');
   const token = acc.fb_user_token;
   if (!token) throw new Error('No token connected — reconnect this account first');
 
-  const { validateToken } = require('./fb.cjs');
-  const ok = await validateToken(token);
-  if (!ok) throw new Error('Token is invalid or expired — please reconnect');
+  const { fetchFreshPageTokens, checkTokenScopes, getTokenExpiry } = require('./fb.cjs');
 
-  const { rowCount } = await pool.query(
-    `update accounts set token_expires_at = now() + interval '60 days'
-     where id = $1 and user_id = $2 returning token_expires_at`,
-    [accountId, userId]
+  let fresh;
+  try {
+    fresh = await fetchFreshPageTokens(token);
+  } catch (e) {
+    if (/expired|invalid|session/i.test(String(e.message || ''))) {
+      throw new Error('Facebook rejected the stored token — reconnect this account');
+    }
+    throw new Error(`Could not reach Facebook to renew tokens: ${e.message}`);
+  }
+  if (!fresh.length) throw new Error('Facebook returned no pages for this token — reconnect this account');
+
+  const byId = new Map(fresh.map(p => [String(p.id), p]));
+  const stored = Array.isArray(acc.fb_pages) ? acc.fb_pages : [];
+  const renewed = [];
+  const missing = [];
+  const failed = [];
+
+  for (const p of stored) {
+    if (!p || !p.id) continue;
+    const f = byId.get(String(p.id));
+    if (!f) {
+      missing.push(p.name || String(p.id));
+      renewed.push(p); // keep the old entry so the page stays usable in the UI
+      continue;
+    }
+    const scope = await checkTokenScopes(f.access_token);
+    if (!scope.isValid) {
+      failed.push(p.name || String(p.id));
+      renewed.push({ ...p, access_token: f.access_token, expiresAt: scope.expiresAt });
+      continue;
+    }
+    if (!scope.hasPost) {
+      failed.push(`${p.name || p.id} (no pages_manage_posts)`);
+      renewed.push({ ...p, access_token: f.access_token, expiresAt: scope.expiresAt });
+      continue;
+    }
+    renewed.push({ ...p, name: f.name || p.name, access_token: f.access_token, expiresAt: scope.expiresAt });
+  }
+
+  const userExpiresAt = await getTokenExpiry(token).catch(() => null);
+  const pageExpiries = renewed.map(p => p.expiresAt).filter(d => d instanceof Date && !Number.isNaN(d.getTime()));
+  const earliest = pageExpiries.length
+    ? new Date(Math.min(...pageExpiries.map(d => d.getTime())))
+    : userExpiresAt;
+
+  await pool.query(
+    `update accounts set fb_pages = $3::jsonb, token_expires_at = $4 where id = $1 and user_id = $2`,
+    [accountId, userId, JSON.stringify(renewed), earliest]
   );
-  if (!rowCount) throw new Error('Account not found');
-  const { rows } = await pool.query('select token_expires_at from accounts where id = $1', [accountId]);
-  return { ok: true, expiresAt: rows[0]?.token_expires_at || null };
+
+  const message = failed.length
+    ? `${renewed.length - failed.length}/${renewed.length} page token(s) renewed — problem with: ${failed.join(', ')}`
+    : missing.length
+      ? `${renewed.length - missing.length}/${renewed.length} page token(s) renewed — no longer visible to this user token: ${missing.join(', ')}`
+      : `${renewed.length} page token(s) renewed`;
+
+  return { ok: !failed.length && !missing.length, renewed: renewed.length - failed.length - missing.length, message, expiresAt: earliest };
 }
 
 // ---------- Per-page settings ----------

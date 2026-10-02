@@ -109,16 +109,23 @@ async function tryAutoRefreshToken(accountId) {
   try {
     const result = await refreshToken(accountId);
     if (result?.ok) {
-      logInfo('Token auto-refreshed by monitor', { accountId });
+      logInfo('Token auto-refreshed by monitor', { accountId, detail: result.message });
       await recordMonitorEvent({
         kind: 'token',
         severity: 'info',
         title: 'Token auto-refreshed',
-        message: 'Monitor extended token expiry by 60 days',
-        detail: { accountId },
+        message: result.message || 'Page tokens renewed',
+        detail: { accountId, expiresAt: result.expiresAt },
       });
       return true;
     }
+    await recordMonitorEvent({
+      kind: 'token',
+      severity: 'warn',
+      title: 'Token auto-refresh incomplete',
+      message: result?.message || 'Some page tokens could not be renewed',
+      detail: { accountId },
+    });
   } catch (e) {
     logWarn('Token auto-refresh failed', { accountId, error: e.message });
     await recordMonitorEvent({
