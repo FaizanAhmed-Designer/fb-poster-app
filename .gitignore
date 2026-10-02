@@ -9,3 +9,5 @@ poster-jwt.cjs
 *.dump
 *.sql.bak
 backups/
+tools/
+_archive/
