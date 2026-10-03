@@ -42,6 +42,8 @@
 - `installer/launcher/Uninstall-247.cmd` — removes the Scheduled Task.
 - `installer/launcher/Check-status.cmd` — bundled health check (no Windows-service assumption).
 - `installer/prune-pgsql.cjs` — copies + prunes the PostgreSQL tree (build-time).
+- `installer/resolve-node.cjs` — prints the Node version to bundle (build-time; avoids `for /f` escaping of `>`).
+- `installer/stamp-latest.cjs` — stamps `version` + `url` into the staged `latest.json` (build-time).
 - `installer/build-installer.cmd` — stages runtimes/deps/app files and compiles the `.iss`.
 - `installer/FBPoster.iss` — Inno Setup script.
 - `installer/README-build.md` — how to build (build-machine prerequisites, `RELEASE_URL`).
@@ -891,7 +893,7 @@ Expected: FAIL — `FBPoster.iss` does not exist.
 #define DataDirName "FBPoster"
 
 [Setup]
-AppId={{8F1C2A64-7C1E-4E1B-9A2F-FBPOSTER0001}
+AppId=EasyFBPoster-Local
 AppName=FB Poster
 AppVersion={#AppVersion}
 AppPublisher=FB Poster
@@ -1141,6 +1143,8 @@ git -c user.name="Faizan ahmed" -c user.email="faizan.ahmed@example.com" commit 
 Orchestrates the whole build: fetch Node, prune+verify Postgres (fallback to full), copy ffprobe, install production deps, copy app files with strict exclusions, stamp `latest.json`, locate/fetch Inno Setup, compile to `dist/`.
 
 **Files:**
+- Create: `installer/resolve-node.cjs`
+- Create: `installer/stamp-latest.cjs`
 - Create: `installer/build-installer.cmd`
 - Create: `installer/README-build.md`
 - Test: `test/installer.test.cjs` (append)
@@ -1187,6 +1191,21 @@ test('README-build.md documents prerequisites and RELEASE_URL', () => {
   assert.match(s, /RELEASE_URL/, 'must document RELEASE_URL');
   assert.match(s, /PGHOME/, 'must document PGHOME');
 });
+
+test('resolve-node.cjs honors NODE_VERSION and falls back to latest LTS', () => {
+  assert.ok(exists('installer/resolve-node.cjs'), 'resolve-node.cjs must exist');
+  const s = read('installer/resolve-node.cjs');
+  assert.match(s, /NODE_VERSION/, 'must honor a pinned NODE_VERSION');
+  assert.match(s, /nodejs\.org\/dist\/index\.json/, 'must resolve LTS from the official index');
+  assert.match(s, /\.lts/, 'must pick an LTS release');
+});
+
+test('stamp-latest.cjs writes version and RELEASE_URL into latest.json', () => {
+  assert.ok(exists('installer/stamp-latest.cjs'), 'stamp-latest.cjs must exist');
+  const s = read('installer/stamp-latest.cjs');
+  assert.match(s, /RELEASE_URL/, 'url must come from RELEASE_URL');
+  assert.match(s, /version/, 'must set version');
+});
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -1194,7 +1213,45 @@ test('README-build.md documents prerequisites and RELEASE_URL', () => {
 Run: `npm test`
 Expected: FAIL — files do not exist.
 
-- [ ] **Step 3: Implement — `installer/build-installer.cmd`**
+- [ ] **Step 3: Implement — helper scripts, then `installer/build-installer.cmd`**
+
+First `installer/resolve-node.cjs` (prints one line: the Node version to bundle):
+
+```js
+// Prints the Node version to bundle: NODE_VERSION if set, else the latest LTS
+// from nodejs.org. Kept in a file so build-installer.cmd avoids `for /f`
+// escaping of the `>` in arrow functions.
+const ver = (process.env.NODE_VERSION || '').trim();
+if (ver) {
+  console.log(ver.startsWith('v') ? ver : `v${ver}`);
+  process.exit(0);
+}
+fetch('https://nodejs.org/dist/index.json')
+  .then((r) => r.json())
+  .then((rows) => {
+    const lts = rows.find((row) => row.lts);
+    if (!lts) { console.error('[resolve-node] no LTS release found'); process.exit(1); }
+    console.log(lts.version); // already v-prefixed, e.g. v22.14.0
+  })
+  .catch((e) => { console.error(`[resolve-node] ${e.message}`); process.exit(1); });
+```
+
+Then `installer/stamp-latest.cjs` (writes version + release url into the staged copy):
+
+```js
+// usage: node stamp-latest.cjs <path-to-latest.json> <version>
+// Sets .version and .url (from RELEASE_URL env; empty if unset -> inert link).
+const fs = require('fs');
+const [file, version] = process.argv.slice(2);
+if (!file || !version) { console.error('usage: node stamp-latest.cjs <file> <version>'); process.exit(2); }
+const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+j.version = version;
+j.url = process.env.RELEASE_URL || '';
+fs.writeFileSync(file, JSON.stringify(j, null, 2));
+console.log(`[stamp] latest.json -> version=${j.version} url=${j.url || '(empty)'}`);
+```
+
+Then `installer/build-installer.cmd`:
 
 ```bat
 @echo off
@@ -1248,7 +1305,7 @@ mkdir "%APP%\runtime\ffprobe"
 REM --- 3) Stage Node (official Windows x64). Only node.exe is needed at runtime. ---
 if not defined NODE_VERSION (
   echo [build] Resolving latest Node LTS...
-  for /f "delims=" %%v in ('node -e "fetch('https://nodejs.org/dist/index.json').then(r=r^>r.json()).then(a=^>{const l=a.find(x=^>x.lts);console.log(l.version)})"') do set "NODE_VERSION=%%v"
+  for /f "delims=" %%v in ('node "%HERE%\resolve-node.cjs"') do set "NODE_VERSION=%%v"
 )
 if not defined NODE_VERSION ( echo [build] ERROR: could not resolve NODE_VERSION & exit /b 1 )
 echo [build] Node %NODE_VERSION%
@@ -1275,12 +1332,15 @@ copy /y "%REPO%\tools\bin\ffprobe.exe" "%APP%\runtime\ffprobe\ffprobe.exe" >nul
 
 REM --- 6) Copy app files (STRICT exclusions) ---
 echo [build] Copying app files...
-copy /y "%REPO%\server.cjs" "%APP%\" >nul
-for %%F in (localdb.cjs logger.cjs notify.cjs scheduler.cjs monitor.cjs singleflight.cjs queueCleanup.cjs) do (
-  if exist "%REPO%\%%F" copy /y "%REPO%\%%F" "%APP%\" >nul
+REM Copy exactly the git-TRACKED root-level *.cjs modules: server.cjs plus its
+REM whole require graph (localdb, logger, monitor, scheduler, scheduling, limits,
+REM aicaption, accounts, licenseClient, notify, queueHealth, queueCleanup, fb,
+REM publisher, backoff, singleflight, validateVideo). Using git ls-files makes the
+REM list COMPLETE and automatically excludes gitignored secrets (poster-jwt.cjs,
+REM test-publish*.cjs) and every subdir module (license-server\, test\).
+for /f "delims=" %%F in ('git -C "%REPO%" ls-files "*.cjs"') do (
+  echo "%%F"| findstr /r "/" >nul || copy /y "%REPO%\%%F" "%APP%\" >nul
 )
-REM Any other top-level *.cjs the server requires (defensive):
-for %%F in ("%REPO%\*.cjs") do copy /y "%%F" "%APP%\" >nul
 xcopy "%REPO%\public" "%APP%\public\" /e /i /q /y >nul
 copy /y "%REPO%\latest.json" "%APP%\latest.json" >nul
 if exist "%REPO%\privacy-policy.html" copy /y "%REPO%\privacy-policy.html" "%APP%\" >nul
@@ -1296,14 +1356,15 @@ REM   .env, backups\, uploads\, logs\, *.log, any pgdata, all dev *.cmd/*.bat/*.
 REM --- 7) Production deps into the staged app ---
 echo [build] Installing production dependencies...
 copy /y "%REPO%\package.json" "%APP%\package.json" >nul
+if exist "%REPO%\package-lock.json" copy /y "%REPO%\package-lock.json" "%APP%\package-lock.json" >nul
 pushd "%APP%"
-call npm install --omit=dev --no-audit --no-fund
-set "NPMRC=%errorlevel%"
+if exist package-lock.json ( call npm ci --omit=dev --no-audit --no-fund ) else ( call npm install --omit=dev --no-audit --no-fund )
+set "NPMRC=!errorlevel!"
 popd
-if not "%NPMRC%"=="0" ( echo [build] ERROR: npm install failed & exit /b 1 )
+if not "!NPMRC!"=="0" ( echo [build] ERROR: npm dependency install failed & exit /b 1 )
 
 REM --- 8) Stamp latest.json (version + release url) ---
-node -e "const f='%APP:\=/%/latest.json';const j=require(f);j.version='%APPVER%';j.url=process.env.RELEASE_URL||'';require('fs').writeFileSync(f,JSON.stringify(j,null,2))"
+node "%HERE%\stamp-latest.cjs" "%APP%\latest.json" "%APPVER%"
 if "%RELEASE_URL%"=="" echo [build] WARNING: RELEASE_URL empty - in-app update link will be inert.
 
 REM --- 9) Locate or fetch Inno Setup (build-machine only) ---
@@ -1351,16 +1412,16 @@ if errorlevel 1 ( echo [verify] initdb FAILED & type "%VROOT%\initdb.log" & exit
 >>"%VDATA%\postgresql.conf" echo listen_addresses='127.0.0.1'
 "%VP%\bin\pg_ctl.exe" -D "%VDATA%" -l "%VROOT%\pg.log" -w start
 if errorlevel 1 ( echo [verify] start FAILED & type "%VROOT%\pg.log" & "%VP%\bin\pg_ctl.exe" -D "%VDATA%" stop -m immediate >nul 2>&1 & exit /b 1 )
+set "PGPASSWORD=Verify1234567890Verify1234567890"
 "%VP%\bin\psql.exe" -h 127.0.0.1 -p %VPORT% -U outreachpro -d postgres -c "select 1" >"%VROOT%\q.log" 2>&1
-set "VQ=%errorlevel%"
+set "VQ=!errorlevel!"
+set "PGPASSWORD="
 "%VP%\bin\pg_ctl.exe" -D "%VDATA%" stop -m immediate >nul 2>&1
 rmdir /s /q "%VROOT%" >nul 2>&1
 if not "%VQ%"=="0" ( echo [verify] query FAILED & exit /b 1 )
 echo [verify] pruned PostgreSQL OK ^(initdb+start+query^)
 exit /b 0
 ```
-
-> The `psql` verify step relies on `scram` auth: `psql` will prompt for a password unless `PGPASSWORD` is set. Add `set "PGPASSWORD=Verify1234567890Verify1234567890"` immediately before the `psql` line in `:verify_pg`. (Kept inline here so the executor writes it correctly.)
 
 - [ ] **Step 4: Implement — `installer/README-build.md`**
 
@@ -1413,7 +1474,7 @@ Expected: PASS — all build/README tests green.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add installer/build-installer.cmd installer/README-build.md test/installer.test.cjs
+git add installer/resolve-node.cjs installer/stamp-latest.cjs installer/build-installer.cmd installer/README-build.md test/installer.test.cjs
 git -c user.name="Faizan ahmed" -c user.email="faizan.ahmed@example.com" commit -m "feat(installer): add build pipeline (stage node/pg/ffprobe/deps, compile iss)"
 ```
 
