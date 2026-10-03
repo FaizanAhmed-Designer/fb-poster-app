@@ -124,3 +124,30 @@ test('Check-status.cmd does not require a Windows service', () => {
   assert.ok(!/sc\s+query\s+postgresql/i.test(s), 'bundled check must not assume a postgresql service');
   assert.match(s, /Test-NetConnection|pg_ctl/, 'must probe the database directly');
 });
+
+test('FBPoster.iss is per-user, has a fixed AppId, and keeps external data', () => {
+  assert.ok(exists('installer/FBPoster.iss'), 'FBPoster.iss must exist');
+  const s = read('installer/FBPoster.iss');
+  assert.match(s, /PrivilegesRequired=lowest/, 'must be a per-user (lowest) install');
+  assert.match(s, /^AppId=/m, 'must declare a fixed AppId for upgrades');
+  assert.match(s, /\{autopf\}|DefaultDirName=.*FBPoster/, 'installs under the per-user programs dir');
+  assert.match(s, /provision\.cmd/, 'must run provision.cmd post-install');
+  assert.match(s, /Start-FBPoster\.cmd/, 'must create a shortcut to the launcher');
+  assert.ok(!/\{commonpf\}/.test(s), 'must not target the all-users Program Files');
+});
+
+test('FBPoster.iss uninstall keeps the data dir by default (opt-in delete)', () => {
+  const s = read('installer/FBPoster.iss');
+  assert.match(s, /FBPoster/, 'references the data dir name');
+  // Data lives outside {app}; UninstallDelete must only clean {app}, never the data root.
+  assert.ok(!/UninstallDelete[^\n]*%LOCALAPPDATA%\\FBPoster\\data/i.test(s),
+    'must not unconditionally delete the cluster on uninstall');
+  assert.match(s, /[Dd]elete.*data|also delete/i, 'must offer an explicit delete-data choice');
+});
+
+test('install-startup.cmd targets the bundled hidden watchdog', () => {
+  assert.ok(exists('installer/launcher/install-startup.cmd'), 'install-startup.cmd must exist');
+  const s = read('installer/launcher/install-startup.cmd');
+  assert.match(s, /start-hidden\.vbs/, 'must shortcut the hidden watchdog');
+  assert.match(s, /Startup/, 'must write to the Startup folder');
+});
