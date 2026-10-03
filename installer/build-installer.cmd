@@ -115,16 +115,17 @@ if "%RELEASE_URL%"=="" echo [build] WARNING: RELEASE_URL empty - in-app update l
 REM --- 9) Locate or fetch Inno Setup (build-machine only) ---
 set "ISCC="
 where ISCC >nul 2>&1 && set "ISCC=ISCC"
-if not defined ISCC if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
-if not defined ISCC if exist "%BUILD%\inno\ISCC.exe" set "ISCC=%BUILD%\inno\ISCC.exe"
+for %%P in ("%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" "%ProgramFiles%\Inno Setup 6\ISCC.exe" "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" "%BUILD%\inno\ISCC.exe") do if not defined ISCC if exist %%P set "ISCC=%%~P"
 if not defined ISCC (
-  echo [build] Inno Setup not found. Downloading a per-user copy...
-  set "INNO_URL=https://files.jrsoftware.org/is/6/innosetup-6.4.3.exe"
-  curl -L --fail -o "%BUILD%\innosetup.exe" "!INNO_URL!" || ( echo [build] ERROR: could not download Inno Setup. Install Inno Setup 6 manually and re-run. & exit /b 1 )
-  "%BUILD%\innosetup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /PRIVILEGESREQUIRED=lowest /DIR="%BUILD%\inno"
-  if exist "%BUILD%\inno\ISCC.exe" ( set "ISCC=%BUILD%\inno\ISCC.exe" ) else (
-    echo [build] ERROR: Inno Setup install failed. Install Inno Setup 6 ^(https://jrsoftware.org/isdl.php^) once, then re-run. & exit /b 1
-  )
+  echo [build] Inno Setup not found. Trying a non-interactive install via winget...
+  where winget >nul 2>&1 && winget install --id JRSoftware.InnoSetup --exact --silent --accept-source-agreements --accept-package-agreements --disable-interactivity
+  for %%P in ("%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" "%ProgramFiles%\Inno Setup 6\ISCC.exe" "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe") do if not defined ISCC if exist %%P set "ISCC=%%~P"
+)
+if not defined ISCC (
+  echo [build] ERROR: Inno Setup 6 is required to compile the installer.
+  echo [build] Install it once and re-run:  winget install JRSoftware.InnoSetup
+  echo [build] or download from https://jrsoftware.org/isdl.php  ^(recommended^).
+  exit /b 1
 )
 echo [build] Using ISCC: %ISCC%
 

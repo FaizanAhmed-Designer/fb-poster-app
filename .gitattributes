@@ -1,0 +1,6 @@
+# Windows batch/VBScript launchers and the Inno Setup script MUST be CRLF on disk.
+# cmd.exe goto labels and ^ line-continuations, and wscript, are fragile on LF-only
+# files, and these are exactly what ships to Windows end users / runs the build.
+installer/**/*.cmd text eol=crlf
+installer/**/*.vbs text eol=crlf
+installer/FBPoster.iss text eol=crlf
