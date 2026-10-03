@@ -163,3 +163,15 @@ test('prune-pgsql.cjs drops non-runtime dirs but keeps bin/lib/share', () => {
   }
   assert.match(s, /initdb/, 'must sanity-check the required binaries exist');
 });
+
+test('prune-pgsql.cjs DROP_DIRS entries are all lowercase and include the real "pgadmin 4" dir', () => {
+  const s = read('installer/prune-pgsql.cjs');
+  const m = s.match(/DROP_DIRS\s*=\s*new Set\(\[([\s\S]*?)\]\)/);
+  assert.ok(m, 'DROP_DIRS set literal must be present');
+  const entries = [...m[1].matchAll(/'([^']*)'/g)].map((x) => x[1]);
+  assert.ok(entries.length > 0, 'DROP_DIRS must list dirs to drop');
+  for (const e of entries) {
+    assert.strictEqual(e, e.toLowerCase(), `DROP_DIRS entry "${e}" must be lowercase (copyTree matches lowercased basenames)`);
+  }
+  assert.ok(entries.includes('pgadmin 4'), `DROP_DIRS must include 'pgadmin 4' — the real pgAdmin folder lowercases to that`);
+});

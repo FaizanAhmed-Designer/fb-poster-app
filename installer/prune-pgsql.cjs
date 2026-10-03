@@ -4,7 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const DROP_DIRS = new Set(['doc', 'docs', 'include', 'symbols', 'pgadmin', 'pgadmin4', 'stackbuilder', 'installer', 'pgAdmin 4']);
+const DROP_DIRS = new Set(['doc', 'docs', 'include', 'symbols', 'pgadmin', 'pgadmin4', 'pgadmin 4', 'stackbuilder', 'installer']);
 const DROP_EXT = new Set(['.pdb', '.lib', '.exp', '.map']);
 const REQUIRED_BIN = ['initdb.exe', 'postgres.exe', 'pg_ctl.exe', 'pg_dump.exe', 'psql.exe'];
 
