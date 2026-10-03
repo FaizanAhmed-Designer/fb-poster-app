@@ -9,7 +9,7 @@ REM    [2] At logon, no password stored (only runs after you sign in).
 REM =====================================================================
 
 REM --- Self-elevate ---
-net session >nul 2>&1
+powershell -NoProfile -Command "if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 1 } else { exit 0 }" >nul 2>&1
 if errorlevel 1 (
   echo [24/7] Requesting administrator privileges...
   powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
@@ -34,14 +34,14 @@ if errorlevel 2 goto logon
 :startup
 echo.
 echo [24/7] Creating an at-startup task. Windows will prompt for your password.
-schtasks /Create /TN "%TASK%" /TR "\"%LAUNCHER%\"" /SC ONSTART /RU "%USERDOMAIN%\%USERNAME%" /RL HIGHEST /F
+schtasks /Create /TN "%TASK%" /TR "\"%LAUNCHER%\"" /SC ONSTART /RU "%USERDOMAIN%\%USERNAME%" /RP * /RL HIGHEST /F
 if errorlevel 1 ( echo [24/7] Failed to create the task. & pause & exit /b 1 )
 goto done
 
 :logon
 echo.
 echo [24/7] Creating an at-logon task (no password stored).
-schtasks /Create /TN "%TASK%" /TR "\"%LAUNCHER%\"" /SC ONLOGON /RU "%USERDOMAIN%\%USERNAME%" /RL HIGHEST /F
+schtasks /Create /TN "%TASK%" /TR "\"%LAUNCHER%\"" /SC ONLOGON /RU "%USERDOMAIN%\%USERNAME%" /NP /RL HIGHEST /F
 if errorlevel 1 ( echo [24/7] Failed to create the task. & pause & exit /b 1 )
 
 :done

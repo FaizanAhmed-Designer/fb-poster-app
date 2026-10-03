@@ -105,6 +105,9 @@ test('Enable-247-admin.cmd registers a per-user scheduled task and self-elevates
   assert.match(s, /Start-FBPoster\.cmd/, 'task action must run the launcher');
   assert.match(s, /RunAs|\/RL\s+HIGHEST|-Verb\s+RunAs/, 'must self-elevate / request highest privileges');
   assert.match(s, /ONSTART|ONLOGON/, 'must offer an at-startup and/or at-logon trigger');
+  assert.match(s, /\s\/NP\b/, 'mode [2] ONLOGON must use /NP so no password is stored');
+  assert.match(s, /\s\/RP\b/, 'mode [1] ONSTART must use /RP for an explicit password prompt');
+  assert.ok(!/net session/i.test(s), 'must not use `net session` as the elevation probe (LanmanServer-disabled => relaunch loop)');
 });
 
 test('Uninstall-247.cmd deletes the scheduled task', () => {
@@ -112,6 +115,7 @@ test('Uninstall-247.cmd deletes the scheduled task', () => {
   const s = read('installer/launcher/Uninstall-247.cmd');
   assert.match(s, /schtasks\s+\/Delete/, 'must delete the task');
   assert.match(s, /FBPoster247/, 'must target FBPoster247');
+  assert.ok(!/net session/i.test(s), 'must not use `net session` as the elevation probe');
 });
 
 test('Check-status.cmd does not require a Windows service', () => {
