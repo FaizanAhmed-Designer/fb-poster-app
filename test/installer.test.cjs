@@ -34,7 +34,8 @@ test('provision.cmd exists and provisions a private cluster safely', () => {
   assert.match(p, /-U\s+"?%PG_USER%/, 'must create the outreachpro superuser');
   assert.match(p, /listen_addresses='127\.0\.0\.1'/, 'must bind loopback only');
   assert.ok(!/PG_PASSWORD=outreachpro/i.test(p), 'must NOT hardcode the weak default password');
-  assert.match(p, /Get-Random/, 'must generate a random password');
+  assert.match(p, /RandomNumberGenerator/, 'must generate a cryptographically secure random password');
+  assert.ok(!/Get-Random/.test(p), 'must NOT use the non-crypto Get-Random PRNG for the DB superuser password');
   assert.match(p, /FBPOSTER_DATA_DIR/, 'must honor the data-dir override');
 });
 

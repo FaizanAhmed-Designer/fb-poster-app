@@ -54,7 +54,7 @@ if exist "%PGDATA%\PG_VERSION" (
 
 REM --- 1) Generate a random 32-char alphanumeric superuser password ---
 set "PWFILE=%DATA_DIR%\.pgpass.tmp"
-powershell -NoProfile -Command "[IO.File]::WriteAllText('%PWFILE%', (-join ((48..57)+(65..90)+(97..122) | Get-Random -Count 32 | ForEach-Object {[char]$_})))"
+powershell -NoProfile -Command "$cs=(48..57)+(65..90)+(97..122); $rb=[byte[]]::new(32); [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rb); $pw=-join ($rb | ForEach-Object { [char]$cs[$_ %% $cs.Length] }); [System.IO.File]::WriteAllText('%PWFILE%', $pw)"
 if not exist "%PWFILE%" (
   echo [PROVISION] ERROR: could not generate a password.
   exit /b 1
