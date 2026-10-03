@@ -925,6 +925,8 @@ Source: "{#BuildDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdir
 [Icons]
 Name: "{autoprograms}\FB Poster"; Filename: "{app}\launcher\Start-FBPoster.cmd"; IconFilename: "{app}\runtime\node\node.exe"
 Name: "{autoprograms}\FB Poster Status"; Filename: "{app}\launcher\Check-status.cmd"
+Name: "{autoprograms}\FB Poster (Enable 24-7)"; Filename: "{app}\launcher\Enable-247-admin.cmd"; IconFilename: "{app}\runtime\node\node.exe"
+Name: "{autoprograms}\FB Poster (Remove 24-7)"; Filename: "{app}\launcher\Uninstall-247.cmd"
 Name: "{autodesktop}\FB Poster"; Filename: "{app}\launcher\Start-FBPoster.cmd"; Tasks: desktopicon
 
 [Run]
