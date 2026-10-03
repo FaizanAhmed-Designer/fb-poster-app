@@ -1,0 +1,38 @@
+# Building the FB Poster installer (developer/build machine only)
+
+End users do NOT need any of this — they just run `setup.exe`. This is how a
+maintainer produces that `setup.exe`.
+
+## Prerequisites (one-time, on the build machine)
+- **Node.js** on `PATH` (used by the pruner and `npm install --omit=dev`).
+- A **portable PostgreSQL 16** tree. Set `PGHOME` to its `pgsql` folder
+  (default: `D:\01-Coding-Projects\outreachpro-data\postgresql\pgsql`).
+- **ffprobe** at `..\tools\bin\ffprobe.exe`.
+- **Inno Setup 6** — auto-detected; if missing the build tries a per-user
+  download. Installing it once from https://jrsoftware.org/isdl.php is the most
+  reliable path.
+
+## Build
+```
+set RELEASE_URL=https://your-host/path/FBPoster-Setup-1.1.0.exe
+installer\build-installer.cmd
+```
+Output: `installer\dist\FBPoster-Setup-<version>.exe`.
+
+## Variables
+- `PGHOME` — source PostgreSQL tree.
+- `NODE_VERSION` — pin Node (default: latest LTS from nodejs.org).
+- `RELEASE_URL` — where the installer will be hosted. Stamped into `latest.json`
+  so the in-app "update available" banner links to it. If left empty the banner
+  link stays inert (safe, but users can't auto-navigate to the download).
+
+## What is excluded from the payload
+`license-server\` (operator backend), `test\`, `_archive\`, dev `node_modules`,
+`.env`, `backups\`, `uploads\`, `logs\`, any `pgdata`, and every dev-only
+`*.cmd`/`*.bat`/`*.vbs` in the repo root. Only the bundled launchers under
+`installer\launcher\` ship.
+
+## Size
+Staged payload is ~0.5-1.2 GB; the compressed installer is typically
+~250-500 MB depending on how much PostgreSQL pruning succeeds. The pruner is
+verified (initdb + start + query) and falls back to the full tree if needed.

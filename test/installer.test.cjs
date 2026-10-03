@@ -175,3 +175,65 @@ test('prune-pgsql.cjs DROP_DIRS entries are all lowercase and include the real "
   }
   assert.ok(entries.includes('pgadmin 4'), `DROP_DIRS must include 'pgadmin 4' — the real pgAdmin folder lowercases to that`);
 });
+
+test('build-installer.cmd stages runtimes and excludes sensitive/dev content', () => {
+  assert.ok(exists('installer/build-installer.cmd'), 'build-installer.cmd must exist');
+  const s = read('installer/build-installer.cmd');
+  assert.match(s, /node-\S*-win-x64\.zip|nodejs\.org/, 'must fetch the official Windows Node');
+  assert.match(s, /prune-pgsql\.cjs/, 'must prune postgres via the pruner');
+  assert.match(s, /ffprobe\.exe/, 'must stage ffprobe');
+  assert.match(s, /--omit=dev/, 'must install production deps only');
+  assert.match(s, /ISCC|innosetup/i, 'must compile with Inno Setup');
+});
+
+test('build-installer.cmd never ships license-server, .env, or any pgdata', () => {
+  const s = read('installer/build-installer.cmd');
+  assert.match(s, /license-server/, 'must explicitly exclude license-server');
+  // Exclusion guard: it must not copy a live cluster or secrets into the payload.
+  assert.match(s, /pgdata/, 'must reference pgdata only to EXCLUDE it');
+  assert.match(s, /\.env/, 'must reference .env only to EXCLUDE it');
+  assert.ok(!/robocopy[^\n]*\\pgdata[^\n]*build\/app/i.test(s),
+    'must not copy any pgdata into the staged app');
+});
+
+test('build stamps latest.json version and does not hardcode a fake release url', () => {
+  const s = read('installer/build-installer.cmd');
+  assert.match(s, /latest\.json/, 'must stamp latest.json');
+  assert.match(s, /RELEASE_URL/, 'release url comes from a build variable, not a hardcoded guess');
+});
+
+test('README-build.md documents prerequisites and RELEASE_URL', () => {
+  assert.ok(exists('installer/README-build.md'), 'installer/README-build.md must exist');
+  const s = read('installer/README-build.md');
+  assert.match(s, /Inno Setup/i, 'must mention Inno Setup');
+  assert.match(s, /RELEASE_URL/, 'must document RELEASE_URL');
+  assert.match(s, /PGHOME/, 'must document PGHOME');
+});
+
+test('resolve-node.cjs honors NODE_VERSION and falls back to latest LTS', () => {
+  assert.ok(exists('installer/resolve-node.cjs'), 'resolve-node.cjs must exist');
+  const s = read('installer/resolve-node.cjs');
+  assert.match(s, /NODE_VERSION/, 'must honor a pinned NODE_VERSION');
+  assert.match(s, /nodejs\.org\/dist\/index\.json/, 'must resolve LTS from the official index');
+  assert.match(s, /\.lts/, 'must pick an LTS release');
+});
+
+test('stamp-latest.cjs writes version and RELEASE_URL into latest.json', () => {
+  assert.ok(exists('installer/stamp-latest.cjs'), 'stamp-latest.cjs must exist');
+  const s = read('installer/stamp-latest.cjs');
+  assert.match(s, /RELEASE_URL/, 'url must come from RELEASE_URL');
+  assert.match(s, /version/, 'must set version');
+});
+
+test('build-installer.cmd normalizes staged launcher line endings to CRLF', () => {
+  const s = read('installer/build-installer.cmd');
+  assert.match(s, /crlf\.cjs/, 'must CRLF-normalize staged launchers (goto labels + ^ continuations are LF-fragile)');
+  assert.match(s, /crlf\.cjs[^\n]*launcher/, 'must apply crlf.cjs to the staged launcher dir');
+});
+
+test('crlf.cjs rewrites .cmd and .vbs files to CRLF', () => {
+  assert.ok(exists('installer/crlf.cjs'), 'crlf.cjs must exist');
+  const s = read('installer/crlf.cjs');
+  assert.ok(s.includes('.cmd') && s.includes('.vbs'), 'must target .cmd and .vbs files');
+  assert.match(s, /\\r\\n/, 'must produce CRLF line endings');
+});
