@@ -22,6 +22,7 @@ async function gracefulShutdown(signal) {
   try {
     stopScheduler();
     stopMonitor();
+    if (httpServer) await new Promise((r) => httpServer.close(r));
     await pool.end();
     logInfo('Shutdown complete');
   } catch (e) {
@@ -48,6 +49,23 @@ for (const verb of ['get', 'post', 'put', 'patch', 'delete']) {
 }
 
 const LOCAL_USER = 'local-user';
+
+// Centralized route failure responder: logs the error (the app's only forensic
+// trail for a desktop user who closes the tab) and returns the SAME { error }
+// shape the routes already return, so the frontend is unaffected.
+function failRoute(req, res, err, status = 500) {
+  logError('HTTP error', {
+    status,
+    method: req.method,
+    path: req.path,
+    message: err && err.message,
+    stack: process.env.NODE_ENV === 'development' ? (err && err.stack) : undefined,
+  });
+  if (!res.headersSent) res.status(status).json({ error: (err && err.message) || 'Internal server error' });
+}
+
+// HTTP server handle, assigned in init().then() so gracefulShutdown can close it.
+let httpServer = null;
 
 const UPLOAD_ROOT = process.env.UPLOAD_DIR || path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOAD_ROOT, { recursive: true });
@@ -108,7 +126,7 @@ app.get('/api/monitor/events', async (req, res) => {
       params
     );
     res.json({ events: rows, count: rows.length });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.get('/api/monitor/summary', async (req, res) => {
@@ -155,7 +173,7 @@ app.get('/api/monitor/summary', async (req, res) => {
       errors_24h: errs[0]?.cnt || 0,
       snapshot: getMonitorSnapshot(),
     });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.get('/api/monitor/events.csv', async (req, res) => {
@@ -240,7 +258,7 @@ app.get('/api/accounts', async (req, res) => {
   try {
     const list = await accounts.listAccounts(LOCAL_USER);
     res.json({ accounts: list });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.post('/api/accounts', async (req, res) => {
@@ -331,7 +349,7 @@ app.get('/api/settings', async (req, res) => {
   try {
     const s = await getSettings(pageId);
     res.json({ ...s, ai_api_key: s.ai_api_key ? '••••••••' + s.ai_api_key.slice(-4) : '', ai_api_key_set: !!s.ai_api_key });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 // Learns the daily posting pattern from real post times. Runs server-side
@@ -351,7 +369,7 @@ app.get('/api/learn-pattern', async (req, res) => {
     const times = [...new Set(rows.map(r => formatInZone(new Date(r.posted_at), s.timezone)))];
     times.sort();
     res.json({ pattern: times.slice(0, s.reels_per_day), timezone: s.timezone, count: rows.length });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.post('/api/settings', async (req, res) => {
@@ -666,6 +684,7 @@ async function importFolder(folder, pageId, page) {
     [LOCAL_USER, pageId]
   );
   const postedNames = new Set(postedQueueRows.map(r => r.file_name));
+  let readErrors = 0;
   for (const { old, new: name } of rename) {
     const fp = path.join(folder, name);
     let stat, hash;
@@ -673,7 +692,7 @@ async function importFolder(folder, pageId, page) {
       stat = fs.statSync(fp);
       if (stat.size > MAX_FOLDER_VIDEO_BYTES) { tooBig.push(name); continue; }
       hash = await hashFile(fp);
-    } catch { continue; }
+    } catch (e) { readErrors++; logWarn('importFolder: could not read file', { error: e.message }); continue; }
     if (postedHashes.has(hash)) { alreadyPosted.push(`${old} → ${name}`); continue; }
     if (deletedHashes.has(hash)) { previouslyDeleted.push(`${old} → ${name}`); continue; }
     // Same file_name (e.g. video-13.mp4) already posted or failed on this page
@@ -720,7 +739,7 @@ async function importFolder(folder, pageId, page) {
   if (s.ai_enabled && s.ai_api_key && noCap.length) {
     autoGenerateCaptions(noCap.map(r => r.id), pageId).catch(e => console.error('[AI] batch failed', e.message));
   }
-  return { queued: queued.length, duplicates: duplicates.length, alreadyPosted: alreadyPosted.length, previouslyDeleted: previouslyDeleted.length, scheduled, skipped: nonMp4, tooBig: tooBig.length, renamed: rename.length, aiCaptions: s.ai_enabled ? noCap.length : 0, page: page.name };
+  return { queued: queued.length, duplicates: duplicates.length, alreadyPosted: alreadyPosted.length, previouslyDeleted: previouslyDeleted.length, scheduled, skipped: nonMp4, tooBig: tooBig.length, errors: readErrors, renamed: rename.length, aiCaptions: s.ai_enabled ? noCap.length : 0, page: page.name };
 }
 
 // Manual sync trigger: import from the folder linked to this page in settings.
@@ -768,7 +787,7 @@ app.get('/api/queue', async (req, res) => {
       }
     }
     res.json({ rows: coalesced });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 // Pre-flight health for one page. Deliberately ignores the queue UI's status /
@@ -792,14 +811,14 @@ app.get('/api/queue/health', async (req, res) => {
       rows.filter(r => r.file_path && !existing.has(r.file_path)).map(r => path.dirname(r.file_path))
     )].sort().slice(0, 5);
     res.json({ ...health, missing_dirs: missingDirs });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.get('/api/limits', async (req, res) => {
   const pageId = String(req.query?.pageId || '') || null;
   try {
     res.json(await getUsage24h(pool, LOCAL_USER, Date.now(), pageId));
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.get('/api/schedule/preview', async (req, res) => {
@@ -841,7 +860,7 @@ app.get('/api/schedule/preview', async (req, res) => {
     days.push({ date: iso, label, dow, slots, posts });
   }
   res.json({ days, weekly_enabled: s.weekly_enabled, reels_per_day: s.reels_per_day, timezone: s.timezone });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 // Move a single queued video to a specific date+time (drag/drop reschedule).
@@ -862,7 +881,7 @@ app.post('/api/schedule/reschedule', async (req, res) => {
       [target.toISOString(), id]
     );
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 // Bulk apply a schedule across all queued videos of a page: evenly spread them
@@ -903,7 +922,7 @@ app.post('/api/schedule/apply', async (req, res) => {
     firstAt: times[0].toISOString(),
     lastAt: times[applied - 1].toISOString(),
   });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 async function budgetBlock(pageId = null) {
@@ -970,7 +989,7 @@ app.patch('/api/queue/:id/schedule', async (req, res) => {
     );
     if (!rowCount) return res.status(404).json({ error: 'Video not found on this page' });
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.patch('/api/queue/:id/caption', async (req, res) => {
@@ -983,7 +1002,7 @@ app.patch('/api/queue/:id/caption', async (req, res) => {
     );
     if (!rowCount) return res.status(404).json({ error: 'Video not found on this page' });
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.post('/api/queue/:id/ai-caption', async (req, res) => {
@@ -1016,6 +1035,7 @@ app.post('/api/queue/ai-caption-all', async (req, res) => {
     );
     let done = 0, failed = 0;
     let first = true;
+    let firstErr = '';
     for (const row of rows) {
       try {
         if (!first) await new Promise(r => setTimeout(r, 1500));
@@ -1023,9 +1043,10 @@ app.post('/api/queue/ai-caption-all', async (req, res) => {
         const parsed = await generateCaption({ apiKey: s.ai_api_key, model: s.ai_model, context: row.meta_context, fileName: row.file_name, customPrompt: s.ai_prompt });
         await pool.query(`update queue set caption = $2 where id = $1 and status in ('queued','failed')`, [row.id, formatCaption(parsed).slice(0, 2200)]);
         done++;
-      } catch { failed++; }
+      } catch (e) { failed++; if (!firstErr) firstErr = e.message; }
     }
-    res.json({ ok: true, generated: done, failed, total: rows.length });
+    if (firstErr) logError('ai-caption-all failed', { message: firstErr });
+    res.json({ ok: true, generated: done, failed, total: rows.length, error: firstErr || undefined });
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
@@ -1045,7 +1066,7 @@ app.delete('/api/queue/:id', async (req, res) => {
     });
     if (!result.deleted) return res.status(404).json({ error: 'Video not found on this page (it may already be posted or was removed)' });
     res.json({ ok: true, ...result });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 // Undo delete suppression for a page: forget deleted hashes so that folder
@@ -1059,7 +1080,7 @@ app.post('/api/queue/clear-deleted', async (req, res) => {
       [LOCAL_USER, pageId]
     );
     res.json({ ok: true, cleared: rowCount });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 // Remove all already-posted rows for a page. Their hash stays in posted_log so
@@ -1077,7 +1098,7 @@ app.post('/api/queue/clear-posted', async (req, res) => {
       uploadRoot: UPLOAD_ROOT,
     });
     res.json({ ok: true, ...result });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 // ---------- Phase 2: Queue search, filters and stats ----------
@@ -1102,7 +1123,7 @@ app.get('/api/queue/search', async (req, res) => {
       [...params, limit]
     );
     res.json({ rows });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.get('/api/queue/stats', async (req, res) => {
@@ -1121,7 +1142,7 @@ app.get('/api/queue/stats', async (req, res) => {
       stats.totalSize += Number(r.total_size || 0);
     }
     res.json(stats);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.post('/api/queue/bulk-action', async (req, res) => {
@@ -1149,7 +1170,7 @@ app.post('/api/queue/bulk-action', async (req, res) => {
       return res.json({ ok: true, rescheduled: rowCount });
     }
     res.status(400).json({ error: 'Unsupported bulk action' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 // ---------- Phase 2: Reports & analytics ----------
@@ -1181,7 +1202,7 @@ app.get('/api/reports/summary', async (req, res) => {
     const total = summary.posted + summary.failed;
     summary.successRate = total ? Math.round((summary.posted / total) * 100) : 0;
     res.json(summary);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.get('/api/reports/analytics', async (req, res) => {
@@ -1219,7 +1240,7 @@ app.get('/api/reports/analytics', async (req, res) => {
     const bestDow = byDow.indexOf(Math.max(...byDow));
     const daysArr = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
     res.json({ days, postedCount, failedCount, successRate: postedCount + failedCount ? Math.round((postedCount / (postedCount + failedCount)) * 100) : 0, bestHour, bestDowLabel: daysArr[bestDow], byHour, byDow, topErrors: errors.slice(0, 50) });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 // ---------- Phase 2: Notifications ----------
@@ -1229,7 +1250,7 @@ app.get('/api/notifications/settings', async (req, res) => {
     const { rows } = await pool.query('select * from notification_settings where user_id = $1', [LOCAL_USER]);
     const settings = rows[0] || { user_id: LOCAL_USER };
     res.json(settings);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.post('/api/notifications/settings', async (req, res) => {
@@ -1252,21 +1273,21 @@ app.post('/api/notifications/settings', async (req, res) => {
       [LOCAL_USER, String(b.discord_webhook || ''), String(b.slack_webhook || ''), String(b.telegram_bot_token || ''), String(b.telegram_chat_id || ''), String(b.email_address || ''), !!b.notify_on_success, !!b.notify_on_failure, !!b.notify_on_rate_limit, !!b.notify_on_summary]
     );
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.get('/api/notifications/log', async (req, res) => {
   try {
     const { rows } = await pool.query('select * from webhook_log where user_id = $1 order by sent_at desc limit 100', [LOCAL_USER]);
     res.json({ rows });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.post('/api/notifications/send-test', async (req, res) => {
   try {
     await notifyChannels('Easy FB Poster', 'Test notification from FB Poster');
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 // ---------- Manual upload (dropzone fallback) ----------
@@ -1316,7 +1337,7 @@ app.post('/api/upload', upload.fields([{ name: 'files', maxCount: 200 }, { name:
       queued.push(rows[0].id);
     } catch (e) {
       if (e.code === '23505') { duplicates.push(f.originalname); fs.unlink(f.path, () => {}); }
-      else return res.status(500).json({ error: e.message });
+      else return failRoute(req, res, e, 500);
     }
   }
   const s = await getSettings(pageId);
@@ -1359,7 +1380,7 @@ app.get('/api/license/status', async (req, res) => {
       email: session?.email || '',
       credits: session ? session.credits : 0,
     });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.post('/api/license/signup', async (req, res) => {
@@ -1380,7 +1401,7 @@ app.post('/api/license/login', async (req, res) => {
 
 app.post('/api/license/logout', async (req, res) => {
   try { await license.logout(); res.json({ ok: true }); }
-  catch (e) { res.status(500).json({ error: e.message }); }
+  catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.get('/api/license/me', async (req, res) => {
@@ -1441,7 +1462,7 @@ app.post('/api/admin/backup', adminOnly, async (req, res) => {
     const stat = fs.statSync(outFile);
     res.json({ ok: true, file: path.basename(outFile), size: stat.size, path: outFile });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    failRoute(req, res, e, 500);
   }
 });
 
@@ -1456,7 +1477,7 @@ app.get('/api/admin/backups', adminOnly, (req, res) => {
       .sort((a, b) => b.mtime - a.mtime);
     res.json({ ok: true, backups: files });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    failRoute(req, res, e, 500);
   }
 });
 
@@ -1487,7 +1508,7 @@ app.post('/api/admin/restore', adminOnly, async (req, res) => {
     }
     res.json({ ok: true, restored: file });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    failRoute(req, res, e, 500);
   }
 });
 
@@ -1498,16 +1519,6 @@ app.use((req, res, next) => {
   next();
 });
 app.use(express.static(path.join(__dirname, 'public')));
-
-class AppError extends Error {
-  constructor(message, statusCode = 500, code = 'INTERNAL_ERROR') {
-    super(message);
-    this.statusCode = statusCode;
-    this.code = code;
-    this.isOperational = true;
-    Error.captureStackTrace(this, this.constructor);
-  }
-}
 
 // Final error-handling middleware. Catches synchronous throws, multer errors
 // (e.g. file too large), and anything forwarded via next(err) so the server
@@ -1527,7 +1538,7 @@ const PORT = process.env.PORT || 8081;
 const HOST = process.env.HOST || '127.0.0.1';
 init().then(() => {
   console.log('[FB-POSTER] DB init OK, starting HTTP server...');
-  const server = app.listen(PORT, HOST, () => {
+  httpServer = app.listen(PORT, HOST, () => {
     console.log(`[FB-POSTER] listening on http://127.0.0.1:${PORT}  (bound to ${HOST})`);
     if (HOST === '0.0.0.0') {
       console.warn('[FB-POSTER] WARNING: bound to all interfaces with no authentication — any device on this network can read, delete and post as your pages.');
@@ -1541,10 +1552,10 @@ init().then(() => {
     startFolderSync();
     console.log('[FB-POSTER] Folder auto-sync started OK');
   });
-  server.timeout = 30000;
-  server.keepAliveTimeout = 65000;
-  server.headersTimeout = 66000;
-  server.on('error', (err) => console.error('[FB-POSTER] Server error:', err));
+  httpServer.timeout = 30000;
+  httpServer.keepAliveTimeout = 65000;
+  httpServer.headersTimeout = 66000;
+  httpServer.on('error', (err) => console.error('[FB-POSTER] Server error:', err));
 }).catch(e => {
   // Turn cryptic pg driver errors into a clear, actionable message so a boot
   // failure explains itself instead of silently restart-looping.
