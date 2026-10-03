@@ -251,3 +251,9 @@ test('RUN-LOCALHOST.md points end users to INSTALL.md', () => {
   if (!exists('RUN-LOCALHOST.md')) return;
   assert.match(read('RUN-LOCALHOST.md'), /INSTALL\.md/, 'must link to INSTALL.md');
 });
+
+test('FBPoster.iss surfaces the 24/7 enable/remove shortcuts that INSTALL.md names', () => {
+  const s = read('installer/FBPoster.iss');
+  assert.match(s, /Enable-247-admin\.cmd/, 'must create a Start Menu shortcut for Enable-247-admin.cmd');
+  assert.match(s, /Uninstall-247\.cmd/, 'must create a Start Menu shortcut for Uninstall-247.cmd');
+});
