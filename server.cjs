@@ -49,9 +49,9 @@ for (const verb of ['get', 'post', 'put', 'patch', 'delete']) {
 
 const LOCAL_USER = 'local-user';
 
-const UPLOAD_ROOT = path.join(__dirname, 'uploads');
+const UPLOAD_ROOT = process.env.UPLOAD_DIR || path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOAD_ROOT, { recursive: true });
-const BACKUP_ROOT = path.join(__dirname, 'backups');
+const BACKUP_ROOT = process.env.BACKUP_DIR || path.join(__dirname, 'backups');
 fs.mkdirSync(BACKUP_ROOT, { recursive: true });
 const MAX_FOLDER_VIDEO_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 const ADMIN_API_KEY = process.env.ADMIN_API_KEY || '';

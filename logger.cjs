@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { pool } = require('./localdb.cjs');
 
-const LOG_DIR = path.join(__dirname, 'logs');
+const LOG_DIR = process.env.LOG_DIR || path.join(__dirname, 'logs');
 const LOG_FILE = path.join(LOG_DIR, 'app.log');
 
 function ensureLogDir() {

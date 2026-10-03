@@ -15,7 +15,7 @@ const pool = new Pool({ ...PG, max: 10, idleTimeoutMillis: 30_000, connectionTim
 pool.on('error', (err) => {
   console.error('[DB] pool error', err.message);
 });
-const BACKUP_DIR = path.join(__dirname, 'backups');
+const BACKUP_DIR = process.env.BACKUP_DIR || path.join(__dirname, 'backups');
 const PG_DUMP = process.env.PG_DUMP || 'pg_dump';
 const PG_PSQL = process.env.PG_PSQL || 'psql';
 
