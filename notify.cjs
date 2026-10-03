@@ -1,6 +1,23 @@
+const { spawn } = require('child_process');
+const path = require('path');
 const { pool } = require('./localdb.cjs');
 
 const LOCAL_USER = 'local-user';
+const TOAST_SCRIPT = path.join(__dirname, 'tools', 'toast.ps1');
+
+// Text travels through the environment, never the command line: notifications
+// carry user-controlled file names and raw Facebook error strings.
+function showToast(title, message) {
+  if (process.platform !== 'win32') return;
+  try {
+    spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', TOAST_SCRIPT], {
+      detached: true,
+      windowsHide: true,
+      stdio: 'ignore',
+      env: { ...process.env, FB_TOAST_TITLE: String(title || ''), FB_TOAST_BODY: String(message || '') },
+    }).unref();
+  } catch { /* notification is never worth crashing the scheduler */ }
+}
 
 async function sendWebhook(channel, url, body) {
   if (!url) return;
@@ -32,6 +49,7 @@ async function sendWebhook(channel, url, body) {
 }
 
 async function notifyChannels(title, message) {
+  showToast(title, message);
   try {
     const { rows } = await pool.query('select * from notification_settings where user_id = $1', [LOCAL_USER]);
     const s = rows[0];
@@ -49,4 +67,4 @@ async function notifyChannels(title, message) {
   } catch (e) { console.error('[NOTIFY] channel notify failed', e.message); }
 }
 
-module.exports = { notifyChannels, sendWebhook };
+module.exports = { notifyChannels, sendWebhook, showToast };

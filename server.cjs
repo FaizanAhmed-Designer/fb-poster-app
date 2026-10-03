@@ -37,6 +37,16 @@ process.on('SIGHUP', () => gracefulShutdown('SIGHUP'));
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 
+// Express 4 never forwards a rejected async handler to next(err): an await that
+// throws outside a try/catch leaves the response unsent until server.timeout
+// destroys the socket. Wrap every async route once, at registration.
+const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const AsyncFunction = (async () => {}).constructor;
+for (const verb of ['get', 'post', 'put', 'patch', 'delete']) {
+  const register = app[verb].bind(app);
+  app[verb] = (...args) => register(...args.map(a => (a instanceof AsyncFunction ? asyncHandler(a) : a)));
+}
+
 const LOCAL_USER = 'local-user';
 
 const UPLOAD_ROOT = path.join(__dirname, 'uploads');
@@ -44,7 +54,7 @@ fs.mkdirSync(UPLOAD_ROOT, { recursive: true });
 const BACKUP_ROOT = path.join(__dirname, 'backups');
 fs.mkdirSync(BACKUP_ROOT, { recursive: true });
 const MAX_FOLDER_VIDEO_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
-const ADMIN_API_KEY = process.env.ADMIN_API_KEY || 'change-me-admin-key';
+const ADMIN_API_KEY = process.env.ADMIN_API_KEY || '';
 
 function hashFile(fp) {
   return new Promise((resolve, reject) => {
@@ -216,6 +226,8 @@ const { generateCaption, formatCaption } = require('./aicaption.cjs');
 const accounts = require('./accounts.cjs');
 const license = require('./licenseClient.cjs');
 const { notifyChannels } = require('./notify.cjs');
+const { resolveFileExistence, classifyQueueHealth } = require('./queueHealth.cjs');
+const { deleteQueuedVideo, clearPostedVideos } = require('./queueCleanup.cjs');
 
 // Per-page settings resolver (each page keeps its own schedule/pattern).
 async function getSettings(pageId) {
@@ -507,6 +519,14 @@ app.post('/api/folder/verify', async (req, res) => {
   const postedHashes = new Map(postedRows.map(r => [r.file_hash, r.file_name]));
   const { rows: delRows } = await pool.query('select file_hash from deleted_log where user_id = $1 and page_id = $2', [LOCAL_USER, pageId]);
   const deletedHashes = new Set(delRows.map(r => r.file_hash));
+  // Mirrors importFolder: a posted/failed row whose file_name equals the name this
+  // file WILL be renamed to counts as a duplicate even when the on-disk hash
+  // differs, because the user may have rotated files inside the folder.
+  const { rows: postedQueueRows } = await pool.query(
+    `select file_name from queue where user_id = $1 and page_id = $2 and status in ('posted','failed')`,
+    [LOCAL_USER, pageId]
+  );
+  const postedNames = new Set(postedQueueRows.map(r => r.file_name));
 
   const buildVideos = async (metaMap) => {
     const lut = buildMetaLookup(metaMap);
@@ -521,16 +541,19 @@ app.post('/api/folder/verify', async (req, res) => {
       let dupOf = null;
       let alreadyPosted = false;
       let previouslyDeleted = false;
+      const renamedTo = `video-${i + 1}.mp4`;
       try {
         const hash = await hashFile(fp);
         if (existingHashes.has(hash)) dupOf = existingHashes.get(hash);
+        // importFolder tests these in order and skips the file on the first hit,
+        // so the preview must apply the same precedence to stay truthful.
         if (postedHashes.has(hash)) alreadyPosted = true;
-        if (postedNames.has(name)) alreadyPosted = true;
-        if (deletedHashes.has(hash)) previouslyDeleted = true;
+        else if (deletedHashes.has(hash)) previouslyDeleted = true;
+        else if (!dupOf && postedNames.has(renamedTo)) dupOf = renamedTo;
       } catch { /* unreadable file */ }
       videos.push({
         file: name,
-        willBeRenamedTo: `video-${i + 1}.mp4`,
+        willBeRenamedTo: renamedTo,
         matched: !!m,
         context: m ? m.context : '',
         caption: m ? m.caption : '',
@@ -745,6 +768,30 @@ app.get('/api/queue', async (req, res) => {
       }
     }
     res.json({ rows: coalesced });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Pre-flight health for one page. Deliberately ignores the queue UI's status /
+// search filters and its row cap: a diagnostic that changes with whatever tab
+// you happen to be viewing would report "nothing blocked" while videos sit
+// unposted.
+app.get('/api/queue/health', async (req, res) => {
+  const pageId = String(req.query?.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  try {
+    const page = await validPageId(pageId);
+    const { rows } = await pool.query(
+      `select id, status, file_path, scheduled_for from queue
+       where user_id = $1 and page_id = $2 and status = 'queued'`,
+      [LOCAL_USER, pageId]
+    );
+    const existing = resolveFileExistence(rows);
+    // A disconnected page token can never post, so report it blocked, not 400.
+    const health = classifyQueueHealth({ rows, existing, pageConnected: !!page });
+    const missingDirs = [...new Set(
+      rows.filter(r => r.file_path && !existing.has(r.file_path)).map(r => path.dirname(r.file_path))
+    )].sort().slice(0, 5);
+    res.json({ ...health, missing_dirs: missingDirs });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -989,28 +1036,15 @@ app.delete('/api/queue/:id', async (req, res) => {
   if (!pageId) return res.status(400).json({ error: 'pageId required' });
   const deleteSource = req.query.deleteSource === '1' || req.query.deleteSource === 'true';
   try {
-  const { rows } = await pool.query(
-    `delete from queue where id = $1 and user_id = $2 and page_id = $3 and status in ('queued','failed','duplicate') returning file_path, file_hash, file_name`,
-    [req.params.id, LOCAL_USER, pageId]
-  );
-  if (!rows.length) return res.status(404).json({ error: 'Video not found on this page (it may already be posted or was removed)' });
-  let sourceRemoved = 0;
-  for (const row of rows) {
-    if (row.file_hash) {
-      await pool.query(
-        `insert into deleted_log (user_id, page_id, file_hash, file_name)
-         values ($1,$2,$3,$4) on conflict (user_id, page_id, file_hash) do nothing`,
-        [LOCAL_USER, pageId, row.file_hash, row.file_name || '']
-      ).catch(() => {});
-    }
-    if (row.file_path) {
-      const inUploads = row.file_path.startsWith(UPLOAD_ROOT + path.sep);
-      if (inUploads || deleteSource) {
-        try { fs.unlinkSync(row.file_path); sourceRemoved++; } catch { /* already gone */ }
-      }
-    }
-  }
-  res.json({ ok: true, deleted: rows.length, sourceRemoved });
+    const result = await deleteQueuedVideo(pool, {
+      id: req.params.id,
+      userId: LOCAL_USER,
+      pageId,
+      deleteSource,
+      uploadRoot: UPLOAD_ROOT,
+    });
+    if (!result.deleted) return res.status(404).json({ error: 'Video not found on this page (it may already be posted or was removed)' });
+    res.json({ ok: true, ...result });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1029,26 +1063,20 @@ app.post('/api/queue/clear-deleted', async (req, res) => {
 });
 
 // Remove all already-posted rows for a page. Their hash stays in posted_log so
-// the same content is never re-imported, and any leftover source file is deleted.
+// the same content is never re-imported. Source files only go when the page has
+// delete_after_post enabled — files under uploads/ are app copies and always go.
 app.post('/api/queue/clear-posted', async (req, res) => {
   const pageId = String(req.body?.pageId || '');
   if (!pageId) return res.status(400).json({ error: 'pageId required' });
   try {
-  const { rows } = await pool.query(
-    `delete from queue where user_id = $1 and page_id = $2 and status = 'posted' returning file_path, file_hash, file_name`,
-    [LOCAL_USER, pageId]
-  );
-  for (const row of rows) {
-    if (row.file_hash) {
-      await pool.query(
-        `insert into posted_log (user_id, page_id, file_hash, file_name)
-         values ($1,$2,$3,$4) on conflict (user_id, page_id, file_hash) do nothing`,
-        [LOCAL_USER, pageId, row.file_hash, row.file_name || '']
-      ).catch(() => {});
-    }
-    if (row.file_path) fs.unlink(row.file_path, () => {});
-  }
-  res.json({ ok: true, cleared: rows.length });
+    const settings = await getSettings(pageId);
+    const result = await clearPostedVideos(pool, {
+      userId: LOCAL_USER,
+      pageId,
+      deleteAfterPost: settings.delete_after_post,
+      uploadRoot: UPLOAD_ROOT,
+    });
+    res.json({ ok: true, ...result });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1126,16 +1154,22 @@ app.post('/api/queue/bulk-action', async (req, res) => {
 
 // ---------- Phase 2: Reports & analytics ----------
 
+// "When did something last happen to this row." Failed rows never get a
+// posted_at, and started_at is nulled on success, so all three are needed.
+// Both report endpoints window on this so their success rates describe the
+// same set of videos — the Reports page shows the two side by side.
+const ACTIVITY_AT = `coalesce(posted_at, started_at, created_at)`;
+
 app.get('/api/reports/summary', async (req, res) => {
   const pageId = String(req.query.pageId || '');
   const range = String(req.query.range || '7d');
-  const days = range === '30d' ? 30 : range === '90d' ? 90 : 7;
+  const days = range === '14d' ? 14 : range === '30d' ? 30 : range === '90d' ? 90 : 7;
   if (!pageId) return res.status(400).json({ error: 'pageId required' });
   try {
     const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
     const { rows } = await pool.query(
       `select status, count(*) as count, coalesce(sum(file_size),0) as total_size, max(posted_at) as last_posted_at
-       from queue where user_id = $1 and page_id = $2 and created_at >= $3 group by status`,
+       from queue where user_id = $1 and page_id = $2 and ${ACTIVITY_AT} >= $3 group by status`,
       [LOCAL_USER, pageId, since]
     );
     const summary = { days, posted: 0, failed: 0, queued: 0, processing: 0, duplicate: 0, totalSize: 0, successRate: 0, lastPostedAt: null };
@@ -1156,8 +1190,13 @@ app.get('/api/reports/analytics', async (req, res) => {
   if (!pageId) return res.status(400).json({ error: 'pageId required' });
   try {
     const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+    // Windowing on posted_at alone silently dropped every failed row — failures
+    // never set it — so failedCount was always 0, successRate always 100% and
+    // the Top Errors panel could never show anything.
     const { rows } = await pool.query(
-      `select posted_at, file_name, caption, error from queue where user_id = $1 and page_id = $2 and status in ('posted','failed') and posted_at >= $3 order by posted_at asc`,
+      `select posted_at, ${ACTIVITY_AT} as activity_at, status, file_name, caption, error
+       from queue where user_id = $1 and page_id = $2 and status in ('posted','failed') and ${ACTIVITY_AT} >= $3
+       order by ${ACTIVITY_AT} asc`,
       [LOCAL_USER, pageId, since.toISOString()]
     );
     const byHour = new Array(24).fill(0);
@@ -1173,7 +1212,7 @@ app.get('/api/reports/analytics', async (req, res) => {
         byDow[d.getDay()] += 1;
       } else {
         failedCount++;
-        if (r.error) errors.push({ time: r.posted_at, file: r.file_name, error: String(r.error).slice(0, 200) });
+        if (r.error) errors.push({ time: r.activity_at, file: r.file_name, error: String(r.error).slice(0, 200) });
       }
     }
     const bestHour = byHour.indexOf(Math.max(...byHour));
@@ -1297,8 +1336,10 @@ app.post('/api/upload', upload.fields([{ name: 'files', maxCount: 200 }, { name:
 app.get('/uploads/:id', async (req, res) => {
   const m = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.exec(req.params.id);
   if (!m) return res.status(400).json({ error: 'Bad id' });
-  const { rows } = await pool.query('select file_path from queue where id = $1', [req.params.id]);
-  if (!rows.length) return res.status(404).json({ error: 'Not found' });
+  // Scoped like every other queue query: the id alone would stream any row's
+  // file_path, including a source video living outside uploads/.
+  const { rows } = await pool.query('select file_path from queue where id = $1 and user_id = $2', [req.params.id, LOCAL_USER]);
+  if (!rows.length || !rows[0].file_path) return res.status(404).json({ error: 'Not found' });
   res.sendFile(rows[0].file_path, err => { if (err && !res.headersSent) res.status(404).json({ error: 'File missing' }); });
 });
 
@@ -1367,6 +1408,9 @@ app.post('/api/license/checkout', async (req, res) => {
 });
 
 function adminOnly(req, res, next) {
+  // Fail closed: an unset key must never mean "open", and there is no header
+  // value that can match an empty string.
+  if (!ADMIN_API_KEY) return res.status(503).json({ error: 'Admin routes are disabled — set ADMIN_API_KEY in .env' });
   const key = String(req.headers['x-admin-key'] || '');
   if (key !== ADMIN_API_KEY) return res.status(403).json({ error: 'Forbidden' });
   next();
@@ -1420,7 +1464,9 @@ app.post('/api/admin/restore', adminOnly, async (req, res) => {
   try {
     const { file } = req.body || {};
     if (!file) return res.status(400).json({ error: 'file required' });
-    const src = path.join(BACKUP_ROOT, file);
+    // basename only — this path is handed to `psql -f`, so a traversal would
+    // execute an arbitrary SQL file against the live database.
+    const src = path.join(BACKUP_ROOT, path.basename(String(file)));
     if (!fs.existsSync(src)) return res.status(404).json({ error: 'backup not found' });
     const psql = process.env.PG_PSQL || 'psql';
     const args = [
@@ -1463,8 +1509,6 @@ class AppError extends Error {
   }
 }
 
-const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
-
 // Final error-handling middleware. Catches synchronous throws, multer errors
 // (e.g. file too large), and anything forwarded via next(err) so the server
 // never leaks a stack trace or hangs a request.
@@ -1477,10 +1521,17 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 8081;
+// Only /api/admin/* is authenticated, so binding every interface would hand the
+// whole queue — and the ability to post to Facebook — to anyone on the LAN.
+// Set HOST=0.0.0.0 deliberately to expose it.
+const HOST = process.env.HOST || '127.0.0.1';
 init().then(() => {
   console.log('[FB-POSTER] DB init OK, starting HTTP server...');
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[FB-POSTER] listening on http://127.0.0.1:${PORT}  (also http://localhost:${PORT})`);
+  const server = app.listen(PORT, HOST, () => {
+    console.log(`[FB-POSTER] listening on http://127.0.0.1:${PORT}  (bound to ${HOST})`);
+    if (HOST === '0.0.0.0') {
+      console.warn('[FB-POSTER] WARNING: bound to all interfaces with no authentication — any device on this network can read, delete and post as your pages.');
+    }
     console.log('[FB-POSTER] Starting scheduler...');
     startScheduler();
     console.log('[FB-POSTER] Scheduler started OK');

@@ -386,6 +386,7 @@ function switchPage(pageId) {
   allRows = [];
   $('queueList').innerHTML = '';
   loadSettings();
+  renderScheduleGuard();
   refreshQueue();
   refreshPreview();
   refreshLimits();
@@ -620,7 +621,8 @@ async function connectAccount(accId, input, btn) {
   try {
     const r = await api(`/api/accounts/${accId}/connect`, { method: 'POST', body: JSON.stringify({ token }) });
     if (input) input.value = '';
-    showToast(`Connected — ${r.pages.length} page(s)`, 'success');
+    const next = r.pages.length ? ' Next: click a page in the sidebar.' : '';
+    showToast(`Connected — ${r.pages.length} page(s).${next}`, 'success');
     await boot();
   } catch (e) { showToast(e.message, 'error'); }
   setLoading(btn, false);
@@ -698,13 +700,21 @@ document.querySelectorAll('[data-preset]').forEach(btn => {
 });
 
 let settingsDirty = false;
-function markSettingsDirty() { settingsDirty = true; }
+function markSettingsDirty() { settingsDirty = true; renderScheduleGuard(); }
+
+// Spreading reads the times already saved in the database, not the ones on
+// screen, so an unsaved edit would silently schedule something different.
+function renderScheduleGuard() {
+  const el = $('scheduleGuard');
+  if (el) el.hidden = !settingsDirty;
+}
 
 function guardUnsavedSettings() {
   if (!settingsDirty) return true;
   const stay = confirm('This page has unsaved settings.\n\nOK = Stay here and click "Save Settings" first\nCancel = Discard changes and open the other page');
   if (stay) return false;
   settingsDirty = false;
+  renderScheduleGuard();
   return true;
 }
 
@@ -957,6 +967,7 @@ $('saveSettings').onclick = async () => {
   try {
     const r = await api('/api/settings', { method: 'POST', body: JSON.stringify(collectSettings()) });
     settingsDirty = false;
+    renderScheduleGuard();
     $('settingsMsg').className = 'chip ok';
     const extra = r && r.scheduledDrafts ? ` — ${r.scheduledDrafts} draft${r.scheduledDrafts > 1 ? 's' : ''} scheduled to these times` : '';
     $('settingsMsg').textContent = 'Settings saved ✓' + extra;
@@ -984,6 +995,7 @@ $('saveAi').onclick = async () => {
     const payload = collectSettings();
     await api('/api/settings', { method: 'POST', body: JSON.stringify(payload) });
     settingsDirty = false;
+    renderScheduleGuard();
     await loadSettings();
     if ($('aiPrompt')) {
       $('aiPrompt').value = payload.ai_prompt || '';
@@ -1017,7 +1029,9 @@ $('loadFolder').onclick = async () => {
     if (r.tooBig) parts.push(`${r.tooBig} too large`);
     $('uploadMsg').textContent = parts.join(' · ') || 'Nothing found.';
     $('uploadMsg').className = 'chip ok';
-    showToast(`${r.page}: ${parts.join(' · ') || 'Nothing found'}`, r.queued ? 'success' : 'info');
+    // Auto-schedule already timed these rows, so only untimed drafts need spreading.
+    const next = (r.queued && !r.scheduled) ? '. Next: Spread All Queued in Step 3.' : '';
+    showToast(`${r.page}: ${parts.join(' · ') || 'Nothing found'}${next}`, r.queued ? 'success' : 'info');
     refreshQueue(); refreshPreview(); refreshPageCounts();
   } catch (e) {
     $('uploadMsg').className = 'chip err';
@@ -1333,9 +1347,34 @@ function bindQueueEvents() {
   });
 }
 
+async function refreshHealth(pageId) {
+  const el = $('preflight');
+  if (!el) return;
+  if (!pageId) { el.hidden = true; return; }
+  try {
+    const h = await api(`/api/queue/health?pageId=${encodeURIComponent(pageId)}`);
+    if (pageId !== state.currentPageId) return;
+    if (!h.total) { el.hidden = true; el.className = 'preflight'; el.textContent = ''; return; }
+    const parts = [];
+    if (h.blockers?.includes('token')) parts.push('<b>✗ no page token connected</b>');
+    if (h.ready) parts.push(`<b>✓ ${h.ready}</b> ready`);
+    if (h.noTime) parts.push(`<b>⚠ ${h.noTime}</b> have no time set`);
+    if (h.missing) parts.push(`<b>✗ ${h.missing}</b> video files missing`);
+    el.className = 'preflight ' + (h.ok ? 'ready' : ((h.missing || h.blockers?.includes('token')) ? 'blocked' : 'warn'));
+    el.innerHTML = parts.join(' · ')
+      + (h.missing_dirs?.length
+        ? `<p class="pf-dirs">missing from: ${h.missing_dirs.map(esc).join(' · ')}</p>`
+        : '');
+    el.hidden = false;
+  } catch {
+    el.hidden = true;
+  }
+}
+
 async function refreshQueue() {
   if (!state.currentPageId) return;
   const reqPageId = state.currentPageId;
+  refreshHealth(reqPageId);
   try {
     const params = new URLSearchParams({ pageId: reqPageId });
     if (queueFilterStatus) params.set('status', queueFilterStatus);
@@ -1425,12 +1464,14 @@ $('refreshQueue').onclick = () => {
 
 $('clearPosted').onclick = async () => {
   if (!state.currentPageId) { showToast('Select a page first', 'warning'); return; }
-  if (!confirm('Delete all already-posted videos from this page? Their identity is remembered so they will never be re-imported.')) return;
+  if (!confirm('Delete all already-posted videos from this page? Their identity is remembered so they will never be re-imported.\n\nIf "Delete folder video after successful post" is enabled in Settings, the original files are deleted from disk too. That cannot be undone.')) return;
   const btn = $('clearPosted');
   setLoading(btn, true);
   try {
     const r = await api('/api/queue/clear-posted', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
-    showToast(`Cleared ${r.cleared} posted video${r.cleared === 1 ? '' : 's'}`, 'success');
+    // sourceRemoved is the part that cannot be undone, so it is never silent.
+    const removed = r.sourceRemoved ? ` · ${r.sourceRemoved} file${r.sourceRemoved === 1 ? '' : 's'} deleted from disk` : '';
+    showToast(`Cleared ${r.cleared} posted video${r.cleared === 1 ? '' : 's'}${removed}`, 'success');
     refreshQueue(); refreshPageCounts(); refreshPreview();
   } catch (e) { showToast(e.message, 'error'); }
   setLoading(btn, false);
@@ -1512,7 +1553,7 @@ function wirePreviewInteractions() {
       const time = slots[0] || '12:00';
       const when = `${date}T${time}`;
       try {
-        await api('/api/schedule/reschedule', { method: 'POST', body: JSON.stringify({ id: Number(dragId), when, pageId: state.currentPageId }) });
+        await api('/api/schedule/reschedule', { method: 'POST', body: JSON.stringify({ id: dragId, when, pageId: state.currentPageId }) });
         showToast(`Moved to ${date} ${time}`, 'success');
         refreshPreview(); refreshQueue();
       } catch (err) { showToast(err.message, 'error'); }
@@ -1591,10 +1632,13 @@ async function refreshQueueStats() {
 }
 
 function formatBytes(b) {
-  if (!b && b !== 0) return '0 B';
+  const n = Number(b);
+  // log(0) is -Infinity, which used to render as "NaN undefined"; clamping the
+  // index keeps sizes above the last unit from doing the same.
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
   const k = 1024, s = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(b) / Math.log(k));
-  return `${parseFloat((b / Math.pow(k, i)).toFixed(1))} ${s[i]}`;
+  const i = Math.min(Math.floor(Math.log(n) / Math.log(k)), s.length - 1);
+  return `${parseFloat((n / Math.pow(k, i)).toFixed(1))} ${s[i]}`;
 }
 
 // ---------- Phase 2: Reports ----------
@@ -1761,6 +1805,8 @@ function bindUpdateUI() {
 }
 
 // Initialize on load
+// Injected once, outside any re-render, so expanding it survives boot().
+if ($('tokenHelp')) $('tokenHelp').innerHTML = renderTokenHelp();
 initPhase2();
 bindUpdateUI();
 checkForUpdates();

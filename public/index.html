@@ -5,6 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Easy FB Poster</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#ffffff">
 </head>
 <body>
   <header>
@@ -229,6 +233,7 @@
             <input type="text" id="newAccountName" placeholder="New account name (e.g. My Business)" autocomplete="off" aria-label="New account name">
             <button id="createAccountBtn" class="primary"><span class="spinner"></span><span class="btn-text">Create Account</span></button>
           </div>
+          <div id="tokenHelp"></div>
           <p class="connect-hint">💡 Each account holds one token. Disconnecting a token keeps the account’s pages, queue and stats — reconnect the same token and everything syncs back instantly.</p>
         </div>
       </section>
@@ -390,6 +395,7 @@
             </div>
             <span id="queueCount" class="chip"></span>
           </div>
+          <div id="preflight" class="preflight" hidden></div>
           <p class="sub" style="margin-top:6px;">Videos start as <b>Drafts</b> (nothing posts automatically). Give them times with <b>“Spread All Queued”</b> below, or hit <b>“Post All Now”</b> to start posting one-by-one at safe intervals. Each row’s time box lets you fine-tune a single video.</p>
           <div class="row-between" style="margin-top:8px;">
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;"><input type="checkbox" id="selectAll"> Select All</label>
@@ -398,7 +404,8 @@
               <button id="aiCaptionAll" class="ghost"><span class="spinner"></span><span class="btn-text">🤖 AI Captions</span></button>
               <button id="clearPosted" class="ghost"><span class="spinner"></span><span class="btn-text">🧹 Clear Posted</span></button>
               <button id="deleteSelected" class="danger" disabled>Delete Selected</button>
-              <button id="scheduleAll" class="ghost"><span class="spinner"></span><span class="btn-text">📅 Schedule to Times</span></button>
+              <span id="scheduleGuard" class="chip warn" title="Spreading now would use the times already saved, not the ones you just typed. Save Settings in Step 1 first." hidden>⚠ Save Step 1 first</span>
+              <button id="scheduleAll" class="ghost" title="Gives every queued video on this page a time from the Step 1 pattern. Nothing is posted."><span class="spinner"></span><span class="btn-text">⚡ Spread All Queued</span></button>
               <button id="postAll" class="primary"><span class="spinner"></span><span class="btn-text">Post All Now</span></button>
             </div>
           </div>
@@ -503,7 +510,7 @@
               <h2>Schedule Planner</h2>
             </div>
           </div>
-          <p class="sub">Drag any video to a different day to reschedule it. Use bulk spread to auto-distribute all queued videos across a campaign.</p>
+          <p class="sub">Drag any video to a different day to reschedule it. <b>“Campaign Spread”</b> auto-distributes every queued video on this page, but only inside the Start/End dates beside it.</p>
 
           <div class="planner-toolbar">
             <div class="planner-range">
@@ -522,7 +529,7 @@
               <label>End (optional)
                 <input type="date" id="campaignEnd">
               </label>
-              <button id="bulkSpread" class="primary sm"><span class="spinner"></span><span class="btn-text">⚡ Spread All Queued</span></button>
+              <button id="bulkSpread" class="primary sm" title="Same spread as the Queue tab, but confined to the Start/End dates beside it — leave End blank to run open-ended."><span class="spinner"></span><span class="btn-text">📅 Campaign Spread</span></button>
             </div>
           </div>
           <div id="bulkMsg" class="chip" style="margin:8px 0;"></div>
@@ -603,6 +610,14 @@
     </div>
   </div>
 
-  <script src="app.js?v=23"></script>
+  <script src="tokenHelp.js?v=1"></script>
+  <script src="app.js?v=25"></script>
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('/sw.js').catch(() => {});
+      });
+    }
+  </script>
 </body>
 </html>
