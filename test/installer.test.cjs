@@ -24,3 +24,43 @@ test('.env.example no longer advertises a machine-specific Postgres path', () =>
   const ex = read('.env.example');
   assert.ok(!/D:\/dev\/tools\/postgresql/i.test(ex), 'remove the D:/dev/tools/postgresql reference');
 });
+
+test('provision.cmd exists and provisions a private cluster safely', () => {
+  assert.ok(exists('installer/launcher/provision.cmd'), 'provision.cmd must exist');
+  const p = read('installer/launcher/provision.cmd');
+  assert.match(p, /initdb\.exe/, 'must call initdb');
+  assert.match(p, /--auth-host=scram-sha-256/, 'must use scram auth for host');
+  assert.match(p, /--auth-local=scram-sha-256/, 'must use scram auth for local');
+  assert.match(p, /-U\s+"?%PG_USER%/, 'must create the outreachpro superuser');
+  assert.match(p, /listen_addresses='127\.0\.0\.1'/, 'must bind loopback only');
+  assert.ok(!/PG_PASSWORD=outreachpro/i.test(p), 'must NOT hardcode the weak default password');
+  assert.match(p, /Get-Random/, 'must generate a random password');
+  assert.match(p, /FBPOSTER_DATA_DIR/, 'must honor the data-dir override');
+});
+
+test('provision.cmd writes a complete .env with the full contract', () => {
+  const p = read('installer/launcher/provision.cmd');
+  for (const key of ['APP_MODE=local', 'PORT=', 'PG_HOST=127.0.0.1', 'PG_PORT=',
+    'PG_USER=', 'PG_PASSWORD=', 'PG_DATABASE=', 'PG_DUMP=', 'PG_PSQL=',
+    'UPLOAD_DIR=', 'BACKUP_DIR=', 'LOG_DIR=']) {
+    assert.ok(p.includes(key), `provision.cmd .env must set ${key}`);
+  }
+});
+
+test('shipped launcher scripts contain no hardcoded machine paths', () => {
+  const shipped = [
+    'installer/launcher/provision.cmd',
+    'installer/launcher/ensure-pg.cmd',
+    'installer/launcher/Start-FBPoster.cmd',
+    'installer/launcher/start-hidden.vbs',
+    'installer/launcher/Enable-247-admin.cmd',
+    'installer/launcher/Uninstall-247.cmd',
+    'installer/launcher/Check-status.cmd',
+  ];
+  for (const f of shipped) {
+    if (!exists(f)) continue; // created in later tasks
+    const s = read(f);
+    assert.ok(!/C:\\Program Files/i.test(s), `${f} must not hardcode C:\\Program Files`);
+    assert.ok(!/D:\\/i.test(s), `${f} must not hardcode a D:\\ path`);
+  }
+});
