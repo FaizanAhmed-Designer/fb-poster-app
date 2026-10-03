@@ -288,7 +288,8 @@ test('provision.cmd exists and provisions a private cluster safely', () => {
   assert.match(p, /-U\s+"?%PG_USER%/, 'must create the outreachpro superuser');
   assert.match(p, /listen_addresses='127\.0\.0\.1'/, 'must bind loopback only');
   assert.ok(!/PG_PASSWORD=outreachpro/i.test(p), 'must NOT hardcode the weak default password');
-  assert.match(p, /Get-Random/, 'must generate a random password');
+  assert.match(p, /RandomNumberGenerator/, 'must generate a cryptographically secure random password');
+  assert.ok(!/Get-Random/.test(p), 'must NOT use the non-crypto Get-Random PRNG for the DB superuser password');
   assert.match(p, /FBPOSTER_DATA_DIR/, 'must honor the data-dir override');
 });
 
@@ -384,7 +385,7 @@ if exist "%PGDATA%\PG_VERSION" (
 
 REM --- 1) Generate a random 32-char alphanumeric superuser password ---
 set "PWFILE=%DATA_DIR%\.pgpass.tmp"
-powershell -NoProfile -Command "[IO.File]::WriteAllText('%PWFILE%', (-join ((48..57)+(65..90)+(97..122) | Get-Random -Count 32 | ForEach-Object {[char]$_})))"
+powershell -NoProfile -Command "$cs=(48..57)+(65..90)+(97..122); $rb=[byte[]]::new(32); [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rb); $pw=-join ($rb | ForEach-Object { [char]$cs[$_ %% $cs.Length] }); [System.IO.File]::WriteAllText('%PWFILE%', $pw)"
 if not exist "%PWFILE%" (
   echo [PROVISION] ERROR: could not generate a password.
   exit /b 1
