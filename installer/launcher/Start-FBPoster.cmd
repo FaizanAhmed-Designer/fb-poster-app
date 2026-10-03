@@ -14,12 +14,9 @@ if errorlevel 1 (
   exit /b 1
 )
 
-REM --- Load .env into this shell so PORT is known for the browser URL ---
-for /f "usebackq tokens=1,* delims==" %%a in ("%DATA_DIR%\.env") do (
-  set "k=%%a"
-  if not "!k:~0,1!"=="#" if not "%%a"=="" set "%%a=%%b"
-)
-if not defined PORT set "PORT=8081"
+REM --- Read only PORT for the browser URL. The app loads the full .env itself via DOTENV_CONFIG_PATH. ---
+set "PORT=8081"
+for /f "usebackq tokens=1,* delims==" %%a in ("%DATA_DIR%\.env") do if /i "%%a"=="PORT" set "PORT=%%b"
 
 REM --- Bundled node + ffprobe on PATH (ffprobe powers Reel duration/resolution checks) ---
 set "PATH=%INSTALL_DIR%\runtime\node;%INSTALL_DIR%\runtime\ffprobe;%PATH%"

@@ -3,7 +3,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const express = require('express');
 const multer = require('multer');
-require('dotenv').config();
+require('dotenv').config({ path: process.env.DOTENV_CONFIG_PATH });
 
 const { logInfo, logWarn, logError } = require('./logger.cjs');
 const { pool, init } = require('./localdb.cjs');
