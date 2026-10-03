@@ -1357,8 +1357,13 @@ REM aicaption, accounts, licenseClient, notify, queueHealth, queueCleanup, fb,
 REM publisher, backoff, singleflight, validateVideo). Using git ls-files makes the
 REM list COMPLETE and automatically excludes gitignored secrets (poster-jwt.cjs,
 REM test-publish*.cjs) and every subdir module (license-server\, test\).
+REM Filter is deterministic: git prints paths with "/"; a path whose "/"-stripped
+REM form equals itself has NO slash => it is a root-level module => copy it.
+REM (A prior `findstr /r "/"` version spammed "Bad command line" and was locale-
+REM fragile; subdir files were only skipped because copy then failed on their path.)
 for /f "delims=" %%F in ('git -C "%REPO%" ls-files "*.cjs"') do (
-  echo "%%F"| findstr /r "/" >nul || copy /y "%REPO%\%%F" "%APP%\" >nul
+  set "CF=%%F"
+  if "!CF:/=!"=="!CF!" copy /y "%REPO%\!CF!" "%APP%\" >nul
 )
 xcopy "%REPO%\public" "%APP%\public\" /e /i /q /y >nul
 copy /y "%REPO%\latest.json" "%APP%\latest.json" >nul
