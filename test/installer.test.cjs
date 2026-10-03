@@ -65,3 +65,34 @@ test('shipped launcher scripts contain no hardcoded machine paths', () => {
     assert.ok(!/D:\\/i.test(s), `${f} must not hardcode a D:\\ path`);
   }
 });
+
+test('ensure-pg.cmd starts the bundled cluster and provisions if missing', () => {
+  assert.ok(exists('installer/launcher/ensure-pg.cmd'), 'ensure-pg.cmd must exist');
+  const s = read('installer/launcher/ensure-pg.cmd');
+  assert.match(s, /pg_ctl\.exe/, 'must use bundled pg_ctl');
+  assert.match(s, /status\s+-D/, 'must check cluster status');
+  assert.match(s, /provision\.cmd/, 'must provision when the cluster is missing');
+  assert.match(s, /-w\s+start/, 'must wait for start');
+});
+
+test('Start-FBPoster.cmd uses bundled runtime and the data-dir .env', () => {
+  assert.ok(exists('installer/launcher/Start-FBPoster.cmd'), 'Start-FBPoster.cmd must exist');
+  const s = read('installer/launcher/Start-FBPoster.cmd');
+  assert.match(s, /DOTENV_CONFIG_PATH/, 'must point dotenv at the data-dir .env');
+  assert.match(s, /runtime\\node/, 'must add bundled node to PATH');
+  assert.match(s, /runtime\\ffprobe/, 'must add bundled ffprobe to PATH');
+  assert.match(s, /runtime\\node\\node\.exe"\s+server\.cjs/, 'must run bundled node against server.cjs');
+  assert.match(s, /ensure-pg\.cmd/, 'must ensure postgres is up first');
+  assert.match(s, /EXITCODE.*==.*"2"/, 'must treat exit code 2 as fatal (no restart loop)');
+  assert.ok(!/C:\\Program Files/i.test(s), 'no hardcoded Program Files path');
+});
+
+test('start-hidden.vbs runs the bundled node hidden with a watchdog', () => {
+  assert.ok(exists('installer/launcher/start-hidden.vbs'), 'start-hidden.vbs must exist');
+  const s = read('installer/launcher/start-hidden.vbs');
+  assert.match(s, /runtime\\node\\node\.exe/, 'must run the bundled node.exe');
+  assert.match(s, /DOTENV_CONFIG_PATH/, 'must set DOTENV_CONFIG_PATH for the hidden process');
+  assert.match(s, /server\.cjs/, 'must run server.cjs');
+  assert.match(s, /Do[\s\S]*Loop/, 'must contain a watchdog loop');
+  assert.ok(!/C:\\Program Files/i.test(s), 'no hardcoded Program Files path');
+});
