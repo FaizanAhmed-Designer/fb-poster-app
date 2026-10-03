@@ -151,3 +151,15 @@ test('install-startup.cmd targets the bundled hidden watchdog', () => {
   assert.match(s, /start-hidden\.vbs/, 'must shortcut the hidden watchdog');
   assert.match(s, /Startup/, 'must write to the Startup folder');
 });
+
+test('prune-pgsql.cjs drops non-runtime dirs but keeps bin/lib/share', () => {
+  assert.ok(exists('installer/prune-pgsql.cjs'), 'prune-pgsql.cjs must exist');
+  const s = read('installer/prune-pgsql.cjs');
+  for (const drop of ['doc', 'include', 'symbols', '.pdb']) {
+    assert.ok(s.includes(drop), `prune must remove ${drop}`);
+  }
+  for (const keep of ['bin', 'lib', 'share']) {
+    assert.ok(s.includes(keep), `prune must keep ${keep}`);
+  }
+  assert.match(s, /initdb/, 'must sanity-check the required binaries exist');
+});
