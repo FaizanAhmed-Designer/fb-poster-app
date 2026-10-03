@@ -1043,6 +1043,18 @@ test('prune-pgsql.cjs drops non-runtime dirs but keeps bin/lib/share', () => {
   }
   assert.match(s, /initdb/, 'must sanity-check the required binaries exist');
 });
+
+test('prune-pgsql.cjs DROP_DIRS entries are all lowercase and include the real "pgadmin 4" dir', () => {
+  const s = read('installer/prune-pgsql.cjs');
+  const m = s.match(/DROP_DIRS\s*=\s*new Set\(\[([\s\S]*?)\]\)/);
+  assert.ok(m, 'DROP_DIRS set literal must be present');
+  const entries = [...m[1].matchAll(/'([^']*)'/g)].map((x) => x[1]);
+  assert.ok(entries.length > 0, 'DROP_DIRS must list dirs to drop');
+  for (const e of entries) {
+    assert.strictEqual(e, e.toLowerCase(), `DROP_DIRS entry "${e}" must be lowercase (copyTree matches lowercased basenames)`);
+  }
+  assert.ok(entries.includes('pgadmin 4'), `DROP_DIRS must include 'pgadmin 4' — the real pgAdmin folder lowercases to that`);
+});
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -1059,7 +1071,7 @@ Expected: FAIL — file does not exist.
 const fs = require('fs');
 const path = require('path');
 
-const DROP_DIRS = new Set(['doc', 'docs', 'include', 'symbols', 'pgadmin', 'pgadmin4', 'stackbuilder', 'installer', 'pgAdmin 4']);
+const DROP_DIRS = new Set(['doc', 'docs', 'include', 'symbols', 'pgadmin', 'pgadmin4', 'pgadmin 4', 'stackbuilder', 'installer']);
 const DROP_EXT = new Set(['.pdb', '.lib', '.exp', '.map']);
 const REQUIRED_BIN = ['initdb.exe', 'postgres.exe', 'pg_ctl.exe', 'pg_dump.exe', 'psql.exe'];
 
