@@ -1,3 +1,6 @@
+> **End users:** install with `setup.exe` instead — see [INSTALL.md](INSTALL.md).
+> This page is for running from source (developers).
+
 # FB Poster - Localhost par kaise chalayein
 
 Do modes hain. Dono localhost par ready hain.

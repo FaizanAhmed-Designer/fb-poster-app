@@ -237,3 +237,17 @@ test('crlf.cjs rewrites .cmd and .vbs files to CRLF', () => {
   assert.ok(s.includes('.cmd') && s.includes('.vbs'), 'must target .cmd and .vbs files');
   assert.match(s, /\\r\\n/, 'must produce CRLF line endings');
 });
+
+test('INSTALL.md exists and covers the end-user flow', () => {
+  assert.ok(exists('INSTALL.md'), 'INSTALL.md must exist');
+  const s = read('INSTALL.md').toLowerCase();
+  assert.match(s, /setup\.exe/, 'must tell users to run setup.exe');
+  assert.match(s, /127\.0\.0\.1:8081|localhost:8081/, 'must give the app URL');
+  assert.match(s, /update/, 'must explain updating');
+  assert.match(s, /data|keep/, 'must state data is preserved');
+});
+
+test('RUN-LOCALHOST.md points end users to INSTALL.md', () => {
+  if (!exists('RUN-LOCALHOST.md')) return;
+  assert.match(read('RUN-LOCALHOST.md'), /INSTALL\.md/, 'must link to INSTALL.md');
+});

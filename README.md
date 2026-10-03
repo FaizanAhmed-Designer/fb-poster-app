@@ -12,6 +12,9 @@ Simple web app to publish Facebook Reels/posts. Runs on **localhost** — no clo
 
 ## Local Run
 
+> **Just want to install and use it?** See [INSTALL.md](INSTALL.md) for the
+> one-click `setup.exe`. The steps below are for running from source.
+
 ```bash
 npm install
 npm start            # http://localhost:8081 (override with PORT env)
