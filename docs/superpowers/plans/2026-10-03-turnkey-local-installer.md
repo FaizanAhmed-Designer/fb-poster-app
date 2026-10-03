@@ -1101,6 +1101,10 @@ function main() {
   }
   const mb = (total / 1024 / 1024).toFixed(1);
   console.log(`[prune] copied ${mb} MB to ${dest}`);
+  // Sanity: the runtime dirs we rely on should survive the prune.
+  for (const d of ['bin', 'lib', 'share']) {
+    if (!fs.existsSync(path.join(dest, d))) console.warn(`[prune] note: pruned tree has no ${d}/ dir (source layout may differ)`);
+  }
   for (const b of REQUIRED_BIN) {
     if (!fs.existsSync(path.join(dest, 'bin', b))) {
       console.error(`[prune] pruned tree lost bin/${b}`);
