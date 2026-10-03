@@ -96,3 +96,27 @@ test('start-hidden.vbs runs the bundled node hidden with a watchdog', () => {
   assert.match(s, /Do[\s\S]*Loop/, 'must contain a watchdog loop');
   assert.ok(!/C:\\Program Files/i.test(s), 'no hardcoded Program Files path');
 });
+
+test('Enable-247-admin.cmd registers a per-user scheduled task and self-elevates', () => {
+  assert.ok(exists('installer/launcher/Enable-247-admin.cmd'), 'Enable-247-admin.cmd must exist');
+  const s = read('installer/launcher/Enable-247-admin.cmd');
+  assert.match(s, /schtasks\s+\/Create/, 'must create a scheduled task');
+  assert.match(s, /FBPoster247/, 'task name must be FBPoster247');
+  assert.match(s, /Start-FBPoster\.cmd/, 'task action must run the launcher');
+  assert.match(s, /RunAs|\/RL\s+HIGHEST|-Verb\s+RunAs/, 'must self-elevate / request highest privileges');
+  assert.match(s, /ONSTART|ONLOGON/, 'must offer an at-startup and/or at-logon trigger');
+});
+
+test('Uninstall-247.cmd deletes the scheduled task', () => {
+  assert.ok(exists('installer/launcher/Uninstall-247.cmd'), 'Uninstall-247.cmd must exist');
+  const s = read('installer/launcher/Uninstall-247.cmd');
+  assert.match(s, /schtasks\s+\/Delete/, 'must delete the task');
+  assert.match(s, /FBPoster247/, 'must target FBPoster247');
+});
+
+test('Check-status.cmd does not require a Windows service', () => {
+  assert.ok(exists('installer/launcher/Check-status.cmd'), 'Check-status.cmd must exist');
+  const s = read('installer/launcher/Check-status.cmd');
+  assert.ok(!/sc\s+query\s+postgresql/i.test(s), 'bundled check must not assume a postgresql service');
+  assert.match(s, /Test-NetConnection|pg_ctl/, 'must probe the database directly');
+});
