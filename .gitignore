@@ -3,6 +3,7 @@ node_modules/
 uploads/
 *.log
 *.vbs
+!installer/launcher/*.vbs
 test-publish*.cjs
 poster-jwt.cjs
 .trae/
@@ -12,3 +13,5 @@ backups/
 tools/bin/
 _archive/
 .superpowers/
+installer/build/
+installer/dist/
