@@ -11,3 +11,4 @@ poster-jwt.cjs
 backups/
 tools/bin/
 _archive/
+.superpowers/
