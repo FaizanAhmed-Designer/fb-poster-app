@@ -19,6 +19,20 @@ installer\build-installer.cmd
 ```
 Output: `installer\dist\FBPoster-Setup-<version>.exe`.
 
+## Publishing the feed
+The build writes two different `latest.json` files, because an installer cannot
+contain a checksum of itself:
+
+- the copy **inside** the app — version, notes and download url only. It is stamped
+  before ISCC runs, so a fresh install always has an answer, even offline.
+- `installer\dist\latest.json` — stamped **after** compiling, and it additionally
+  carries `fileName`, `size` and `sha256` of the finished exe. **Upload this one next
+  to the release** (or host it and set `UPDATE_FEED_URL` to it). It is what lets the
+  app tell a user "your download is 8 MB short" instead of letting them run a broken file.
+
+GitHub also publishes both numbers on the release asset, so pointing the app at
+GitHub Releases works without uploading a feed at all.
+
 ## Variables
 - `PGHOME` — source PostgreSQL tree.
 - `NODE_VERSION` — pin Node (default: latest LTS from nodejs.org).

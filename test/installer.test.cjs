@@ -326,3 +326,86 @@ test('the new launcher files ship, because the installer copies the whole launch
   assert.match(iss, /Source: "\{#BuildDir\}\\\*";.*recursesubdirs/, 'the installer packs everything staged');
 });
 
+
+
+// --- update feed integrity (#69) ---
+const os = require('node:os');
+const { execFileSync } = require('node:child_process');
+const crypto = require('node:crypto');
+
+// Runs the real stamper in a throwaway dir. withExe writes a file of exeBytes under
+// the name the build uses, and hands its absolute path to the script - the path only
+// exists inside this helper, so the caller never builds it.
+function stampRun({ version = '9.9.9', withExe = false, exeBytes = null, env = {}, extra = [] }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stamp-'));
+  try {
+    const file = path.join(dir, 'latest.json');
+    fs.writeFileSync(file, JSON.stringify({ version: '0.0.0', notes: 'kept by hand', url: 'stale' }), 'utf8');
+    const args = [file, version, ...extra];
+    if (withExe) {
+      const exe = path.join(dir, 'FBPoster-Setup-9.9.9.exe');
+      fs.writeFileSync(exe, exeBytes === null ? Buffer.alloc(1024 * 1024 + 7, 'q') : exeBytes);
+      args.push(exe);
+    }
+    let out = '', status = 0;
+    try {
+      out = execFileSync(process.execPath, [path.join(ROOT, 'installer', 'stamp-latest.cjs'), ...args],
+        { encoding: 'utf8', env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) { status = e.status == null ? -1 : e.status; out = `${e.stdout || ''}${e.stderr || ''}`; }
+    return { status, out, json: JSON.parse(fs.readFileSync(file, 'utf8')) };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('the publish feed gets the real size and sha256 of the compiled installer', () => {
+  const bytes = Buffer.alloc(1024 * 1024 + 7, 'q');
+  const r = stampRun({ withExe: true, exeBytes: bytes });
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.json.version, '9.9.9');
+  assert.equal(r.json.size, bytes.length, 'the published size must be the byte length');
+  assert.equal(r.json.sha256, crypto.createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(r.json.fileName, 'FBPoster-Setup-9.9.9.exe');
+  assert.equal(r.json.notes, 'kept by hand', 'release notes written by hand are not lost');
+});
+
+test('the feed inside the app carries no checksum, because an exe cannot hash itself', () => {
+  const r = stampRun({ env: { RELEASE_URL: 'https://example/FBPoster-Setup-9.9.9.exe' } });
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.json.url, 'https://example/FBPoster-Setup-9.9.9.exe');
+  assert.ok(!('sha256' in r.json), 'an in-app hash would be a claim that nothing verified');
+  assert.ok(!('size' in r.json));
+  assert.match(r.out, /no integrity fields/);
+});
+
+test('a stub or half-written setup file is refused, not stamped', () => {
+  const r = stampRun({ withExe: true, exeBytes: Buffer.alloc(100, 'x') });
+  assert.equal(r.status, 2, 'a 100 byte "installer" must stop the build');
+  assert.match(r.out, /not a finished installer/);
+});
+
+test('a missing setup file is an error, not a feed without integrity', () => {
+  const r = stampRun({ extra: [path.join('C:\nope', 'FBPoster-Setup-9.9.9.exe')] });
+  assert.equal(r.status, 2);
+  assert.match(r.out, /setup file not found/);
+});
+
+test('a version that is not X.Y.Z is refused by the stamper', () => {
+  const r = stampRun({ version: 'v9.9' });
+  assert.equal(r.status, 2);
+  assert.match(r.out, /must be X\.Y\.Z/);
+});
+
+test('the build stamps integrity only after ISCC has produced the exe', () => {
+  const lines = read('installer/build-installer.cmd').split(/\r?\n/);
+  const inApp = lines.findIndex(l => /stamp-latest\.cjs/.test(l) && /%APP%\\latest\.json/.test(l));
+  const compile = lines.findIndex(l => /FBPoster\.iss/.test(l));
+  const publish = lines.findIndex(l => /stamp-latest\.cjs/.test(l) && /%DIST%\\latest\.json/.test(l));
+  assert.ok(inApp >= 0, 'the copy that ships inside the app is stamped');
+  assert.ok(compile >= 0, 'the compile step exists');
+  assert.ok(publish >= 0, 'the publish feed is stamped');
+  assert.ok(/FBPoster-Setup-%APPVER%\.exe/.test(lines[publish]), 'the publish stamp names the built exe');
+  assert.ok(inApp < compile, 'the in-app copy is stamped before it is packed');
+  assert.ok(publish > compile, 'hashing the publish feed has to come after the compile');
+  assert.match(read('installer/build-installer.cmd'), /upload this with the release/i, 'the build must say what to do with the feed');
+});

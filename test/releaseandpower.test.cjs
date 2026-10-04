@@ -73,3 +73,17 @@ test('/api/power answers the questions the UI actually asks', () => {
     assert.ok(server.includes(field), `/api/power must expose ${field}`);
   }
 });
+
+test('the installer integrity from the feed reaches the update dialog', () => {
+  // The point of stamping a checksum is that a user can tell a half-downloaded
+  // setup file from the real one. That only works if it survives three hops.
+  assert.ok(server.includes('installerSize: updateAvailable'), 'endpoint must forward the size');
+  assert.ok(server.includes('installerSha256: updateAvailable'), 'endpoint must forward the hash');
+  assert.ok(server.includes('installerName: updateAvailable'), 'endpoint must forward the file name');
+  assert.match(server, /parseIntegrity\(j\)/, 'the snapshot shipped inside the app keeps its fields');
+  assert.match(appjs, /getElementById|updateIntegrity/);
+  assert.ok(appjs.includes("$('updateIntegrity')"), 'the dialog has an element for it');
+  assert.match(appjs, /formatBytes\(v\.installerSize\)/, 'size is shown the way the rest of the app shows sizes');
+  assert.match(appjs, /did not finish/, 'and it says what to do when the download is short');
+  assert.match(html, /id="updateIntegrity"[^>]*hidden/, 'nothing shows when the feed carries no integrity');
+});

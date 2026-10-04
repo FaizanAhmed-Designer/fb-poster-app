@@ -19,6 +19,20 @@ function releasesApiUrl(slug = DEFAULT_REPO_SLUG) {
   return `${RELEASE_API}/${slug}/releases/latest`;
 }
 
+// A feed may carry how big the installer is and what its sha256 is. Both are
+// optional, and both are dropped rather than trusted if they are malformed: a
+// half-written hash is worse than none, because the user would compare against it.
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const MAX_PLAUSIBLE_BYTES = 2 * 1024 * 1024 * 1024;
+
+function parseIntegrity(json = {}) {
+  const raw = Number(json.size);
+  const size = Number.isFinite(raw) && raw >= 1 && raw <= MAX_PLAUSIBLE_BYTES ? Math.trunc(raw) : null;
+  const sha = String(json.sha256 || '').trim().toLowerCase();
+  const name = typeof json.fileName === 'string' ? json.fileName.slice(0, 200) : '';
+  return { size, sha256: SHA256_HEX.test(sha) ? sha : null, fileName: /^[\w. +-]+$/.test(name) ? name : '' };
+}
+
 // Only published, non-prerelease builds are offered: an end user has no way to tell
 // a "nightly" tag from a real release, and installing one would look like corruption.
 function parseGitHubRelease(json) {
@@ -28,11 +42,20 @@ function parseGitHubRelease(json) {
   if (!m) return null;
   const assets = Array.isArray(json.assets) ? json.assets : [];
   const installer = assets.find(a => /^FBPoster-Setup-.*\.exe$/i.test(String(a && a.name || '')));
+  // GitHub publishes both on the asset, so the API path needs no extra work from
+  // the owner. digest arrived as "sha256:<hex>" and the prefix is not the hash.
+  const fromAsset = installer
+    ? parseIntegrity({ size: installer.size, sha256: String(installer.digest || '').replace(/^sha256:/i, ''), fileName: installer.name })
+    : { size: null, sha256: null, fileName: '' };
+  const fallback = parseIntegrity(json);
   return {
     version: m[1],
     notes: typeof json.body === 'string' ? json.body.slice(0, 2000) : '',
     url: (installer && installer.browser_download_url) || json.html_url || '',
     publishedAt: json.published_at || null,
+    size: fromAsset.size !== null ? fromAsset.size : fallback.size,
+    sha256: fromAsset.sha256 || fallback.sha256,
+    fileName: fromAsset.fileName || fallback.fileName,
   };
 }
 
@@ -58,6 +81,7 @@ function parseStaticFeed(json) {
     notes: typeof json.notes === 'string' ? json.notes.slice(0, 2000) : '',
     url: typeof json.url === 'string' ? json.url : '',
     publishedAt: json.publishedAt || null,
+    ...parseIntegrity(json),
   };
 }
 
@@ -69,6 +93,6 @@ async function fetchFromStaticFeed({ url, fetchImpl = fetch, timeoutMs = 8000 })
 }
 
 module.exports = {
-  DEFAULT_REPO_SLUG, VERSION_TAG, isSlug, releasesApiUrl,
+  DEFAULT_REPO_SLUG, VERSION_TAG, SHA256_HEX, isSlug, releasesApiUrl, parseIntegrity,
   parseGitHubRelease, fetchLatestRelease, parseStaticFeed, fetchFromStaticFeed,
 };

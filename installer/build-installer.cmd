@@ -149,6 +149,15 @@ echo.
 echo [build] SUCCESS. Installer:
 dir /b "%DIST%\FBPoster-Setup-*.exe"
 for %%F in ("%DIST%\FBPoster-Setup-%APPVER%.exe") do echo [build] Size: %%~zF bytes
+
+REM --- 11) Publish feed: the exe cannot hash itself, so this is written AFTER compiling.
+REM Upload this file next to the release (or host it on Pages as UPDATE_FEED_URL). The
+REM copy inside the app carries only version + url, so an install always has an answer
+REM even before the first live check.
+copy /y "%REPO%\latest.json" "%DIST%\latest.json" >nul
+node "%HERE%\stamp-latest.cjs" "%DIST%\latest.json" "%APPVER%" "%DIST%\FBPoster-Setup-%APPVER%.exe"
+if errorlevel 1 ( echo [build] ERROR: could not stamp the publish feed & exit /b 1 )
+echo [build] Publish feed: %DIST%\latest.json  (upload this with the release)
 endlocal
 exit /b 0
 

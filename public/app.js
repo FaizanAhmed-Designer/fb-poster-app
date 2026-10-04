@@ -2012,6 +2012,21 @@ function renderUpdateStatus(v) {
       link.removeAttribute('href');
     }
   }
+  // A download that stopped halfway still opens as a .exe and then fails in a way
+  // that looks like the app is broken, so say what the finished file weighs. When the
+  // feed carries no integrity at all the line stays hidden rather than guessing.
+  const info = $('updateIntegrity');
+  if (info) {
+    const parts = [];
+    if (v.updateAvailable && v.installerSize) {
+      parts.push(`The new setup file${v.installerName ? ` (${v.installerName})` : ''} is ${formatBytes(v.installerSize)}. If the file you downloaded is smaller, it did not finish — download it again before opening it.`);
+    }
+    if (v.updateAvailable && v.installerSha256) {
+      parts.push(`Check code: ${v.installerSha256.slice(0, 12)}… (only needed if someone asks you for it)`);
+    }
+    info.textContent = parts.join(' ');
+    info.hidden = parts.length === 0;
+  }
 }
 
 function bindUpdateUI() {

@@ -127,3 +127,72 @@ test('the static feed is fetched over https only', async () => {
 test('a feed error is surfaced, never read as "up to date"', async () => {
   await assert.rejects(() => fetchFromStaticFeed({ url: 'https://x/y.json', fetchImpl: async () => ({ ok: false, status: 500 }) }), /HTTP 500/);
 });
+
+// --- installer integrity in the feed (#69) ---
+const HEX64 = 'a'.repeat(64);
+
+test('a static feed can say how big the installer is and what it hashes to', () => {
+  const r = parseStaticFeed({ version: '1.4.0', size: 43256832, sha256: HEX64, fileName: 'FBPoster-Setup-1.4.0.exe' });
+  assert.equal(r.size, 43256832);
+  assert.equal(r.sha256, HEX64);
+  assert.equal(r.fileName, 'FBPoster-Setup-1.4.0.exe');
+});
+
+test('an old feed without integrity still answers, with nothing invented', () => {
+  const r = parseStaticFeed({ version: '1.4.0', url: 'https://x/y.exe' });
+  assert.equal(r.version, '1.4.0');
+  assert.equal(r.size, null);
+  assert.equal(r.sha256, null);
+  assert.equal(r.fileName, '');
+});
+
+test('a half-written or forged hash is dropped instead of trusted', () => {
+  for (const bad of ['a'.repeat(63), 'a'.repeat(65), 'z'.repeat(64), '', null, 12345]) {
+    assert.equal(parseStaticFeed({ version: '1.4.0', sha256: bad }).sha256, null, `must reject ${String(bad)}`);
+  }
+  // the "sha256:" prefix belongs to GitHub's digest field, never to a plain feed
+  assert.equal(parseStaticFeed({ version: '1.4.0', sha256: 'sha256:' + HEX64 }).sha256, null);
+  // uppercase hex is the same digest, so it is normalised rather than lost
+  assert.equal(parseStaticFeed({ version: '1.4.0', sha256: HEX64.toUpperCase() }).sha256, HEX64);
+});
+
+test('a size that is not a plausible file is rejected', () => {
+  for (const bad of [-5, 0, NaN, 'abc', 9e15, Infinity, null, undefined]) {
+    assert.equal(parseStaticFeed({ version: '1.4.0', size: bad }).size, null, `must reject ${String(bad)}`);
+  }
+  assert.equal(parseStaticFeed({ version: '1.4.0', size: 1024.7 }).size, 1024);
+});
+
+test('a file name in the feed stays a name, not a path', () => {
+  assert.equal(parseStaticFeed({ version: '1.4.0', fileName: '../../windows/system32/x.exe' }).fileName, '');
+  assert.equal(parseStaticFeed({ version: '1.4.0', fileName: 'C:/tmp/x.exe' }).fileName, '');
+  assert.equal(parseStaticFeed({ version: '1.4.0', fileName: 42 }).fileName, '');
+  const BS = String.fromCharCode(92);
+  assert.equal(parseStaticFeed({ version: '1.4.0', fileName: '..' + BS + '..' + BS + 'x.exe' }).fileName,
+    '', 'a Windows path is the realistic case on this platform');
+});
+
+test('GitHub Releases integrity comes from the asset, not the tag', () => {
+  const rel = {
+    tag_name: 'v1.4.0',
+    assets: [{
+      name: 'FBPoster-Setup-1.4.0.exe',
+      browser_download_url: 'https://x/FBPoster-Setup-1.4.0.exe',
+      size: 51000000,
+      digest: 'sha256:' + HEX64,
+    }],
+  };
+  const r = parseGitHubRelease(rel);
+  assert.equal(r.size, 51000000);
+  assert.equal(r.sha256, HEX64, 'the sha256: prefix must not end up in the digest');
+  assert.equal(r.fileName, 'FBPoster-Setup-1.4.0.exe');
+});
+
+test('a GitHub release with no digest yet still answers', () => {
+  const r = parseGitHubRelease({ tag_name: 'v1.4.0', assets: [{ name: 'FBPoster-Setup-1.4.0.exe', size: 10, browser_download_url: 'https://x' }] });
+  assert.equal(r.sha256, null);
+  assert.equal(r.size, 10);
+  const bare = parseGitHubRelease({ tag_name: 'v1.4.0', assets: [] });
+  assert.equal(bare.size, null);
+  assert.equal(bare.sha256, null);
+});

@@ -291,7 +291,8 @@ function readLatestRelease() {
   try {
     const raw = fs.readFileSync(path.join(__dirname, 'latest.json'), 'utf8');
     const j = JSON.parse(raw);
-    return { version: String(j.version || ''), notes: String(j.notes || ''), url: String(j.url || '') };
+    const { parseIntegrity } = require('./releaseCheck.cjs');
+    return { version: String(j.version || ''), notes: String(j.notes || ''), url: String(j.url || ''), ...parseIntegrity(j) };
   } catch { return null; }
 }
 
@@ -331,6 +332,11 @@ app.get('/api/version', (req, res) => {
     updateAvailable,
     notes: updateAvailable ? (best.notes || '') : '',
     url: updateAvailable ? (best.url || '') : '',
+    // Only meaningful next to a download the user is about to make, so they can tell
+    // a truncated browser download from the real installer.
+    installerSize: updateAvailable ? (best.size || null) : null,
+    installerSha256: updateAvailable ? (best.sha256 || null) : null,
+    installerName: updateAvailable ? (best.fileName || '') : '',
     source: live ? (releaseCache.via === 'feed' ? 'feed' : 'github') : (bundled ? 'bundled' : 'none'),
     // Before the first background check finishes there is no live answer at all.
     // Saying "checked never" is worse than saying "checking now", because the user
