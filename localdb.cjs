@@ -3,6 +3,15 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
+// Load the env file BEFORE snapshotting PG below. This module reads process.env once,
+// at require time, so any script that requires localdb.cjs before server.cjs (which is
+// what normally loads dotenv) silently gets the DEFAULT database instead of the one its
+// own DOTENV_CONFIG_PATH names - which is how a "scratch" harness once wiped a real dev
+// database. override:false keeps an explicitly set process.env in charge.
+try {
+  require('dotenv').config({ path: process.env.DOTENV_CONFIG_PATH, override: false });
+} catch { /* dotenv is a runtime dependency; if it is missing the env vars must be set */ }
+
 const PG = {
   host: process.env.PG_HOST || '127.0.0.1',
   port: Number(process.env.PG_PORT || 5433),
