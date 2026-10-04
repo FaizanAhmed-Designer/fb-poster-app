@@ -58,8 +58,8 @@ after(async () => {
     await app.stop().catch(() => {});
     // The real databases are compared before anything else in teardown can throw, so
     // evidence of damage is never hidden behind a failed scratch drop or removal.
-    await H.verifyNoRealDamage();
-    try { await H.dropScratch(); } finally { H.cleanup(app); }
+    try { await H.verifyNoRealDamage(); }
+    finally { try { await H.dropScratch(); } finally { H.cleanup(app); } }
   }
 });
 

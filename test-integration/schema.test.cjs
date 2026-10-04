@@ -13,8 +13,8 @@ test.after(async () => {
     await app.stop().catch(() => {});
     // Before the scratch teardown: damage to a real database must never be hidden
     // behind a drop that threw.
-    await H.verifyNoRealDamage();
-    try { await H.dropScratch(); } finally { H.cleanup(app); }
+    try { await H.verifyNoRealDamage(); }
+    finally { try { await H.dropScratch(); } finally { H.cleanup(app); } }
   }
 });
 
