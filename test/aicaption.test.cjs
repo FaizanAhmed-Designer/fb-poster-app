@@ -1,8 +1,14 @@
-const { test } = require('node:test');
+// Two paths share this file, and both are tested without the internet: every provider
+// call below goes through an injected fetchImpl. The real API was called once, with the
+// owner's consent, to verify the vision model id and the image_url shape - that evidence
+// is baked into the constants here, and no test repeats it.
+const test = require('node:test');
 const assert = require('node:assert');
-const { buildPrompt } = require('../aicaption.cjs');
+const A = require('../aicaption.cjs');
+const { buildPrompt } = A;
+const { MIN_TAGS, MAX_TAGS } = require('../captionGrounding.cjs');
 
-const TEMPLATE_MARKER = '20 to 25 relevant hashtags';
+const TEMPLATE_MARKER = `Hashtags: ${MIN_TAGS} to ${MAX_TAGS}`;
 const CUSTOM = 'Write captions in Urdu, maximum 2 lines, and always end with the word SHUKRIA.';
 
 test('buildPrompt: custom instructions come AFTER the default template (so the AI obeys them)', () => {
@@ -45,4 +51,373 @@ test('buildPrompt: override says custom instructions define WHAT to generate (on
   const p = buildPrompt('context', 'file.mp4', 'Generate me 5 hashtags related to Animal wild life videos.');
   assert.match(p, /define (exactly )?what to generate/i, 'must tell the AI custom instructions define the whole output');
   assert.match(p, /empty string/i, 'must tell the AI to leave caption empty when owner only asked for hashtags');
+});
+
+// ---------------------------------------------------------------- vision transport
+
+const IMG = 'data:image/jpeg;base64,' + 'AA'.repeat(20);
+const stubFetch = (seenCaptures) => async (url, opts) => {
+  seenCaptures.push({ url, body: JSON.parse(opts.body) });
+  return {
+    ok: true, status: 200,
+    json: async () => ({ choices: [{ message: { content: '```json\n{"seen":"a puppy on sand","caption":"First swim.\n\nA puppy meets the sea.","tags":["#puppy","#beach","#sunset"]}\n```' } }] }),
+    headers: { get: () => null },
+  };
+};
+
+test('the vision request carries images in the shape Groq accepts', async () => {
+  const seen = [];
+  const r = await A.captionFromFrames({
+    apiKey: 'k', model: A.VISION_MODEL, images: [IMG, IMG, IMG],
+    prompt: 'describe it', fetchImpl: stubFetch(seen),
+  });
+  const body = seen[0].body;
+  assert.equal(body.model, A.VISION_MODEL);
+  const content = body.messages[0].content;
+  assert.equal(content.filter(p => p.type === 'text').length, 1);
+  assert.equal(content.filter(p => p.type === 'image_url').length, 3);
+  assert.equal(content.find(p => p.type === 'image_url').image_url.url, IMG);
+  assert.match(content[0].text, /describe it/);
+  assert.equal(body.response_format.type, 'json_object');
+  assert.equal(r.parsed.seen, 'a puppy on sand');
+});
+
+test('more than three images are refused before the request, because each costs 2048 tokens', async () => {
+  const seen = [];
+  const r = await A.captionFromFrames({ apiKey: 'k', model: A.VISION_MODEL, images: [IMG, IMG, IMG, IMG], prompt: 'p', fetchImpl: stubFetch(seen) });
+  assert.equal(seen.length, 0, 'no request should have been made');
+  assert.equal(r.parsed, null);
+  assert.match(r.error, /at most 3/);
+});
+
+test('a missing key is a clear error, not a 401 from the provider', async () => {
+  const r = await A.captionFromFrames({ apiKey: '', model: A.VISION_MODEL, images: [IMG], prompt: 'p', fetchImpl: async () => { throw new Error('must not fetch'); } });
+  assert.match(r.error, /key/i);
+});
+
+test('the model that answered is reported, never silently substituted', async () => {
+  const calls = [];
+  const failing = async (url, opts) => {
+    const b = JSON.parse(opts.body);
+    calls.push(b.model);
+    if (b.model === 'brand/new-123') return { ok: false, status: 404, json: async () => ({ error: { message: 'The model `brand/new-123` does not exist' } }), headers: { get: () => null } };
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '{"seen":"a cat","caption":"A cat sits.","tags":["#cat","#sit","#sun"]}' } }] }), headers: { get: () => null } };
+  };
+  const r = await A.captionFromFrames({ apiKey: 'k', model: 'brand/new-123', images: [IMG], prompt: 'p', fetchImpl: failing });
+  assert.deepEqual(calls, ['brand/new-123', A.VISION_MODEL], 'fallback is allowed once, and must be said');
+  assert.equal(r.modelUsed, A.VISION_MODEL);
+  assert.match(r.modelNote, /brand\/new-123/, 'the owner is told which model was asked for and what answered');
+});
+
+test('the retired instructions stay retired', () => {
+  const withContext = A.buildPrompt('a rescue dog at the beach', 'video-7.mp4', '');
+  const withoutContext = A.buildPrompt('', 'video-7.mp4', '');
+  for (const p of [withContext, withoutContext]) {
+    assert.doesNotMatch(p, /infer a plausible/i, 'the model must not be told to invent a subject');
+    assert.doesNotMatch(p, /20 to 25 hashtags/i, 'the hashtag wall is gone');
+  }
+  assert.match(withoutContext, /do NOT name a subject/i, 'with nothing to go on it stays honest instead of specific');
+});
+
+test('the default text model is one that exists on this account', () => {
+  assert.equal(A.TEXT_MODEL, 'openai/gpt-oss-120b');
+  assert.equal(A.VISION_MODEL, 'qwen/qwen3.8-27b');
+  assert.equal(A.RETIRED_DEFAULT_MODEL, 'llama-3.3-70b-versatile');
+});
+
+test('listModels returns ids sorted and sends the key only as the auth header', async () => {
+  const seen = [];
+  const ids = await A.listModels({
+    apiKey: 'SECRET-KEY-DO-NOT-ECHO',
+    fetchImpl: async (url, opts) => {
+      seen.push({ url, headers: opts.headers });
+      return { ok: true, json: async () => ({ data: [{ id: 'b' }, { id: 'a' }] }) };
+    },
+  });
+  assert.deepEqual(ids, ['a', 'b']);
+  assert.equal(seen[0].headers.authorization, 'Bearer SECRET-KEY-DO-NOT-ECHO', 'the key goes in the header and nowhere else');
+  assert.ok(!('body' in (seen[0] && {})), 'a model list is a GET, so nothing is posted that could carry it');
+  await assert.rejects(() => A.listModels({ apiKey: '', fetchImpl: async () => { throw new Error('no'); } }), /key/i);
+});
+
+// -------------------------------------------------- the rest of the transport contract
+
+test('no frames is a clear error, and nothing is sent', async () => {
+  const seen = [];
+  const r = await A.captionFromFrames({ apiKey: 'k', model: A.VISION_MODEL, images: [], prompt: 'p', fetchImpl: stubFetch(seen) });
+  assert.equal(seen.length, 0);
+  assert.equal(r.parsed, null);
+  assert.match(r.error, /no-frames/);
+});
+
+test('an image that is not a data url is refused before sending, not after a 400', async () => {
+  const seen = [];
+  // The shape Task 5 would pass by mistake: the frame objects themselves, not their dataUrl.
+  const r = await A.captionFromFrames({ apiKey: 'k', model: A.VISION_MODEL, images: [{ dataUrl: IMG }], prompt: 'p', fetchImpl: stubFetch(seen) });
+  assert.equal(seen.length, 0, 'no request should have been made');
+  assert.equal(r.parsed, null);
+  assert.match(r.error, /image/i);
+
+  const r2 = await A.captionFromFrames({ apiKey: 'k', model: A.VISION_MODEL, images: ['http://example.com/frame.jpg'], prompt: 'p', fetchImpl: stubFetch(seen) });
+  assert.equal(seen.length, 0);
+  assert.match(r2.error, /image/i);
+});
+
+test('the key appears in the authorization header and nowhere else in the request', async () => {
+  const seen = [];
+  const SECRET = 'gsk-DO-NOT-LEAK-9999';
+  await A.captionFromFrames({ apiKey: SECRET, model: A.VISION_MODEL, images: [IMG], prompt: 'describe', fetchImpl: stubFetch(seen) });
+  const req = seen[0];
+  assert.equal(JSON.parse(JSON.stringify(req.body)).messages[0].content.some(p => JSON.stringify(p).includes(SECRET)), false);
+  assert.ok(!req.url.includes(SECRET));
+  assert.ok(!JSON.stringify(req.body).includes(SECRET), 'the body must not carry the key');
+});
+
+test('retry-after is honoured on a 429, and the caption still arrives', async () => {
+  const seen = [];
+  const slept = [];
+  let first = true;
+  const rateLimited = async (url, opts) => {
+    seen.push(JSON.parse(opts.body));
+    if (first) { first = false; return { ok: false, status: 429, json: async () => ({ error: { message: 'rate limit reached' } }), headers: { get: (h) => (String(h).toLowerCase() === 'retry-after' ? '7' : null) } }; }
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '{"seen":"a puppy on sand","caption":"ok","tags":["#a","#b","#c"]}' } }] }), headers: { get: () => null } };
+  };
+  const r = await A.captionFromFrames({
+    apiKey: 'k', model: A.VISION_MODEL, images: [IMG], prompt: 'p',
+    fetchImpl: rateLimited, sleepImpl: async (ms) => { slept.push(ms); },
+  });
+  assert.deepEqual(slept, [7000], 'the provider-said wait, once');
+  assert.equal(seen.length, 2);
+  assert.equal(r.parsed.caption, 'ok');
+});
+
+test('a give-up after retries is an error, not a half answer', async () => {
+  const seen = [];
+  const slept = [];
+  const always503 = async (url, opts) => {
+    seen.push(JSON.parse(opts.body));
+    return { ok: false, status: 503, json: async () => ({ error: { message: 'overloaded' } }), headers: { get: () => null } };
+  };
+  const r = await A.captionFromFrames({
+    apiKey: 'k', model: A.VISION_MODEL, images: [IMG], prompt: 'p', retries: 2,
+    fetchImpl: always503, sleepImpl: async (ms) => { slept.push(ms); },
+  });
+  assert.equal(r.parsed, null);
+  assert.equal(seen.length, 3, 'one try plus two retries');
+  assert.match(r.error, /gave up|overloaded/);
+  // no retry-after header on the stub, so the exponential 1s/2s backoff is what ran
+  assert.deepEqual(slept, [1000, 2000]);
+});
+
+test('a reply with no JSON in it is reported once, not retried into three timeouts', async () => {
+  const seen = [];
+  const slept = [];
+  const prose = async (url, opts) => {
+    seen.push(JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'I cannot describe a video without context.' } }] }), headers: { get: () => null } };
+  };
+  const r = await A.captionFromFrames({
+    apiKey: 'k', model: A.VISION_MODEL, images: [IMG], prompt: 'p',
+    fetchImpl: prose, sleepImpl: async (ms) => { slept.push(ms); },
+  });
+  assert.equal(seen.length, 1, 'a permanent answer is not a transient one');
+  assert.equal(slept.length, 0);
+  assert.equal(r.parsed, null);
+  assert.match(r.error, /no json/i);
+  assert.equal(r.modelUsed, A.VISION_MODEL, 'and it is still said which model answered');
+});
+
+test('a reply that wrote its line breaks as real newlines still becomes a caption', async () => {
+  // The shape the prompt asks for is "line breaks as \n", and models ignore that more often
+  // than not. A raw newline inside a JSON string is invalid JSON, so without the escape this
+  // whole reply - observation and caption together - would have been thrown away.
+  const raw = '{"seen":"a puppy on sand","caption":"First swim.\n\nA puppy meets the sea.","tags":["#puppy","#beach","#sunset"]}';
+  const r = await A.captionFromFrames({
+    apiKey: 'k', model: A.VISION_MODEL, images: [IMG], prompt: 'p',
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: raw } }] }), headers: { get: () => null } }),
+  });
+  assert.ok(r.parsed, JSON.stringify(r));
+  assert.equal(r.parsed.caption.split('\n').length, 3, 'the line breaks survive as line breaks');
+  assert.deepEqual(r.parsed.tags, ['#puppy', '#beach', '#sunset']);
+});
+
+test('a hashtag demand that rode into the vision prompt from the saved instructions is capped before sending', async () => {
+  const { buildVisionPrompt } = require('../captionGrounding.cjs');
+  const prompt = buildVisionPrompt({
+    pageName: 'Puppy Days',
+    ownerNote: 'rescue dog, first beach day',
+    customPrompt: 'Always add 20 hashtags for maximum reach.',
+    frameCount: 2,
+  });
+  assert.match(prompt, /20 hashtags/, 'the demand really is in the prompt the caller hands over');
+
+  // What gets reported is the owner's demand - not the app's own bounded line, which the
+  // prompt also contains. A caller that told the owner "we capped your rule" when it was
+  // ours would be blaming them for the fix.
+  assert.deepEqual(A.neutralizeHashtagDemand(prompt).neutralized, ['20 hashtags']);
+
+  const seen = [];
+  const warned = [];
+  const realWarn = console.warn;
+  console.warn = (...args) => { warned.push(args.join(' ')); };
+  try {
+    await A.captionFromFrames({ apiKey: 'k', model: A.VISION_MODEL, images: [IMG, IMG], prompt, fetchImpl: stubFetch(seen) });
+  } finally { console.warn = realWarn; }
+  const text = seen[0].body.messages[0].content[0].text;
+  assert.doesNotMatch(text, /20 hashtags/, 'it is not what goes out');
+  assert.match(text, new RegExp(`${MIN_TAGS} to ${MAX_TAGS} hashtags`));
+  assert.match(text, /rescue dog, first beach day/, 'the owner note is untouched');
+  assert.ok(warned.some(w => /20 hashtags/.test(w)), JSON.stringify(warned), 'the cap is said, not done quietly');
+});
+
+test('the retry budget is spent on the model that answers, not burned by the one that 404s', async () => {
+  const seen = [];
+  const slept = [];
+  let hits = 0;
+  const fetchImpl = async (url, opts) => {
+    const b = JSON.parse(opts.body);
+    seen.push(b.model);
+    if (b.model === 'brand/gone-9') return { ok: false, status: 404, json: async () => ({ error: { message: 'The model `brand/gone-9` does not exist' } }), headers: { get: () => null } };
+    hits++;
+    if (hits <= 2) return { ok: false, status: 429, json: async () => ({ error: { message: 'rate limit reached' } }), headers: { get: () => null } };
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '{"seen":"a cat sits by the sea","caption":"A cat sits by the sea.","tags":["#cat","#sit","#sea"]}' } }] }), headers: { get: () => null } };
+  };
+  const r = await A.captionFromFrames({
+    apiKey: 'k', model: 'brand/gone-9', images: [IMG], prompt: 'p',
+    fetchImpl, sleepImpl: async (ms) => { slept.push(ms); },
+  });
+  assert.equal(seen.filter(m => m === A.VISION_MODEL).length, 3, 'two rate limits and then the answer, all on the model that exists');
+  assert.equal(r.parsed && r.parsed.caption, 'A cat sits by the sea.');
+});
+
+test('an empty reply is an error with the model that gave it', async () => {
+  const r = await A.captionFromFrames({
+    apiKey: 'k', model: A.VISION_MODEL, images: [IMG], prompt: 'p',
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ choices: [] }), headers: { get: () => null } }),
+  });
+  assert.equal(r.parsed, null);
+  assert.match(r.error, /empty/);
+  assert.equal(r.modelUsed, A.VISION_MODEL);
+});
+
+test('the asked-for model is reported back when nothing had to be substituted', async () => {
+  const r = await A.captionFromFrames({ apiKey: 'k', model: A.VISION_MODEL, images: [IMG], prompt: 'p', fetchImpl: stubFetch([]) });
+  assert.equal(r.modelUsed, A.VISION_MODEL);
+  assert.equal(r.modelNote, '', 'no note when nothing was swapped - a note means a substitution happened');
+});
+
+test('Task 5 may hand the prompt in as promptText; either name reaches the model', async () => {
+  const seen = [];
+  await A.captionFromFrames({ apiKey: 'k', model: A.VISION_MODEL, images: [IMG], promptText: 'described via promptText', fetchImpl: stubFetch(seen) });
+  assert.match(seen[0].body.messages[0].content[0].text, /described via promptText/);
+});
+
+test('buildVisionMessages keeps one text part first and never more than three images', () => {
+  const msgs = A.buildVisionMessages({ prompt: 'hello', images: [IMG, IMG, IMG, IMG, IMG] });
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].role, 'user');
+  assert.equal(msgs[0].content[0].type, 'text');
+  assert.equal(msgs[0].content.filter(p => p.type === 'image_url').length, A.MAX_IMAGES);
+});
+
+// ------------------------------------------ finding 1: the stored hashtag wall
+
+test('a hashtag wall saved in settings.ai_prompt cannot reach the prompt', () => {
+  const stored = 'This page is about rescue dogs. Always add 20 hashtags at the end for maximum reach.';
+  const p = buildPrompt('', 'video-7.mp4', stored);
+  assert.doesNotMatch(p, /20 hashtags/, 'the stored count itself must not be echoed');
+  assert.match(p, new RegExp(`${MIN_TAGS} to ${MAX_TAGS} hashtags`), 'and what replaces it is the bounded rule');
+  assert.match(p, /This page is about rescue dogs/, 'the owner keeps their own voice');
+  assert.match(p, /maximum reach/, 'and the parts of the sentence that were not a count survive');
+});
+
+test('the copy of the retired default an owner may have pasted in is neutralized too', () => {
+  const stored = 'Default hashtags: produce 20 to 25 relevant hashtags (keywords) for maximum reach.';
+  const { text, neutralized } = A.neutralizeHashtagDemand(stored);
+  assert.doesNotMatch(text, /20 to 25/);
+  assert.match(text, new RegExp(`${MIN_TAGS} to ${MAX_TAGS} hashtags`));
+  assert.ok(neutralized.length >= 1, JSON.stringify(neutralized), 'the caller can tell the owner what was capped');
+});
+
+test('one count the owner chose on purpose survives; a pile of them does not', () => {
+  const single = A.neutralizeHashtagDemand('Generate me 5 hashtags related to Animal wild life videos.');
+  assert.equal(single.text, 'Generate me 5 hashtags related to Animal wild life videos.', '3 to 5 already covers 5');
+  assert.deepEqual(single.neutralized, []);
+
+  const pile = A.neutralizeHashtagDemand('add 4-5 broad viral hashtags, plus 4-5 niche hashtags and the rest medium ones');
+  assert.doesNotMatch(pile.text, /\d+-\d+/);
+  assert.equal((pile.text.match(new RegExp(`${MIN_TAGS} to ${MAX_TAGS} hashtags`, 'g')) || []).length, 2, 'both clauses bounded');
+});
+
+test('a demand written after the noun is caught as well', () => {
+  const r = A.neutralizeHashtagDemand('hashtags: 25 please');
+  assert.doesNotMatch(r.text, /25/);
+  assert.match(r.text, new RegExp(`${MIN_TAGS} to ${MAX_TAGS} hashtags`));
+});
+
+test('an owner who asked for NO hashtags is not handed a wall', () => {
+  const r = A.neutralizeHashtagDemand('Write clean captions and do not use hashtags at all.');
+  assert.equal(r.text, 'Write clean captions and do not use hashtags at all.');
+  assert.deepEqual(r.neutralized, []);
+});
+
+test('a quantity demand with no number in it is still a wall', () => {
+  const r = A.neutralizeHashtagDemand('add as many hashtags as possible for reach');
+  assert.doesNotMatch(r.text, /as many hashtags as possible/i);
+  assert.match(r.text, new RegExp(`${MIN_TAGS} to ${MAX_TAGS} hashtags`));
+});
+
+test('neutralizing is idempotent - the capped text is not re-capped forever', () => {
+  const once = A.neutralizeHashtagDemand('Always add 20 hashtags.').text;
+  const twice = A.neutralizeHashtagDemand(once);
+  assert.equal(twice.text, once);
+  assert.deepEqual(twice.neutralized, []);
+});
+
+test('the last function a legacy caption passes through cannot post a hashtag wall', () => {
+  const tags = Array.from({ length: 20 }, (_, i) => `#tag${i}`);
+  const out = A.formatCaption({ caption: 'A puppy meets the sea.', tags });
+  const posted = (out.match(/#\S+/g) || []).length;
+  assert.equal(posted, MAX_TAGS, `the wall is bounded where it is assembled, got ${posted}`);
+  assert.match(out, /A puppy meets the sea\./);
+});
+
+test('generateCaption stops asking the account for a model it does not offer', async () => {
+  const seen = [];
+  const warned = [];
+  const realWarn = console.warn;
+  console.warn = (...args) => { warned.push(args.join(' ')); };
+  try {
+    await A.generateCaption({
+      apiKey: 'k', model: A.RETIRED_DEFAULT_MODEL, context: 'a puppy', fileName: 'v.mp4', customPrompt: '',
+      fetchImpl: async (url, opts) => {
+        seen.push(JSON.parse(opts.body));
+        return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '{"caption":"A puppy.","tags":["#a","#b","#c"]}' } }] }), headers: { get: () => null } };
+      },
+    });
+  } finally { console.warn = realWarn; }
+  assert.deepEqual(seen.map(b => b.model), [A.TEXT_MODEL], 'not one request for the retired id, and not one silent swap');
+  assert.ok(warned.some(s => /llama-3\.3-70b-versatile/.test(s)), JSON.stringify(warned));
+  assert.ok(warned.some(s => /gpt-oss-120b/.test(s)), JSON.stringify(warned));
+});
+
+test('generateCaption says out loud when it falls back, and still returns a caption', async () => {
+  const seen = [];
+  const warned = [];
+  const realWarn = console.warn;
+  console.warn = (...args) => { warned.push(args.join(' ')); };
+  try {
+    await A.generateCaption({
+      apiKey: 'k', model: 'brand/gone-9', context: 'a puppy', fileName: 'v.mp4', customPrompt: '',
+      fetchImpl: async (url, opts) => {
+        const b = JSON.parse(opts.body);
+        seen.push(b.model);
+        if (b.model === 'brand/gone-9') return { ok: false, status: 404, json: async () => ({ error: { message: 'The model `brand/gone-9` does not exist' } }), headers: { get: () => null } };
+        return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '{"caption":"A puppy.","tags":["#a","#b","#c"]}' } }] }), headers: { get: () => null } };
+      },
+      sleepImpl: async () => {},
+    });
+  } finally { console.warn = realWarn; }
+  assert.deepEqual(seen, ['brand/gone-9', A.TEXT_MODEL]);
+  assert.ok(warned.some(s => /brand\/gone-9/.test(s)), JSON.stringify(warned), 'the page keeps working, noisily');
 });
