@@ -33,6 +33,7 @@ async function gracefulShutdown(signal) {
     // back; unref'd, this only fires when shutdown would otherwise wedge.
     const force = setTimeout(() => process.exit(0), 5000); force.unref();
     stopScheduler();
+    stopPowerWatcher();
     stopMonitor();
     if (httpServer) {
       if (httpServer.closeIdleConnections) httpServer.closeIdleConnections();
@@ -195,6 +196,35 @@ app.get('/api/monitor/summary', async (req, res) => {
   } catch (e) { failRoute(req, res, e, 500); }
 });
 
+// Power state, for the "leave the PC on" prompt the user asked for: is a post in
+// flight, is the machine being held awake, and when does the next one need it.
+app.get('/api/power', async (req, res) => {
+  try {
+    const { rows: next } = await pool.query(
+      `select id, file_name, page_id, scheduled_for
+         from queue
+        where status = 'queued' and scheduled_for > now()
+        order by scheduled_for limit 1`
+    );
+    const { rows: overdue } = await pool.query(
+      `select count(*)::int as n from queue
+        where status = 'queued' and scheduled_for <= now()`
+    );
+    const n = next[0] || null;
+    res.json({
+      ok: true,
+      posting: isPosting(),
+      keepAwake: isKeepingAwake(),
+      shutdownWarning: !!powerWatcher,
+      nextDue: n ? {
+        id: n.id, fileName: n.file_name, pageId: n.page_id, scheduledFor: n.scheduled_for,
+        minutesAway: Math.max(0, Math.round((new Date(n.scheduled_for).getTime() - Date.now()) / 60000)),
+      } : null,
+      overdue: overdue[0].n,
+    });
+  } catch (e) { failRoute(req, res, e, 500); }
+});
+
 app.get('/api/monitor/events.csv', async (req, res) => {
   try {
     const { rows } = await pool.query(
@@ -243,22 +273,51 @@ function readLatestRelease() {
   } catch { return null; }
 }
 
+// GitHub Releases is the live feed; latest.json is the snapshot shipped inside the
+// app. The check runs in the background so /api/version stays instant, and a failed
+// check keeps reporting the snapshot instead of claiming "up to date" from nothing.
+const { fetchLatestRelease, fetchFromStaticFeed, DEFAULT_REPO_SLUG } = require('./releaseCheck.cjs');
+const RELEASE_TTL_MS = 6 * 60 * 60 * 1000;
+let releaseCache = { at: 0, data: null, error: null, checking: false, via: null };
+
+async function refreshReleaseCache() {
+  if (releaseCache.checking) return;
+  releaseCache.checking = true;
+  const feedUrl = process.env.UPDATE_FEED_URL || '';
+  try {
+    const data = feedUrl
+      ? await fetchFromStaticFeed({ url: feedUrl })
+      : await fetchLatestRelease({ slug: process.env.UPDATE_REPO_SLUG || DEFAULT_REPO_SLUG });
+    releaseCache = { at: Date.now(), data: data || null, error: data ? null : 'No published release found yet', checking: false, via: feedUrl ? 'feed' : 'github' };
+  } catch (e) {
+    releaseCache = { at: Date.now(), data: null, error: String(e.message || e).slice(0, 200), checking: false, via: null };
+  }
+}
+
 app.get('/api/version', (req, res) => {
   const current = readAppVersion();
-  const latest = readLatestRelease();
-  const updateAvailable = !!(latest && latest.version && isNewerVersion(current, latest.version));
+  const stale = Date.now() - releaseCache.at > RELEASE_TTL_MS;
+  if (req.query.refresh === '1' || stale) refreshReleaseCache();
+  const live = releaseCache.data;
+  const bundled = live ? null : readLatestRelease();
+  const best = live || bundled;
+  const updateAvailable = !!(best && best.version && isNewerVersion(current, best.version));
   res.json({
     ok: true,
     current,
-    latest: latest ? latest.version : current,
+    latest: best && best.version ? best.version : current,
     updateAvailable,
-    notes: updateAvailable ? latest.notes : '',
-    url: updateAvailable ? latest.url : '',
-    checkedAt: new Date().toISOString(),
+    notes: updateAvailable ? (best.notes || '') : '',
+    url: updateAvailable ? (best.url || '') : '',
+    source: live ? (releaseCache.via === 'feed' ? 'feed' : 'github') : (bundled ? 'bundled' : 'none'),
+    checkedAt: releaseCache.at ? new Date(releaseCache.at).toISOString() : null,
+    checking: releaseCache.checking,
+    error: releaseCache.error,
+    repo: process.env.UPDATE_REPO_SLUG || DEFAULT_REPO_SLUG,
   });
 });
 
-const { startScheduler, postNow } = require('./scheduler.cjs');
+const { startScheduler, postNow, isPosting, isKeepingAwake } = require('./scheduler.cjs');
 const { startMonitor, getMonitorSnapshot, recordEvent } = require('./monitor.cjs');
 
 const { DEFAULT_SETTINGS, AI_MODELS, DAY_KEYS, mergeSettings, validatePattern, validateWeeklyPattern, planSchedule, capacityInRange, slotsForDay, formatInZone, zonedDayParts, nextFreeStart } = require('./scheduling.cjs');
@@ -270,6 +329,32 @@ const { notifyChannels } = require('./notify.cjs');
 const { resolveFileExistence, classifyQueueHealth } = require('./queueHealth.cjs');
 const { planAdmission } = require('./importWindow.cjs');
 const { deleteQueuedVideo, clearPostedVideos } = require('./queueCleanup.cjs');
+
+// Hidden helper that warns the user if Windows tries to close the session while a
+// video is uploading. It cannot override Windows; it informs and offers to wait.
+let powerWatcher = null;
+function startPowerWatcher() {
+  if (process.platform !== 'win32') return;
+  if (String(process.env.FBPOSTER_POWER_WATCHER || '').toLowerCase() === '0') return;
+  const script = path.join(__dirname, 'installer', 'launcher', 'Watch-PowerState.ps1');
+  if (!fs.existsSync(script)) return;
+  try {
+    powerWatcher = require('child_process').spawn('powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', script],
+      { stdio: 'ignore', windowsHide: true, env: { ...process.env, PORT: String(PORT) } });
+    powerWatcher.on('exit', () => { powerWatcher = null; });
+    powerWatcher.on('error', () => { powerWatcher = null; });
+    logInfo('[POWER] shutdown watcher started');
+  } catch (e) {
+    logWarn('[POWER] shutdown watcher could not start', { error: e.message });
+  }
+}
+
+function stopPowerWatcher() {
+  if (!powerWatcher) return;
+  try { powerWatcher.kill(); } catch { /* already gone */ }
+  powerWatcher = null;
+}
 
 // Per-page settings resolver (each page keeps its own schedule/pattern).
 async function getSettings(pageId) {
@@ -1652,11 +1737,13 @@ init().then(() => {
     console.log('[FB-POSTER] Starting scheduler...');
     startScheduler();
     console.log('[FB-POSTER] Scheduler started OK');
+    reportMissedWhileOffline();
     console.log('[FB-POSTER] Starting monitor...');
     startMonitor();
     console.log('[FB-POSTER] Monitor started OK');
     startFolderSync();
     console.log('[FB-POSTER] Folder auto-sync started OK');
+    startPowerWatcher();
   });
   httpServer.timeout = 30000;
   httpServer.keepAliveTimeout = 65000;
@@ -1694,6 +1781,29 @@ init().then(() => {
   const fatalConfig = ['ECONNREFUSED', 'ETIMEDOUT', '28P01', '28000', '3D000', '42501'].includes(e.code);
   process.exit(fatalConfig ? 2 : 1);
 });
+
+// The scheduler posts overdue rows oldest-first, so nothing is lost when the PC was
+// off — but the user needs to be told what happened, or it looks like the app
+// silently ignored their schedule.
+async function reportMissedWhileOffline() {
+  try {
+    const { rows } = await pool.query(
+      `select count(*)::int as n, min(scheduled_for) as earliest
+         from queue where status = 'queued' and scheduled_for <= now()`
+    );
+    const n = rows[0].n;
+    if (!n) return;
+    const earliest = rows[0].earliest ? new Date(rows[0].earliest).toLocaleString() : 'an earlier time';
+    logInfo(`[STARTUP] ${n} video(s) were due while the app was not running`, { n, earliest: rows[0].earliest });
+    recordEvent({
+      kind: 'recovery', severity: 'warn',
+      title: `Caught up ${n} missed post${n === 1 ? '' : 's'}`,
+      message: `These were scheduled from ${earliest}. They will post one at a time, oldest first, inside your daily limits.`,
+      detail: { missed: n, earliest: rows[0].earliest },
+    }).catch(() => {});
+    notifyChannels('Easy FB Poster', `FB Poster caught up after being offline: ${n} video(s) were due since ${earliest}. Posting them oldest-first, one at a time.`);
+  } catch (e) { logError('[STARTUP] missed-post report failed', { error: e.message }); }
+}
 
 // Every 5 minutes, scan each page that has a linked sync_folder and import any
 // new content automatically (dedup + posted_log keep it idempotent).

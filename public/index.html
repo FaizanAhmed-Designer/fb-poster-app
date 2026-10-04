@@ -54,6 +54,11 @@
           <li>Done — all your data is exactly as you left it.</li>
         </ol>
         <p class="sub" style="font-size:12px;">💡 Database migrations run automatically on startup; older data is preserved and upgraded in place.</p>
+        <p id="updateStatus" class="sub" style="font-size:12px;margin-top:10px;"></p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
+          <button id="updateCheckNow" class="ghost"><span class="spinner"></span><span class="btn-text">Check now</span></button>
+          <a id="updateDownload" class="primary" href="#" target="_blank" rel="noopener noreferrer" hidden>⬇ Download the new setup.exe</a>
+        </div>
       </div>
     </div>
   </div>
@@ -268,6 +273,7 @@
             <button id="setupStart" class="ghost" title="Saves your times, checks the token can still post, then puts every queued video on those times."><span class="spinner"></span><span class="btn-text">Start auto-pilot</span></button>
           </div>
           <p class="setup-note" id="setupNote"></p>
+          <p class="setup-note" id="powerStrip" aria-live="polite"></p>
         </section>
 
         <section class="card" id="settingsCard">

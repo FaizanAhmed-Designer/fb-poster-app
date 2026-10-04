@@ -806,6 +806,7 @@ function renderSetupGuide() {
     const text = start.querySelector('.btn-text');
     if (text) text.textContent = steps[4].done ? 'Re-apply my times' : 'Start auto-pilot';
   }
+  refreshPowerStrip();
 }
 
 function goToSetupStep(i) {
@@ -853,6 +854,31 @@ $('setupStart')?.addEventListener('click', async () => {
   }
   setLoading(btn, false);
 });
+
+// The one thing auto-pilot needs from the user: the machine has to be awake when a
+// post is due. Say so plainly, and say it before the deadline rather than after.
+async function refreshPowerStrip() {
+  const el = $('powerStrip');
+  if (!el) return;
+  try {
+    const p = await api('/api/power');
+    if (p.posting) {
+      el.innerHTML = '🔒 <b>Uploading right now</b> — the app is telling Windows to stay awake. Screen off is fine; do not put the PC to sleep or shut it down.';
+    } else if (p.nextDue) {
+      const when = new Date(p.nextDue.scheduledFor);
+      const soon = p.nextDue.minutesAway <= 10;
+      el.innerHTML = `⏰ Next video <b>${esc(p.nextDue.fileName)}</b> posts at <b>${when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</b> (${p.nextDue.minutesAway} min). ${soon ? 'Keep the PC awake — do not let it sleep.' : 'The app keeps the PC awake while it uploads.'}`;
+    } else if (p.overdue > 0) {
+      el.innerHTML = `▶ ${p.overdue} video(s) are due and will post one at a time, oldest first.`;
+    } else {
+      el.innerHTML = '💤 Nothing scheduled right now. Normal sleep is fine.';
+    }
+  } catch {
+    el.textContent = '';
+  }
+}
+
+setInterval(refreshPowerStrip, 30000);
 
 async function verifyPageToken() {
   if (!state.currentPageId) return;
@@ -1962,6 +1988,30 @@ async function checkForUpdates() {
   } catch {}
 }
 
+function renderUpdateStatus(v) {
+  const status = $('updateStatus');
+  const link = $('updateLink') || $('updateDownload');
+  if (!status) return;
+  const when = v.checkedAt ? new Date(v.checkedAt).toLocaleString() : 'never';
+  if (v.source === 'none' && v.error) {
+    status.textContent = `Checked ${when} — could not reach the update feed (${v.error}). Your app still works; this only means we cannot tell if a newer version exists.`;
+  } else if (v.source === 'bundled') {
+    status.textContent = `Newest version known to this build: v${v.latest}. Checked live ${when}${v.error ? ` — live check failed (${v.error})` : ''}.`;
+  } else {
+    status.textContent = `Live check ${when} (${v.source === 'feed' ? 'release feed' : 'GitHub Releases'}): newest is v${v.latest}, you are on v${v.current}.`;
+  }
+  if (link) {
+    if (v.updateAvailable && v.url) {
+      link.href = v.url;
+      link.textContent = `⬇ Download v${v.latest}`;
+      link.hidden = false;
+    } else {
+      link.hidden = true;
+      link.removeAttribute('href');
+    }
+  }
+}
+
 function bindUpdateUI() {
   const bannerBtn = $('updateBannerBtn');
   const bannerClose = $('updateBannerClose');
@@ -1973,8 +2023,33 @@ function bindUpdateUI() {
         const v = await api('/api/version');
         const notes = $('updateModalNotes');
         if (notes) notes.textContent = v.notes ? `What's new in v${v.latest}: ${v.notes}` : '';
+        renderUpdateStatus(v);
       } catch {}
       modal.classList.add('open');
+    };
+  }
+  const checkNow = $('updateCheckNow');
+  if (checkNow) {
+    checkNow.onclick = async () => {
+      setLoading(checkNow, true);
+      try {
+        // Ask the server to re-hit the feed, then wait for it: the first response
+        // still shows the previous answer, so poll briefly rather than lie.
+        await api('/api/version?refresh=1');
+        let v = null;
+        for (let i = 0; i < 8; i++) {
+          await new Promise(r => setTimeout(r, 700));
+          v = await api('/api/version');
+          if (!v.checking) break;
+        }
+        if (v) {
+          renderUpdateStatus(v);
+          const notes = $('updateModalNotes');
+          if (notes && v.notes) notes.textContent = `What's new in v${v.latest}: ${v.notes}`;
+          showToast(v.updateAvailable ? `Update available: v${v.latest}` : `You are on the newest version (v${v.current})`, v.updateAvailable ? 'success' : 'info');
+        }
+      } catch (e) { showToast(e.message, 'error'); }
+      setLoading(checkNow, false);
     };
   }
   if (bannerClose) {

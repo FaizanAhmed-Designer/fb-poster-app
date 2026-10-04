@@ -5,6 +5,15 @@ const { notifyChannels } = require('./notify.cjs');
 const { getUsage24h, getUsage1h, getLastPostAt, antiBurstWaitMs, ANTI_BURST_MIN_MS, postDecision } = require('./limits.cjs');
 const { planSchedule, nextFreeStart } = require('./scheduling.cjs');
 const { recordFailure } = require('./postOutcome.cjs');
+const { createKeepAwake } = require('./powerKeepAwake.cjs');
+
+// Windows would happily sleep through a 2GB upload. Hold the machine awake only
+// while a post is actually in flight, and release the moment it is not.
+const keepAwake = createKeepAwake({
+  onExit: (fn) => { try { process.on('exit', fn); } catch {} },
+  log: (m) => logWarn(`[SCHED] ${m}`),
+});
+function isKeepingAwake() { return keepAwake.isActive(); }
 const { validateVideo } = require('./validateVideo.cjs');
 const { createSingleFlight } = require('./singleflight.cjs');
 const { getUploadStatus, getVideoPermalink } = require('./fb.cjs');
@@ -120,6 +129,7 @@ function isPosting() { return postGate.isBusy(); }
 
 async function processRow(row, opts = {}) {
   return postGate.run(async () => {
+    keepAwake.acquire(`posting ${row.file_name}`);
     try {
       return await doProcessRow(row, opts);
     } catch (err) {
@@ -130,6 +140,8 @@ async function processRow(row, opts = {}) {
         );
       } catch (e2) { logError('[SCHED] failed to revert stuck row', { error: e2.message, rowId: row.id }); }
       throw err;
+    } finally {
+      keepAwake.release();
     }
   });
 }
@@ -473,4 +485,4 @@ async function postNow(rowId) {
   if (!took) throw new Error('Row is already being processed');
 }
 
-module.exports = { startScheduler, stopScheduler, runDue, postNow, processRow, isPosting };
+module.exports = { startScheduler, stopScheduler, runDue, postNow, processRow, isPosting, isKeepingAwake };
