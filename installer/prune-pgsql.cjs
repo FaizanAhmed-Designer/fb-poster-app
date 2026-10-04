@@ -4,7 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const DROP_DIRS = new Set(['doc', 'docs', 'include', 'symbols', 'pgadmin', 'pgadmin4', 'pgadmin 4', 'stackbuilder', 'installer']);
+const DROP_DIRS = new Set(['doc', 'docs', 'include', 'symbols', 'pgadmin', 'pgadmin4', 'pgadmin 4', 'stackbuilder', 'installer', 'data', 'pgdata', 'base']);
 const DROP_EXT = new Set(['.pdb', '.lib', '.exp', '.map']);
 const REQUIRED_BIN = ['initdb.exe', 'postgres.exe', 'pg_ctl.exe', 'pg_dump.exe', 'psql.exe'];
 
@@ -37,6 +37,10 @@ function main() {
       console.error(`[prune] source is missing bin/${b}: ${src}`);
       process.exit(1);
     }
+  }
+  if (fs.existsSync(path.join(src, 'PG_VERSION')) || fs.existsSync(path.join(src, 'base'))) {
+    console.error('[prune] ERROR: source looks like a live data directory (has PG_VERSION/base), not a PostgreSQL program tree — refusing to copy it.');
+    process.exit(1);
   }
   fs.rmSync(dest, { recursive: true, force: true });
   fs.mkdirSync(dest, { recursive: true });

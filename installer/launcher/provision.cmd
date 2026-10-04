@@ -43,7 +43,7 @@ if exist "%DATA_DIR%\.env" (
   )
   echo [PROVISION] Already provisioned. Ensuring PostgreSQL is running...
   call "%~dp0ensure-pg.cmd"
-  exit /b 0
+  exit /b !errorlevel!
 )
 
 if exist "%PGDATA%\PG_VERSION" (
@@ -99,6 +99,7 @@ echo [PROVISION] Wrote "%DATA_DIR%\.env".
 
 REM --- 5) Start the cluster (the app's ensureDatabase() then creates fb_poster + migrates) ---
 call "%~dp0ensure-pg.cmd"
+if errorlevel 1 ( echo [PROVISION] ERROR: PostgreSQL did not start. See "%LOGBIN%\pg.log". & exit /b 1 )
 echo [PROVISION] Done.
 endlocal
 exit /b 0

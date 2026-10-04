@@ -18,6 +18,7 @@ if errorlevel 1 (
 
 set "TASK=FBPoster247"
 set "LAUNCHER=%~dp0Start-FBPoster.cmd"
+set "HIDDEN=%~dp0start-hidden.vbs"
 if not exist "%LAUNCHER%" (
   echo [24/7] ERROR: cannot find "%LAUNCHER%".
   pause & exit /b 1
@@ -34,14 +35,14 @@ if errorlevel 2 goto logon
 :startup
 echo.
 echo [24/7] Creating an at-startup task. Windows will prompt for your password.
-schtasks /Create /TN "%TASK%" /TR "\"%LAUNCHER%\"" /SC ONSTART /RU "%USERDOMAIN%\%USERNAME%" /RP * /RL HIGHEST /F
+schtasks /Create /TN "%TASK%" /TR "wscript.exe \"%HIDDEN%\"" /SC ONSTART /RU "%USERDOMAIN%\%USERNAME%" /RP * /RL HIGHEST /F
 if errorlevel 1 ( echo [24/7] Failed to create the task. & pause & exit /b 1 )
 goto done
 
 :logon
 echo.
 echo [24/7] Creating an at-logon task (no password stored).
-schtasks /Create /TN "%TASK%" /TR "\"%LAUNCHER%\"" /SC ONLOGON /RU "%USERDOMAIN%\%USERNAME%" /NP /RL HIGHEST /F
+schtasks /Create /TN "%TASK%" /TR "wscript.exe \"%HIDDEN%\"" /SC ONLOGON /RU "%USERDOMAIN%\%USERNAME%" /NP /RL HIGHEST /F
 if errorlevel 1 ( echo [24/7] Failed to create the task. & pause & exit /b 1 )
 
 :done

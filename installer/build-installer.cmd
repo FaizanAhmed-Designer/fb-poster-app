@@ -34,6 +34,7 @@ REM --- 0) Sanity + disk space ---
 where node >nul 2>&1 || ( echo [build] ERROR: node not on PATH & exit /b 1 )
 if not exist "%PGHOME%\bin\initdb.exe" ( echo [build] ERROR: PGHOME invalid: %PGHOME% & exit /b 1 )
 if not exist "%REPO%\tools\bin\ffprobe.exe" ( echo [build] ERROR: ffprobe not found & exit /b 1 )
+where git >nul 2>&1 || ( echo [build] ERROR: git not on PATH - needed to enumerate app modules & exit /b 1 )
 
 REM --- 1) Read app version from package.json ---
 for /f "delims=" %%v in ('node -p "require('%REPO:\=/%/package.json').version"') do set "APPVER=%%v"
@@ -70,6 +71,7 @@ if errorlevel 1 (
   call :verify_pg "%APP%\runtime\pgsql"
   if errorlevel 1 ( echo [build] ERROR: even the full tree failed verification & exit /b 1 )
 )
+if exist "%APP%\runtime\pgsql\PG_VERSION" ( echo [build] ERROR: staged pgsql contains a live cluster PG_VERSION - refusing to ship & exit /b 1 )
 
 REM --- 5) Stage ffprobe ---
 copy /y "%REPO%\tools\bin\ffprobe.exe" "%APP%\runtime\ffprobe\ffprobe.exe" >nul
@@ -101,6 +103,9 @@ if exist "%REPO%\tools\toast.ps1" copy /y "%REPO%\tools\toast.ps1" "%APP%\tools\
 REM Launchers
 xcopy "%HERE%\launcher" "%APP%\launcher\" /e /i /q /y >nul
 node "%HERE%\crlf.cjs" "%APP%\launcher"
+if not exist "%APP%\server.cjs" ( echo [build] ERROR: server.cjs was not staged - git missing or no tracked .cjs - aborting & exit /b 1 )
+if exist "%APP%\.env" ( echo [build] ERROR: refusing to ship a .env into the installer & exit /b 1 )
+if exist "%APP%\license-server" ( echo [build] ERROR: refusing to ship license-server into the installer & exit /b 1 )
 REM EXCLUDED on purpose: license-server\, test\, _archive\, node_modules (dev),
 REM   .env, backups\, uploads\, logs\, *.log, any pgdata, all dev *.cmd/*.bat/*.vbs.
 

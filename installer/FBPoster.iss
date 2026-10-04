@@ -19,6 +19,7 @@ AppPublisher=FB Poster
 DefaultDirName={autopf}\FBPoster
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+DisableDirPage=yes
 OutputDir=dist
 OutputBaseFilename=FBPoster-Setup-{#AppVersion}
 Compression=lzma2/max
@@ -60,7 +61,32 @@ Filename: "{app}\launcher\Start-FBPoster.cmd"; Description: "Launch FB Poster"; 
 Type: filesandordirs; Name: "{app}"
 Type: files; Name: "{autostartup}\FB-Poster.lnk"
 
+[UninstallRun]
+; Remove the optional 24/7 scheduled task so it doesn't keep firing against a deleted path.
+Filename: "schtasks.exe"; Parameters: "/Delete /TN FBPoster247 /F"; Flags: runhidden; RunOnceId: "DelFBPoster247"
+
 [Code]
+// Resolve the data root the same way the launchers do (honors FBPOSTER_DATA_DIR).
+function DataRoot: String;
+begin
+  Result := GetEnv('FBPOSTER_DATA_DIR');
+  if Result = '' then Result := ExpandConstant('{localappdata}\{#DataDirName}');
+end;
+
+// After install, if provisioning never produced the data-dir .env, tell the user
+// plainly instead of silently claiming success (Inno [Run] ignores provision.cmd's
+// exit code, so this is the surfacing step).
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssDone then
+  begin
+    if not FileExists(DataRoot + '\.env') then
+      MsgBox('FB Poster was installed, but its private database was not set up.' + #13#10#13#10 +
+             'Open "FB Poster" from the Start Menu to see the error, or check:' + #13#10 +
+             DataRoot + '\logs', mbError, MB_OK);
+  end;
+end;
+
 // Ask before deleting user data. Default = KEEP. Data lives in
 // %LOCALAPPDATA%\FBPoster, outside {app}, so a normal uninstall never touches it.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -69,7 +95,7 @@ var
 begin
   if CurUninstallStep = usPostUninstall then
   begin
-    DataDir := ExpandConstant('{localappdata}\{#DataDirName}');
+    DataDir := DataRoot;
     if DirExists(DataDir) then
     begin
       if MsgBox('Delete your FB Poster data too?' #13#10#13#10 +
