@@ -34,6 +34,7 @@ async function gracefulShutdown(signal) {
     const force = setTimeout(() => process.exit(0), 5000); force.unref();
     stopScheduler();
     stopPowerWatcher();
+    hashCache.flush();
     stopMonitor();
     if (httpServer) {
       if (httpServer.closeIdleConnections) httpServer.closeIdleConnections();
@@ -98,6 +99,25 @@ function hashFile(fp) {
     s.on('end', () => resolve(h.digest('hex')));
     s.on('error', reject);
   });
+}
+
+// Folder sync used to read every video in the folder from disk on every pass to
+// hash it - minutes of I/O for a few hundred clips, which is the "the app lags on
+// a big folder" complaint. Hashes are now cached against (size, mtime) plus a
+// first-block digest, so a file is fully read once, and a rename in the rolling
+// window does not cost a re-read. Set FBPOSTER_HASH_CACHE=0 to turn it off.
+const { createHashCache } = require('./hashCache.cjs');
+const hashCache = createHashCache({
+  file: process.env.HASH_CACHE_FILE || path.join(process.env.FBPOSTER_DATA_DIR || __dirname, 'hash-cache.json'),
+  hashFull: hashFile,
+  enabled: String(process.env.FBPOSTER_HASH_CACHE || '').toLowerCase() !== '0',
+  log: (m) => logWarn(`[HASH] ${m}`),
+});
+
+// Returns the digest the queue stores in file_hash.
+async function contentHash(fp, stat) {
+  const { hash } = await hashCache.get(fp, stat);
+  return hash;
 }
 
 app.get('/privacy', (req, res) => res.sendFile(path.join(__dirname, 'privacy-policy.html')));
@@ -693,7 +713,7 @@ app.post('/api/folder/verify', async (req, res) => {
       let previouslyDeleted = false;
       const renamedTo = `video-${i + 1}.mp4`;
       try {
-        const hash = await hashFile(fp);
+        const hash = await contentHash(fp, fs.statSync(fp));
         if (existingHashes.has(hash)) dupOf = existingHashes.get(hash);
         // importFolder tests these in order and skips the file on the first hit,
         // so the preview must apply the same precedence to stay truthful.
@@ -770,8 +790,11 @@ let importChain = Promise.resolve();
 function importFolder(folder, pageId, page) {
   const run = () => runImportFolder(folder, pageId, page);
   const next = importChain.then(run, run);
-  importChain = next.then(() => {}, () => {});
-  return next;
+  // Persist whatever this pass learned about file contents, whether or not it
+  // finished: the whole point is that the next pass does not re-read them.
+  const withFlush = next.then((r) => { hashCache.flush(); return r; }, (e) => { hashCache.flush(); throw e; });
+  importChain = withFlush.then(() => {}, () => {});
+  return withFlush;
 }
 
 async function runImportFolder(folder, pageId, page) {
@@ -867,7 +890,7 @@ async function runImportFolder(folder, pageId, page) {
     try {
       stat = fs.statSync(fp);
       if (stat.size > MAX_FOLDER_VIDEO_BYTES) { tooBig.push(name); continue; }
-      hash = await hashFile(fp);
+      hash = await contentHash(fp, stat);
     } catch (e) { readErrors++; logWarn('importFolder: could not read file', { error: (e && e.message) || String(e) }); continue; }
     if (postedHashes.has(hash)) { alreadyPosted.push(`${old} → ${name}`); continue; }
     if (deletedHashes.has(hash)) { previouslyDeleted.push(`${old} → ${name}`); continue; }

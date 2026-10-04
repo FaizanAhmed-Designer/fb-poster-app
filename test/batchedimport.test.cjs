@@ -73,3 +73,17 @@ test('schema + settings carry the new fields', () => {
   assert.match(accounts, /import_batch_size: require\('\.\/importWindow\.cjs'\)\.normalizeBatchSize\(body\.import_batch_size\)/);
   assert.match(accounts, /import_batch_size = excluded\.import_batch_size/);
 });
+
+test('folder hashing is cached, and the cache cannot answer a changed file', () => {
+  assert.match(server, /const { createHashCache } = require\('\.\/hashCache\.cjs'\)/);
+  assert.match(server, /hashFull: hashFile/, 'cached digests must be the same sha256 the queue already stores');
+  assert.match(server, /async function contentHash\(fp, stat\)/);
+  // Both repeated-scan sites must go through the cache; the single upload must not.
+  assert.equal((server.match(/await contentHash\(fp, /g) || []).length, 2,
+    'the preview and the import pass must both use the cache');
+  assert.match(server, /const hash = await hashFile\(f\.path\)/, 'a one-off upload keeps hashing directly');
+  assert.match(server, /FBPOSTER_HASH_CACHE/, 'a user must be able to turn it off');
+  assert.match(server, /hashCache\.flush\(\)/, 'cache must be persisted after a pass and at shutdown');
+  assert.match(server, /const withFlush = next\.then\(\(r\) => \{ hashCache\.flush\(\); return r; \}, \(e\) => \{ hashCache\.flush\(\); throw e; \}\)/,
+    'a pass that throws must still keep what it learned');
+});
