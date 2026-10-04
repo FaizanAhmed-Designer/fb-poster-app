@@ -50,9 +50,34 @@ async function recordMonitorEvent({ kind, severity = 'info', title, message = ''
   }
 }
 
+// Logs are appended one call at a time with no handle held open, so rotating is
+// just a rename: the very next write recreates app.log. Generation 1 is the most
+// recent, and anything past `generations` is dropped.
+function rotateLog(maxBytes, generations = 3) {
+  const { shouldRotateLog, rotatedName } = require('./retention.cjs');
+  try {
+    const size = fs.statSync(LOG_FILE).size;
+    if (!shouldRotateLog(size, maxBytes)) return { rotated: false, size };
+    for (let g = generations; g >= 1; g--) {
+      const from = g === 1 ? LOG_FILE : rotatedName(LOG_FILE, g - 1);
+      const to = rotatedName(LOG_FILE, g);
+      if (!fs.existsSync(from)) continue;
+      if (g === generations && fs.existsSync(to)) fs.rmSync(to, { force: true });
+      fs.renameSync(from, to);
+    }
+    return { rotated: true, size };
+  } catch (e) {
+    if (e.code !== 'ENOENT') console.error('[LOGGER] rotation failed', e.message);
+    return { rotated: false, error: e.message };
+  }
+}
+
 module.exports = {
   logInfo,
   logWarn,
   logError,
   recordMonitorEvent,
+  rotateLog,
+  LOG_FILE,
+  LOG_DIR,
 };

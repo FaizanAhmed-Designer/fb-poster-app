@@ -1786,6 +1786,7 @@ init().then(async () => {
     console.log('[FB-POSTER] Monitor started OK');
     startFolderSync();
     console.log('[FB-POSTER] Folder auto-sync started OK');
+    startRetention();
     startPowerWatcher();
   });
   httpServer.timeout = 30000;
@@ -1846,6 +1847,64 @@ async function reportMissedWhileOffline() {
     }).catch(() => {});
     notifyChannels('Easy FB Poster', `FB Poster caught up after being offline: ${n} video(s) were due since ${earliest}. Posting them oldest-first, one at a time.`);
   } catch (e) { logError('[STARTUP] missed-post report failed', { error: e.message }); }
+}
+
+// Daily housekeeping. Nothing here is urgent, which is why it runs on its own
+// schedule rather than on every tick: monitor_events and webhook_log grow without
+// bound, app.log grows with it, and every auto-backup leaves a .sql behind forever.
+const retention = require('./retention.cjs');
+const { rotateLog } = require('./logger.cjs');
+let retentionTimer = null;
+
+async function runRetention() {
+  const limits = retention.normalizeLimits({
+    retentionDays: process.env.RETENTION_DAYS,
+    keepBackups: process.env.KEEP_BACKUPS,
+    logMaxBytes: process.env.LOG_MAX_BYTES,
+  });
+  const now = Date.now();
+  let pruned = 0;
+
+  for (const q of retention.retentionSql(now, limits.retentionDays)) {
+    try {
+      const r = await pool.query(q.text, q.values);
+      pruned += r.rowCount || 0;
+    } catch (e) {
+      // A missing table (an older database) is not a reason to skip the rest.
+      logWarn('[RETENTION] prune failed', { error: e.message, query: q.text.slice(0, 40) });
+    }
+  }
+
+  let backupsDeleted = 0;
+  try {
+    const files = fs.readdirSync(BACKUP_ROOT)
+      .filter((n) => retention.BACKUP_NAME.test(n))
+      .map((n) => {
+        try { const st = fs.statSync(path.join(BACKUP_ROOT, n)); return { name: n, mtimeMs: st.mtimeMs, size: st.size }; } catch { return null; }
+      })
+      .filter(Boolean);
+    for (const name of retention.selectBackupsToDelete(files, { now, keep: limits.keepBackups, retentionDays: limits.retentionDays })) {
+      try { fs.unlinkSync(path.join(BACKUP_ROOT, name)); backupsDeleted++; }
+      catch (e) { logWarn('[RETENTION] backup delete failed', { file: name, error: e.message }); }
+    }
+  } catch (e) {
+    if (e.code !== 'ENOENT') logWarn('[RETENTION] backup dir unreadable', { error: e.message });
+  }
+
+  const log = rotateLog(limits.logMaxBytes);
+  if (pruned || backupsDeleted || log.rotated) {
+    logInfo('[RETENTION] housekeeping done', { pruned, backupsDeleted, logRotated: !!log.rotated, retentionDays: limits.retentionDays, keepBackups: limits.keepBackups });
+  }
+  return { pruned, backupsDeleted, logRotated: !!log.rotated, limits };
+}
+
+function startRetention() {
+  if (retentionTimer) return;
+  // Shortly after boot, then daily. The first pass is deliberately not immediate:
+  // a crash-looping app should not spend its few alive seconds deleting history.
+  setTimeout(() => { runRetention().catch(e => logWarn('[RETENTION] pass failed', { error: e.message })); }, 60_000).unref();
+  retentionTimer = setInterval(() => { runRetention().catch(e => logWarn('[RETENTION] pass failed', { error: e.message })); }, 24 * 60 * 60_000);
+  retentionTimer.unref();
 }
 
 // Every 5 minutes, scan each page that has a linked sync_folder and import any
