@@ -35,3 +35,20 @@ test('server.cjs loads the data-dir .env via DOTENV_CONFIG_PATH', () => {
   assert.match(s, /require\('dotenv'\)\.config\(\{\s*path:\s*process\.env\.DOTENV_CONFIG_PATH[^)]*\}\)/,
     "server.cjs must pass DOTENV_CONFIG_PATH to dotenv.config({path}) — dotenv 17's plain config() ignores the env var");
 });
+
+test('queue content uniqueness is per page, so one clip can post to two pages', () => {
+  const ldb = fs.readFileSync(path.join(ROOT, 'localdb.cjs'), 'utf8');
+  // The original CREATE TABLE still declares global uniqueness, and migration v3
+  // replaces it. Pinning both halves, because reading only the create statement
+  // wrongly suggests one clip can only ever be queued once.
+  assert.match(ldb, /alter table queue drop constraint if exists queue_user_id_file_hash_key/);
+  assert.match(ldb, /create unique index if not exists queue_page_hash_idx on queue \(user_id, page_id, file_hash\)/);
+  // Every dedup lookup must therefore carry a page_id, or it can match another
+  // page's row and silently skip or relink the wrong video.
+  const serverSrc = fs.readFileSync(path.join(ROOT, 'server.cjs'), 'utf8');
+  const hashLookups = serverSrc.split('\n').filter(l => /file_hash = \$\d/.test(l));
+  assert.ok(hashLookups.length >= 1, 'expected page-scoped hash lookups to exist');
+  for (const l of hashLookups) {
+    assert.match(l, /page_id = \$\d/, `hash lookup is missing its page scope: ${l.trim()}`);
+  }
+});
