@@ -409,3 +409,87 @@ test('the build stamps integrity only after ISCC has produced the exe', () => {
   assert.ok(publish > compile, 'hashing the publish feed has to come after the compile');
   assert.match(read('installer/build-installer.cmd'), /upload this with the release/i, 'the build must say what to do with the feed');
 });
+
+// --- Task 7: ffmpeg is fetched, verified and staged by the build; never committed ---
+
+test('the build fetches and verifies ffmpeg instead of committing it', () => {
+  const build = read('installer/build-installer.cmd');
+  const fetch = read('installer/fetch-ffmpeg.cmd');
+  assert.match(build, /call "?%HERE%\\fetch-ffmpeg\.cmd"?/, 'the build must invoke the fetcher');
+  assert.match(build, /ffmpeg could not be fetched or verified/, 'and must refuse to build without it');
+  assert.match(fetch, /gyan\.dev\/ffmpeg\/builds\/ffmpeg-release-essentials\.zip/);
+  assert.match(fetch, /certutil -hashfile/, 'the archive and the binary are both hashed, not trusted');
+  assert.match(fetch, /ffmpeg-win64\.sha256/i, 'the extracted binary digest is written down');
+  assert.match(fetch, /if exist "%BIN%\\ffmpeg\.exe"/, 'a machine that already has it is not re-downloaded');
+  assert.match(fetch, /LSS 10000000/, 'an undersized executable stops the build');
+  assert.match(fetch, /ffmpeg\.exe" -version/, 'and the binary has to actually run');
+  assert.ok(read('.gitignore').includes('tools/bin/'), 'the binary itself stays out of git');
+  assert.match(build, /copy \/y "%REPO%\\tools\\bin\\ffmpeg\.exe" "%APP%\\tools\\bin\\ffmpeg\.exe"/, 'ffmpeg is staged into the payload');
+});
+
+test('the fetcher cannot let a truncated archive through', () => {
+  // A previous download on this machine was cut in half and still reported success, because
+  // a pipeline's exit status was read instead of curl's. That failure mode is what this
+  // test exists to keep impossible: the byte count is checked, the archive is hashed, and
+  // the central directory has to parse before anything is extracted from it.
+  const fetch = read('installer/fetch-ffmpeg.cmd');
+  assert.match(fetch, /curl -L --fail/, 'the download fails on an HTTP error rather than writing one');
+  assert.match(fetch, /-o "%ZIP%" -w "%%\{size_download\} %%\{num_retries\}"/, "curl's own received byte count, and whether it retried, are captured");
+  assert.match(fetch, /set "DLRC=!errorlevel!"/, 'curl is the whole command, so its exit code is curl\'s');
+  assert.match(fetch, /if not "!DLRC!"=="0"/, 'and a non-zero curl stops the build, not a warning');
+  assert.match(fetch, /Content-Length/, 'the size the server declares is asked for');
+  assert.match(fetch, /the server says/, 'a short archive is named as a short archive');
+  assert.match(fetch, /ffmpeg-release-essentials\.zip\.sha256/, "the publisher's own digest file is fetched");
+  assert.match(fetch, /ARCHIVE_SHA256_PIN/, 'the archive digest is pinned in the repo, not trusted at run time');
+  assert.match(fetch, /if not "!ARCHASH!"=="!ARCHIVE_SHA256_PIN!"/, 'and a mismatch aborts');
+  assert.match(fetch, /ZipFile\]::OpenRead/, 'the central directory has to parse');
+  assert.match(fetch, /central directory/i, 'and say so when it does not');
+  assert.match(fetch, /-eq 'ffmpeg\.exe'/, 'both members come out of this one archive');
+  assert.match(fetch, /-eq 'ffprobe\.exe'/, 'including ffprobe, which is what stops a mixed pair');
+});
+
+test('the fetched pair is verified as one matched build', () => {
+  const fetch = read('installer/fetch-ffmpeg.cmd');
+  assert.match(fetch, /ffprobe-win64\.sha256/i, 'the ffprobe digest is written down too');
+  assert.match(fetch, /FFMPEG_SHA256_PIN/, 'each binary is hashed against a digest pinned from this archive');
+  assert.match(fetch, /FFPROBE_SHA256_PIN/);
+  assert.match(fetch, /if not "!FFMPEGASH!"=="!FFMPEG_SHA256_PIN!"/, 'a binary that is not the pinned one aborts');
+  assert.match(fetch, /if not "!FFPROBEASH!"=="!FFPROBE_SHA256_PIN!"/);
+  assert.match(fetch, /ffprobe\.exe" -version/, 'and ffprobe has to actually run as well');
+  assert.match(fetch, /mixed publishers/, 'the two binaries may not come from two toolchains');
+  assert.match(fetch, /for %%F in \("%BIN%\\ffmpeg\.exe" "%BIN%\\ffprobe\.exe"\) do if %%~zF LSS 10000000/,
+    'both binaries get the same undersized-executable floor');
+  assert.match(fetch, /exit \/b 1/, 'every failure above leaves the script non-zero');
+});
+
+test('the fetch runs before anything is staged, and the payload copy fails loudly', () => {
+  const lines = read('installer/build-installer.cmd').split(/\r?\n/);
+  const fetch = lines.findIndex(l => /call "?%HERE%\\fetch-ffmpeg\.cmd"?/.test(l));
+  const ffrc = lines.findIndex(l => /ffmpeg could not be fetched or verified/.test(l));
+  const stageFfmpeg = lines.findIndex(l => /copy \/y "%REPO%\\tools\\bin\\ffmpeg\.exe" "%APP%\\tools\\bin\\ffmpeg\.exe"/.test(l));
+  const stageFfprobe = lines.findIndex(l => /copy \/y "%REPO%\\tools\\bin\\ffprobe\.exe" "%APP%\\tools\\bin\\ffprobe\.exe"/.test(l));
+  const stagedOk = lines.findIndex(l => /%APP%\\tools\\bin\\ffmpeg\.exe" \( echo/.test(l));
+  const compile = lines.findIndex(l => /FBPoster\.iss/.test(l));
+  assert.ok(fetch >= 0, 'the fetcher is called');
+  assert.ok(ffrc > fetch, 'and its failure aborts the build');
+  assert.ok(stageFfmpeg > fetch && stageFfprobe > fetch, 'both binaries are copied into the staged app after the fetch');
+  assert.ok(stagedOk > stageFfmpeg, 'the staged copies are re-checked before packing');
+  assert.ok(compile > stageFfmpeg, 'and everything happens before ISCC packs the payload');
+  assert.ok(!/if exist "%REPO%\\tools\\bin\\ffmpeg\.exe" copy/.test(lines.join('\n')),
+    'the copy is not guarded by an existence test that would skip silently');
+});
+
+test('SOURCES.md pins where the shipped binaries came from', () => {
+  const s = read('tools/bin/SOURCES.md');
+  assert.match(s, /ffmpeg-release-essentials\.zip/);
+  assert.match(s, /^[0-9a-f]{64}$/m, 'a real sha256, not a stub');
+  const digests = s.match(/^[0-9a-f]{64}$/gm) || [];
+  assert.ok(digests.length >= 3, `archive + ffmpeg.exe + ffprobe.exe digests, saw ${digests.length}`);
+  assert.equal(new Set(digests).size, digests.length, 'no two recorded digests are the same string');
+  assert.match(s, /packages\/ffmpeg-[0-9.]+-essentials_build\.zip/, 'the moving release URL is resolved to the artifact it pointed at');
+  assert.match(s, /external anchor/i, 'says which digest the publisher itself published');
+  assert.match(s, /self-asserted/i, 'and says plainly which ones nothing outside this machine can check');
+  assert.match(s, /ffmpeg version [0-9.]+-essentials_build-www\.gyan\.dev/, 'the version each binary reports is recorded');
+  assert.match(s, /ffprobe version [0-9.]+-essentials_build-www\.gyan\.dev/);
+  assert.ok(!/<[a-z ]+>/.test(s), 'no angle-bracket stubs left in the file');
+});

@@ -7,7 +7,8 @@ REM
 REM  Build-machine prerequisites (dev only, NOT the end user):
 REM    - Node.js on PATH (for prune + npm)
 REM    - A portable PostgreSQL 16 tree at %PGHOME%
-REM    - ffprobe at ..\tools\bin\ffprobe.exe
+REM    - ffmpeg + ffprobe: FETCHED by fetch-ffmpeg.cmd into ..\tools\bin
+REM      (verified against pinned digests, never committed - see SOURCES.md)
 REM    - Inno Setup 6 (auto-detected; else downloaded per-user)
 REM
 REM  Overridable env:
@@ -33,13 +34,23 @@ echo [build] PGHOME:  %PGHOME%
 REM --- 0) Sanity + disk space ---
 where node >nul 2>&1 || ( echo [build] ERROR: node not on PATH & exit /b 1 )
 if not exist "%PGHOME%\bin\initdb.exe" ( echo [build] ERROR: PGHOME invalid: %PGHOME% & exit /b 1 )
-if not exist "%REPO%\tools\bin\ffprobe.exe" ( echo [build] ERROR: ffprobe not found & exit /b 1 )
 where git >nul 2>&1 || ( echo [build] ERROR: git not on PATH - needed to enumerate app modules & exit /b 1 )
+REM ffprobe is NOT checked here any more: a fresh clone has an empty, git-ignored
+REM tools\bin, and refusing to run before the fetcher gets a chance to fill it in
+REM would make the fetcher unreachable. Step 1a fetches and verifies it.
 
 REM --- 1) Read app version from package.json ---
 for /f "delims=" %%v in ('node -p "require('%REPO:\=/%/package.json').version"') do set "APPVER=%%v"
 if not defined APPVER set "APPVER=1.1.0"
 echo [build] Version: %APPVER%
+
+REM --- 1a) Frame decoding needs ffmpeg: fetch and verify it BEFORE staging ---
+REM Never committed, so the build is the only thing that puts it here. If this
+REM fails, frame decoding would silently be absent from the installer, so the
+REM build stops instead.
+call "%HERE%\fetch-ffmpeg.cmd"
+set "FFRC=!errorlevel!"
+if not "!FFRC!"=="0" ( echo [build] ERROR: ffmpeg could not be fetched or verified - refusing to build, exit !FFRC! & exit /b 1 )
 
 REM --- 2) Clean staging ---
 if exist "%BUILD%" rmdir /s /q "%BUILD%"
@@ -97,9 +108,23 @@ xcopy "%REPO%\public" "%APP%\public\" /e /i /q /y >nul
 copy /y "%REPO%\latest.json" "%APP%\latest.json" >nul
 if exist "%REPO%\privacy-policy.html" copy /y "%REPO%\privacy-policy.html" "%APP%\" >nul
 if exist "%REPO%\terms.html" copy /y "%REPO%\terms.html" "%APP%\" >nul
-REM toast.ps1 is required by notify.cjs (tools\toast.ps1). tools\bin is NOT copied.
+REM toast.ps1 is required by notify.cjs (tools\toast.ps1).
 mkdir "%APP%\tools"
 if exist "%REPO%\tools\toast.ps1" copy /y "%REPO%\tools\toast.ps1" "%APP%\tools\toast.ps1" >nul
+REM tools\bin carries the ffmpeg pair that step 1a fetched and verified. It ships INSIDE
+REM the app because frameExtract.cjs looks for the binaries there before it looks on
+REM PATH, and an installed app may not download or install anything on a user's machine.
+REM The copy is deliberately not guarded by "if exist": a missing binary must fail the
+REM build here, not quietly produce an installer without frame decoding.
+if not exist "%APP%\tools\bin" mkdir "%APP%\tools\bin"
+copy /y "%REPO%\tools\bin\ffmpeg.exe" "%APP%\tools\bin\ffmpeg.exe" >nul
+set "CPFF=!errorlevel!"
+copy /y "%REPO%\tools\bin\ffprobe.exe" "%APP%\tools\bin\ffprobe.exe" >nul
+set "CPFP=!errorlevel!"
+if not "!CPFF!"=="0" ( echo [build] ERROR: ffmpeg.exe was verified but never reached the payload & exit /b 1 )
+if not "!CPFP!"=="0" ( echo [build] ERROR: ffprobe.exe was verified but never reached the payload & exit /b 1 )
+if not exist "%APP%\tools\bin\ffmpeg.exe" ( echo [build] ERROR: the staged payload has no ffmpeg.exe - no frame decoding & exit /b 1 )
+if not exist "%APP%\tools\bin\ffprobe.exe" ( echo [build] ERROR: the staged payload has no ffprobe.exe - no duration probing & exit /b 1 )
 REM Launchers
 xcopy "%HERE%\launcher" "%APP%\launcher\" /e /i /q /y >nul
 node "%HERE%\crlf.cjs" "%APP%\launcher"

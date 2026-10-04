@@ -7,7 +7,14 @@ maintainer produces that `setup.exe`.
 - **Node.js** on `PATH` (used by the pruner and `npm install --omit=dev`).
 - A **portable PostgreSQL 16** tree. Set `PGHOME` to its `pgsql` folder
   (default: `D:\01-Coding-Projects\outreachpro-data\postgresql\pgsql`).
-- **ffprobe** at `..\tools\bin\ffprobe.exe`.
+- **ffmpeg + ffprobe** — you do not install these. `installer\fetch-ffmpeg.cmd`
+  downloads the official FFmpeg Windows build into `..\tools\bin` at build time and
+  verifies it (byte count against the server's, SHA-256 against the digest pinned in
+  the repo and the digest the publisher publishes, the zip's central directory, then
+  both binaries' own digests, then both actually running). `tools\bin` is
+  git-ignored, so the binaries are never committed; where they come from and their
+  digests are recorded in `tools\bin\SOURCES.md`. If any check fails the build stops
+  rather than shipping an installer without frame decoding.
 - **Inno Setup 6** — auto-detected; if missing the build tries a per-user
   download. Installing it once from https://jrsoftware.org/isdl.php is the most
   reliable path.
@@ -45,6 +52,13 @@ GitHub Releases works without uploading a feed at all.
 `.env`, `backups\`, `uploads\`, `logs\`, any `pgdata`, and every dev-only
 `*.cmd`/`*.bat`/`*.vbs` in the repo root. Only the bundled launchers under
 `installer\launcher\` ship.
+
+What is deliberately **included** and worth noticing: `tools\bin\ffmpeg.exe` and
+`tools\bin\ffprobe.exe`. Caption grounding decodes frames out of the video, and an
+installed app may not download or install anything, so the pair the build verified is
+copied into `{app}\tools\bin\` — which is exactly where `frameExtract.cjs` looks before
+it looks on `PATH`. The `.sha256` sidecars the fetcher writes stay in the repo's
+git-ignored `tools\bin`; they are not staged.
 
 ## Size
 Staged payload is ~0.5-1.2 GB; the compressed installer is typically
