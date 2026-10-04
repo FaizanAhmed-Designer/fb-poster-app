@@ -40,9 +40,11 @@ pinned in the script. Being honest about the limit of that: the artifact and its
 digest arrive over the same TLS channel from the same host, so the published digest
 anchors *this machine's download* — it rules out a truncated, corrupted, or
 silently-swapped file, which is the failure that actually happened here once. It does
-not independently attest that the build is free of anything else; there is no
-signature file on this host to check (no `.md5`, no per-binary digest, no `.sig`;
-probed 2026-10-05).
+not independently attest that the build is free of anything else, and there is no
+signature to check against: the builds page links only `.sha256` beside each artifact,
+and `…zip.sig`, `…zip.asc`, `…zip.gpg`, `…zip.md5`, `…zip.sha1` and `…zip.sha512` all
+answer 404 (probed 2026-10-05). No per-binary digest is published either, which is why
+the two below are labelled self-asserted.
 
 ---
 
