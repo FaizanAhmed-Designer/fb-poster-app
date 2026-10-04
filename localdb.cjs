@@ -45,8 +45,12 @@ async function autoBackup() {
     ], { env: { ...process.env, PGPASSWORD: PG.password }, stdio: 'pipe', windowsHide: true });
     if (child.status === 0) {
       console.log(`[FB-POSTER] Auto-backup saved: ${path.basename(outFile)}`);
+    } else {
+      console.warn(`[FB-POSTER] Auto-backup FAILED (pg_dump exit ${child.status}): ${String(child.stderr || '').slice(0, 300)}`);
     }
-  } catch {}
+  } catch (e) {
+    console.warn(`[FB-POSTER] Auto-backup ERROR: ${e && e.message}`);
+  }
 }
 
 async function ensureDatabase() {

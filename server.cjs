@@ -22,7 +22,10 @@ async function gracefulShutdown(signal) {
   try {
     stopScheduler();
     stopMonitor();
-    if (httpServer) await new Promise((r) => httpServer.close(r));
+    if (httpServer) {
+      if (httpServer.closeIdleConnections) httpServer.closeIdleConnections();
+      await new Promise((r) => httpServer.close(r));
+    }
     await pool.end();
     logInfo('Shutdown complete');
   } catch (e) {
@@ -692,7 +695,7 @@ async function importFolder(folder, pageId, page) {
       stat = fs.statSync(fp);
       if (stat.size > MAX_FOLDER_VIDEO_BYTES) { tooBig.push(name); continue; }
       hash = await hashFile(fp);
-    } catch (e) { readErrors++; logWarn('importFolder: could not read file', { error: e.message }); continue; }
+    } catch (e) { readErrors++; logWarn('importFolder: could not read file', { error: (e && e.message) || String(e) }); continue; }
     if (postedHashes.has(hash)) { alreadyPosted.push(`${old} → ${name}`); continue; }
     if (deletedHashes.has(hash)) { previouslyDeleted.push(`${old} → ${name}`); continue; }
     // Same file_name (e.g. video-13.mp4) already posted or failed on this page
@@ -1043,7 +1046,7 @@ app.post('/api/queue/ai-caption-all', async (req, res) => {
         const parsed = await generateCaption({ apiKey: s.ai_api_key, model: s.ai_model, context: row.meta_context, fileName: row.file_name, customPrompt: s.ai_prompt });
         await pool.query(`update queue set caption = $2 where id = $1 and status in ('queued','failed')`, [row.id, formatCaption(parsed).slice(0, 2200)]);
         done++;
-      } catch (e) { failed++; if (!firstErr) firstErr = e.message; }
+      } catch (e) { failed++; if (!firstErr) firstErr = (e && e.message) || String(e); }
     }
     if (firstErr) logError('ai-caption-all failed', { message: firstErr });
     res.json({ ok: true, generated: done, failed, total: rows.length, error: firstErr || undefined });
