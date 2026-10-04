@@ -1762,6 +1762,9 @@ const PORT = process.env.PORT || 8081;
 // whole queue — and the ability to post to Facebook — to anyone on the LAN.
 // Set HOST=0.0.0.0 deliberately to expose it.
 const HOST = process.env.HOST || '127.0.0.1';
+// One switch stops every loop that acts on its own: scheduling, the token monitor,
+// folder auto-sync, retention and the power watcher.
+const AUTOMATION_OFF = ['0', 'false', 'off', 'no'].includes(String(process.env.FBPOSTER_AUTOMATION || '1').trim().toLowerCase());
 // The scheduler posts one video at a time and the duplicate shields are all
 // in-process, so a second instance against the same database could post the same
 // reel twice. Port collision used to be the only guard, and it disappears the
@@ -1784,16 +1787,23 @@ init().then(async () => {
       console.warn('[FB-POSTER] WARNING: bound to all interfaces with no authentication — any device on this network can read, delete and post as your pages.');
     }
     console.log('[FB-POSTER] Starting scheduler...');
-    startScheduler();
-    console.log('[FB-POSTER] Scheduler started OK');
-    reportMissedWhileOffline();
-    console.log('[FB-POSTER] Starting monitor...');
-    startMonitor();
-    console.log('[FB-POSTER] Monitor started OK');
-    startFolderSync();
-    console.log('[FB-POSTER] Folder auto-sync started OK');
-    startRetention();
-    startPowerWatcher();
+    if (AUTOMATION_OFF) {
+      // Route-level tests exercise the HTTP surface without scheduling a reel or
+      // nagging over a live token. An operator can use the same switch to open the
+      // app and look at things.
+      console.warn('[FB-POSTER] FBPOSTER_AUTOMATION=0 — nothing will post, refresh tokens, prune or auto-import on its own.');
+    } else {
+      startScheduler();
+      console.log('[FB-POSTER] Scheduler started OK');
+      reportMissedWhileOffline();
+      console.log('[FB-POSTER] Starting monitor...');
+      startMonitor();
+      console.log('[FB-POSTER] Monitor started OK');
+      startFolderSync();
+      console.log('[FB-POSTER] Folder auto-sync started OK');
+      startRetention();
+      startPowerWatcher();
+    }
   });
   httpServer.timeout = 30000;
   httpServer.keepAliveTimeout = 65000;

@@ -9,7 +9,8 @@
   "scripts": {
     "start": "node server.cjs",
     "dev": "node server.cjs",
-    "test": "node --test \"test/**/*.cjs\""
+    "test": "node --test \"test/**/*.cjs\"",
+    "test:integration": "node --test \"test-integration/*.test.cjs\""
   },
   "dependencies": {
     "dotenv": "^17.2.3",

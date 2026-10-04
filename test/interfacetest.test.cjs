@@ -37,3 +37,18 @@ for (const file of ENTRY_FILES) {
     }
   });
 }
+
+test('FBPOSTER_AUTOMATION=0 turns off every loop that acts by itself', () => {
+  // The integration suite depends on this: a route test must not be able to schedule
+  // a post, refresh a live token, auto-import, prune data or spawn a watcher.
+  const fs = require('fs');
+  const path = require('path');
+  const s = fs.readFileSync(path.join(__dirname, '..', 'server.cjs'), 'utf8');
+  assert.match(s, /const AUTOMATION_OFF = /);
+  const gate = s.slice(s.indexOf('if (AUTOMATION_OFF)'), s.indexOf('if (AUTOMATION_OFF)') + 900);
+  for (const loop of ['startScheduler()', 'startMonitor()', 'startFolderSync()', 'startRetention()', 'startPowerWatcher()', 'reportMissedWhileOffline()']) {
+    assert.ok(gate.includes(loop), `${loop} must be inside the gated block`);
+  }
+  // and the default must stay "on", or a normal install would never post
+  assert.match(s, /process\.env\.FBPOSTER_AUTOMATION \|\| '1'/);
+});
