@@ -63,3 +63,13 @@ test('provision.cmd writes the installed .env without a BOM', () => {
   assert.doesNotMatch(s, /Out-File|Set-Content[^|]*-Encoding\s+UTF8/i,
     'PowerShell UTF-8 writes carry a BOM that breaks the launchers parsing the first key');
 });
+
+test('the single-instance lock is keyed per database, not globally', () => {
+  const { advisoryLockKey } = require('../localdb.cjs');
+  assert.equal(advisoryLockKey('fb_poster'), advisoryLockKey('fb_poster'));
+  assert.notEqual(advisoryLockKey('fb_poster'), advisoryLockKey('fb_poster_installed'));
+  // Advisory locks live cluster-wide. Keying on the database name is what stops the
+  // installed app and the dev app from blocking each other on one Postgres service.
+  assert.ok(Number.isSafeInteger(advisoryLockKey('fb_poster')), 'must fit an int8 bind');
+  assert.ok(Math.abs(advisoryLockKey('fb_poster')) <= 2 ** 31 - 1, 'kept inside int4 so / keying stays portable');
+});

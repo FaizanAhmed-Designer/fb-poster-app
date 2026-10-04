@@ -324,4 +324,43 @@ async function init() {
   await runMigrations(pool);
 }
 
-module.exports = { pool, init };
+// Advisory locks are cluster-wide: two sessions in different databases collide if
+// they use the same numbers. Keying the lock on the database name is what lets the
+// dev app and an installed app share one Postgres service without either refusing to
+// start. FNV-1a over the name, folded into signed int4 so the bind is portable.
+function advisoryLockKey(database) {
+  let h = 0x811c9dc5;
+  for (const ch of String(database || 'fb_poster')) {
+    h ^= ch.codePointAt(0) & 0xffff;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return (h | 0) === -2147483648 ? 2147483647 : (h | 0);
+}
+
+// Holds a dedicated connection for the process lifetime: the lock is released the
+// moment the session goes away, so a crashed or killed app cannot leave the next
+// one locked out.
+async function acquireInstanceLock(database) {
+  const client = await pool.connect();
+  try {
+    const { rows } = await client.query('select pg_try_advisory_lock($1) as got', [advisoryLockKey(database)]);
+    if (!rows[0].got) {
+      client.release();
+      return { acquired: false, client: null, key: advisoryLockKey(database) };
+    }
+    return { acquired: true, client, key: advisoryLockKey(database) };
+  } catch (e) {
+    client.release();
+    throw e;
+  }
+}
+
+async function releaseInstanceLock(handle) {
+  if (!handle || !handle.client) return;
+  try {
+    await handle.client.query('select pg_advisory_unlock($1)', [handle.key]);
+  } catch { /* the session end releases it anyway */ }
+  try { handle.client.release(); } catch { /* already gone */ }
+}
+
+module.exports = { pool, init, advisoryLockKey, acquireInstanceLock, releaseInstanceLock };

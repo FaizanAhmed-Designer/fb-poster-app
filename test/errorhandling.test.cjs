@@ -37,3 +37,13 @@ test('folder-load/sync 500s route through failRoute (logged)', () => {
   assert.ok((s.match(/failRoute\(req, res, e, e\.httpStatus \|\| 500\)/g) || []).length >= 2,
     'both folder load and sync must use failRoute with the dynamic status');
 });
+
+test('a second instance is stopped by a database lock, before it can post', () => {
+  assert.match(s, /acquireInstanceLock\(rows\[0\]\.db\)/, 'lock is taken on the database actually in use');
+  assert.match(s, /process\.exit\(3\)/, 'a refused start must exit non-zero so the launcher stops looping');
+  assert.match(s, /await releaseInstanceLock\(instanceLock\)/, 'graceful shutdown releases the lock');
+  assert.match(s, /would post the same video twice/i, 'the message must say why, not just "already running"');
+  const ldb = fs.readFileSync(path.join(ROOT, 'localdb.cjs'), 'utf8');
+  assert.match(ldb, /pg_try_advisory_lock\(\$1\)/);
+  assert.match(ldb, /const client = await pool\.connect\(\);/, 'the session holding the lock must outlive the call');
+});

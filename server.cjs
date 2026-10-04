@@ -15,7 +15,7 @@ if (!process.env.DOTENV_CONFIG_PATH && fs.existsSync(path.join(__dirname, 'runti
 }
 
 const { logInfo, logWarn, logError } = require('./logger.cjs');
-const { pool, init } = require('./localdb.cjs');
+const { pool, init, acquireInstanceLock, releaseInstanceLock } = require('./localdb.cjs');
 const { stopMonitor } = require('./monitor.cjs');
 const { stopScheduler } = require('./scheduler.cjs');
 
@@ -35,6 +35,8 @@ async function gracefulShutdown(signal) {
     stopScheduler();
     stopPowerWatcher();
     hashCache.flush();
+    await releaseInstanceLock(instanceLock);
+    instanceLock = null;
     stopMonitor();
     if (httpServer) {
       if (httpServer.closeIdleConnections) httpServer.closeIdleConnections();
@@ -1754,7 +1756,21 @@ const PORT = process.env.PORT || 8081;
 // whole queue — and the ability to post to Facebook — to anyone on the LAN.
 // Set HOST=0.0.0.0 deliberately to expose it.
 const HOST = process.env.HOST || '127.0.0.1';
-init().then(() => {
+// The scheduler posts one video at a time and the duplicate shields are all
+// in-process, so a second instance against the same database could post the same
+// reel twice. Port collision used to be the only guard, and it disappears the
+// moment someone sets a different PORT.
+let instanceLock = null;
+
+init().then(async () => {
+  const { rows } = await pool.query('select current_database() as db');
+  instanceLock = await acquireInstanceLock(rows[0].db);
+  if (!instanceLock.acquired) {
+    console.error('[FB-POSTER] Another FB Poster is already using this database (' + rows[0].db + ').');
+    console.error('[FB-POSTER] Close that one first - running two would post the same video twice.');
+    await pool.end().catch(() => {});
+    process.exit(3);
+  }
   console.log('[FB-POSTER] DB init OK, starting HTTP server...');
   httpServer = app.listen(PORT, HOST, () => {
     console.log(`[FB-POSTER] listening on http://127.0.0.1:${PORT}  (bound to ${HOST})`);
