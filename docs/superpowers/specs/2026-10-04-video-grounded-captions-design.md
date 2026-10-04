@@ -71,7 +71,7 @@ The anti-fiction layer, and the part that can be tested exhaustively offline.
 
 `deps` is `{ extractFrames, callProvider }`, defaulting to the real implementations. This is not abstraction for its own sake: without it the integration suite cannot exercise the caption path at all, because the only alternative is spending the owner's API quota and needing the internet to test a router. Routes wire the real deps; tests wire stubs that return a canned `{ seen, caption, tags }` and a fake frame set.
 
-## Schema (migration v11)
+## Schema (migration v10, applied 2026-10-04)
 
 ```sql
 alter table queue          add column if not exists seen             text not null default '';
@@ -101,7 +101,9 @@ Roughly 2-6 s and ~6k input tokens per clip at 3 frames, so a 25-clip batch is a
 Owner approved bundling into `setup.exe`.
 
 - Source: the official FFmpeg Windows build from gyan.dev — `https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip`, which redirects to a versioned `packages/ffmpeg-<ver>-essentials_build.zip` (observed redirect: `ffmpeg-9.0.2-essentials_build.zip`).
-- `tools/bin/ffmpeg.exe` is added, and its SHA-256, the resolved version and the source URL are recorded in `tools/bin/SOURCES.md` next to the binary. The digest belongs with the artifact it describes, where the build and any future audit will find it — not only in this document.
+- `tools/bin/` is git-ignored (`git check-ignore` proves it) and `ffprobe.exe` is not in the repository either — so the binary is **not committed**. Committing a 90 MB executable would bloat every clone forever for an artifact that can be re-fetched. Instead `installer/build-installer.cmd` fetches it, verifies it against a pinned SHA-256, and stages it into the payload; a missing or mismatched file fails the build with a plain message.
+- The pinned digest, the resolved version and the source URL live in `tools/bin/SOURCES.md`, next to the binary they describe, so the build and any later audit find them together.
+- `installer/FBPoster.iss` needs no change: its `[Files]` section already stages `{#BuildDir}\*` recursively, so anything the build places in the staged app dir ships.
 - `installer/build-installer.cmd` stops excluding `tools/bin` for `ffmpeg.exe`/`ffprobe.exe`, and `FBPoster.iss` stages them next to Node.
 - `installer/stamp-latest.cjs` already refuses to stamp a suspiciously small installer, which matters here because the payload changes size: the published `sha256`/`size` reflect the bigger file automatically.
 - Expected download growth: roughly +80-100 MB.

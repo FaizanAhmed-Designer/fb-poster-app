@@ -25,10 +25,10 @@
 
 ---
 
-### Task 1: Schema v11 — the columns that carry grounding
+### Task 1: Schema v10 — the columns that carry grounding
 
 **Files:**
-- Modify: `localdb.cjs` (append one function to `MIGRATIONS`, which currently ends at v10 around line 303)
+- Modify: `localdb.cjs` (append one function to `MIGRATIONS`, which ended at v9 (9 entries) around line 303 — appending makes it v10)
 - Test: `test-integration/schema.test.cjs`
 
 **Interfaces:**
@@ -40,7 +40,7 @@
 Create `test-integration/schema.test.cjs`:
 
 ```js
-// v11 columns, checked against the database the app actually migrated - not against
+// v10 columns, checked against the database the app actually migrated - not against
 // the source text, because a typo in a column name is invisible until something
 // tries to write it.
 const test = require('node:test');
@@ -62,14 +62,14 @@ const EXPECT = [
   ['page_settings', 'ai_vision_model', 'text', 'qwen/qwen3.8-27b'],
 ];
 
-test('migration v11 adds every grounding column with the right type and default', async () => {
+test('migration v10 adds every grounding column with the right type and default', async () => {
   const { rows } = await db.query(
     `select table_name, column_name, data_type, column_default
        from information_schema.columns
       where table_schema='public' and (table_name='queue' or table_name='page_settings')`);
   for (const [table, column, type, dflt] of EXPECT) {
     const hit = rows.find(r => r.table_name === table && r.column_name === column);
-    assert.ok(hit, `${table}.${column} is missing - v11 did not run`);
+    assert.ok(hit, `${table}.${column} is missing - v10 did not run`);
     assert.equal(hit.data_type, type, `${table}.${column} type`);
     const bare = String(hit.column_default || '').replace(/::.*$/, '').replace(/^'/, '').replace(/'$/, '');
     assert.equal(bare, dflt, `${table}.${column} default`);
@@ -99,11 +99,11 @@ test('new rows default to ungrounded with no caption source', async () => {
 - [ ] **Step 2: Run it to verify it fails**
 
 Run: `npm run test:integration`
-Expected: FAIL — `queue.seen is missing - v11 did not run`. Also note `H.dropScratch` does not exist yet; add it in this step to `test-integration/app.cjs` (exported, drops `fb_poster_itest` and terminates its backends — the same code the routes suite already runs inline in its `after`), and have `routes.test.cjs` call it instead of its inline block.
+Expected: FAIL — `queue.seen is missing - v10 did not run`. Also note `H.dropScratch` does not exist yet; add it in this step to `test-integration/app.cjs` (exported, drops `fb_poster_itest` and terminates its backends — the same code the routes suite already runs inline in its `after`), and have `routes.test.cjs` call it instead of its inline block.
 
 - [ ] **Step 3: Write the migration**
 
-Append to the `MIGRATIONS` array in `localdb.cjs`, after the v10 entry that adds `import_batch_size`:
+Append to the `MIGRATIONS` array in `localdb.cjs`, after the last entry (v9, which adds `import_batch_size` and `attempts`):
 
 ```js
   async (p) => {
@@ -1534,7 +1534,7 @@ the archive and binary digests next to the file they describe."
 
 Editing the `default 'llama-3.3-70b-versatile'` text inside an already-applied migration changes only fresh installs — the owner's database has had that column since v3, so a silent default would stay wrong there. Do both:
 
-In `localdb.cjs`, change the two `ai_model` defaults (in `settings` and in `page_settings`) to `'openai/gpt-oss-120b'` for fresh installs, and **append to the v11 migration from Task 1** a repair for existing rows:
+In `localdb.cjs`, change the two `ai_model` defaults (in `settings` and in `page_settings`) to `'openai/gpt-oss-120b'` for fresh installs, and **append a NEW v11 migration** carrying the repair for existing rows (v10 is already applied to the owner database and to every scratch database, so a repair written inside it can never run):
 
 ```js
     // The old default is not offered by this account, so every row carrying it has
