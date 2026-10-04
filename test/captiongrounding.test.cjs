@@ -206,10 +206,12 @@ test('plural and inflected tags are the observed thing, not an invention', () =>
 });
 
 test('the caption gate reads inflected forms too, which is what its comment promises', () => {
-  // Important 2, second half. The module's own comment claims the count "lets a
-  // paraphrase through", but the caption side used exact Set membership, so `runs`
-  // never matched an observed `running`. This caption scores 0.43 under exact
-  // matching and 0.71 once inflection is normalised on both sides.
+  // Important 2. The module's own comment claims the count "lets a paraphrase through",
+  // but the caption side used exact Set membership, so an observed `puppy` never matched
+  // a caption's `puppies`. This caption scores 0.43 under exact matching (beach, water,
+  // sunset) and 0.57 once inflection is normalised on both sides (puppies -> puppy).
+  // Note what is deliberately NOT collapsed here: `run` against an observed `running`,
+  // and `sandy` against `sand` - round-2 folded those two apart on purpose.
   const r = G.checkGrounding({
     seen: SEEN,
     caption: 'Puppies run on the sandy beach beside the water at sunset.',
@@ -260,7 +262,19 @@ test('the owner note cannot be padded into a licence for anything', () => {
   const p = G.buildVisionPrompt({ pageName: 'P', frameCount: 1, ownerNote: spam, customPrompt: `${filler} never invent a location` });
   assert.doesNotMatch(p, /yacht amalfi luxury captain mario dusk/, 'the note is cut before it reaches the model');
   assert.doesNotMatch(p, /never invent a location/, 'and so is the custom prompt');
-  assert.ok(p.length < 2000, `the prompt must stay bounded, got ${p.length}`);
+  // Round-2 minor: this used to be `p.length < 2000` with ~39 characters of headroom,
+  // i.e. a test about the length of the fixed prose rather than about bounding. The
+  // property is that owner input past the cap adds nothing at all, so that is what is
+  // asserted: ten times the input, byte-for-byte the same prompt. Both long inputs
+  // share their first 300 characters with the ones above, so the clamped results are
+  // identical - and if the clamp were removed this comparison blows up immediately.
+  const tenfold = `${spam} ${filler} ${filler} ${filler} ${filler}`;
+  const tenfoldPrompt = G.buildVisionPrompt({
+    pageName: 'P', frameCount: 1, ownerNote: tenfold,
+    customPrompt: `${filler} never invent a location ${filler}`,
+  });
+  assert.equal(tenfoldPrompt.length, p.length,
+    `5x the owner input must add nothing: ${p.length} -> ${tenfoldPrompt.length}`);
 });
 
 test('the prompt keeps its paragraphs instead of collapsing into one wall', () => {
@@ -330,4 +344,114 @@ test('the arriving-tag cap is a bound with a reason, and it still rejects a wall
   const r = G.checkGrounding({ seen: SEEN, caption: 'a golden retriever puppy at sunset', tags: flooded.tags });
   assert.equal(r.ok, false);
   assert.ok(r.reasons.some(x => /no more than 5 hashtags, got 7/.test(x)), JSON.stringify(r.reasons));
+});
+
+// ---------------------------------------------------------------------------
+// Round 2. These were written against the module as fixed in `f7f0023` and all
+// three fail on it: the round-1 fix reintroduced round-1 finding 3 on the
+// morphology axis, and left two smaller cuts that depend on where a character
+// index or a spread happens to land.
+// ---------------------------------------------------------------------------
+
+test('an observed word backs only its own inflections, never a neighbouring word', () => {
+  // Round-2 Important. The silent-e rule (compounding with -ing) folded whole words
+  // onto each other, so one observed word backed a different claim: `care` became the
+  // observed `car`, `winning` became the observed `wine`, and `pine` / `mate` / `hate`
+  // became `pin` / `mat` / `hat`. `#dogcare`, `#skincare` and `#selfcare` are ordinary
+  // real hashtags, and a folded pair puts an unobserved word straight into the posted
+  // tag line - the exact soundness property round 1 restored, lost again.
+  const seen = 'a dog with a car, wine, pin, mat, hat and an evening on the beach at sunset';
+  const neighbours = G.checkGrounding({
+    seen,
+    caption: 'a dog on the beach at sunset with a car',
+    tags: ['#dogcare', '#winning', '#dogpine', '#dogmates', '#doghate'],
+  });
+  assert.equal(neighbours.ok, false);
+  const named = neighbours.reasons.filter(x => /not in what it saw/.test(x)).join(' ');
+  for (const t of ['#dogcare', '#winning', '#dogpine', '#dogmates', '#doghate']) {
+    assert.ok(named.includes(t), `missing ${t}: ${named}`);
+  }
+
+  // The reason `-ing` is deleted rather than guarded: folding it needs a lexicon, or it
+  // folds a word onto a different one. `evening` is the progressive of a verb nobody
+  // uses here, and `even` is a separate word; an observed evening must not licence it.
+  // Same shape, same refusal: `mates` is `mate` plus a plural -s, not the observed `mat`.
+  const ing = G.checkGrounding({
+    seen,
+    caption: 'a dog on the beach at sunset with a car',
+    tags: ['#even', '#beach', '#sunset'],
+  });
+  assert.equal(ing.ok, false, JSON.stringify(ing.reasons));
+  assert.ok(ing.reasons.some(x => /#even\b/.test(x)), JSON.stringify(ing.reasons));
+
+  // The same folding reached the caption gate, where it bought support the caption had
+  // not earned: once `care` is made into the observed `car`, three of these six words
+  // trace to the observation, which is exactly 0.5 and passes. Two of six is the truth.
+  const support = G.checkGrounding({
+    seen,
+    caption: 'sunset, beach, care, yacht, amalfi, captain',
+    tags: ['#beach', '#sunset', '#dog'],
+  });
+  assert.equal(support.ok, false, JSON.stringify(support.reasons));
+  assert.ok(support.reasons.some(x => /only 2 of 6\b/.test(x)), JSON.stringify(support.reasons));
+
+  // and the round-1 requirement still holds, both halves of it: a plural tag is the
+  // observed thing, and a compound tag still has to be made entirely of observed things.
+  const puppy = G.checkGrounding({
+    seen: 'a golden retriever puppy running through shallow sea water at sunset, wide beach',
+    caption: 'A golden retriever puppy at sunset on the wide beach',
+    tags: ['#puppies', '#beaches', '#sunset'],
+  });
+  assert.equal(puppy.ok, true, JSON.stringify(puppy.reasons));
+  const villa = G.checkGrounding({
+    seen: 'a golden retriever puppy running through shallow sea water at sunset, wide beach',
+    caption: 'A golden retriever puppy at sunset on the wide beach',
+    tags: ['#puppies', '#beaches', '#beachfrontvilla'],
+  });
+  assert.equal(villa.ok, false);
+  assert.ok(villa.reasons.some(x => /beachfrontvilla/.test(x)), JSON.stringify(villa.reasons));
+});
+
+test('the owner-input clamp cuts on a word boundary, so no fragment becomes evidence', () => {
+  // Round-2 minor. `trim().slice(0, 300)` could stop inside a word, and that fragment
+  // was then stemmed into the evidence set: an owner typing "beachfront" licensed
+  // `beach` - a thing nobody observed - purely because of where the 300th character
+  // landed. The same cut stopped the prompt mid-instruction with no sign of the rest.
+  const pad = 'note '.repeat(59).trimEnd();
+  assert.equal(pad.length, 294, 'fixture arithmetic: so the cap falls inside `beachfront`, right after `beach`');
+  const note = `${pad} beachfront`;
+  const seen = 'a golden retriever puppy running through shallow sea water at sunset';
+  const r = G.checkGrounding({
+    seen,
+    caption: 'A golden retriever puppy at sunset by the beach',
+    tags: ['#puppy', '#sunset', '#beach'],
+    ownerNote: note,
+  });
+  assert.equal(r.ok, false, 'a partial owner word is not an observed one');
+  assert.ok(r.reasons.some(x => /#beach\b/.test(x)), JSON.stringify(r.reasons));
+  assert.ok(r.reasons.some(x => /supported by what it saw/.test(x)) === false,
+    'the caption itself is still well supported; only the tag was invented');
+
+  const p = G.buildVisionPrompt({ pageName: 'P', frameCount: 1, ownerNote: note });
+  assert.ok(p.includes(pad), 'every owner word that fits whole is still quoted');
+  assert.doesNotMatch(p, /beach/, 'and the half-word that does not is not shown to the model at all');
+  assert.match(p, /\u2026/, 'the cut is marked as a cut, not passed off as the end of the note');
+});
+
+test('a very long observation is checked, not crashed', () => {
+  // Round-2 minor. `[...evidenceStems].map(...)` was spread into `Math.max` to size the
+  // tag splitter, so a degenerate `seen` - ownerNote is clamped, `seen` is not - threw
+  // RangeError: Maximum call stack size exceeded where the `.some()` loop it replaced
+  // could not. Bounding the observation is not an option: a real `seen` is one sentence,
+  // and truncating one would silently shrink the evidence set it is checked against.
+  const seen = Array.from({ length: 200000 }, (_, i) => `detail${i}`).join(' ');
+  let r;
+  assert.doesNotThrow(() => {
+    r = G.checkGrounding({
+      seen,
+      caption: 'a golden retriever puppy at sunset on the beach',
+      tags: ['#puppy', '#beach', '#sunset'],
+    });
+  }, 'a long observation must be measured, not crashed on');
+  assert.equal(r.ok, false, 'and it is still an ordinary rejection, not a pass');
 });

@@ -29,31 +29,48 @@ function words(text) {
     .filter(w => w.length > 2 && !STOPWORDS.has(w));
 }
 
-// Light stemming - only the inflections that actually show up in captions and
-// hashtags: plurals (-s, -es, -ies), the progressive (-ing) and the past (-ed).
-// Applied to BOTH sides of every comparison, which is the whole difference between
-// "the model paraphrased" and "the model invented something":
-//   puppy <-> puppies   beach <-> beaches   meets <-> met   running <-> runs
-// It stops at inflection. `sandy` is not evidence for `sand`, `swimmer` is not
-// evidence for `running`, and irregular forms (swim/swam) are not collapsed. That
-// means a tag made of one observed word plus a derivational suffix (#beachy,
-// #swimmer) is refused where the old five-character prefix rule accepted it - and a
-// suffix is exactly where an unsupportable claim hides, so that is the direction this
-// module is meant to err in.
+// Light stemming - inflection only, and only the kind that is a plural of the same
+// word: -ies -> -y (puppies <-> puppy), -es after a sibilant (beaches <-> beach,
+// boxes <-> box) and -s otherwise (cars <-> car, seas <-> sea). Applied to BOTH sides
+// of every comparison, it is the whole difference between "the model paraphrased" and
+// "the model invented something".
+//
+// Nothing else is collapsed, and the previous revision's silent-e and -ing/-ed rules
+// were removed rather than tightened, because they collapsed *different words*: with a
+// trailing silent e dropped, care/car, wine/win/winning, pine/pin, mat/mate and
+// hat/hate all became one word, so an unobserved word reached the posted tag line
+// (#dogcare, #skincare, #selfcare are ordinary hashtags) and the gate bought support it
+// had not earned. -ing cannot be made safe the same way without a lexicon: `evening`
+// would fold onto the real word `even` and `during` onto nothing. So under-matching is
+// the deliberate direction: irregular forms (swim/swam, meets/met), the progressive
+// (running/run), the past (danced/dance), comparatives (-er/-est) and any derivational
+// suffix (-y, -er) are NOT evidence for each other, and a tag built from an observed
+// word plus such a suffix is refused. `movies` folds to `movy` rather than `movie` for
+// the same reason - the rule cannot know which base the word has - so that plural is
+// refused where it arguably should pass.
 function stem(word) {
-  let w = String(word || '');
-  if (w.length > 4 && w.endsWith('ies')) w = w.slice(0, -3) + 'y';
-  else if (w.length > 4 && w.endsWith('es')) w = w.slice(0, -2);
-  else if (w.length > 3 && w.endsWith('s') && !w.endsWith('ss')) w = w.slice(0, -1);
-  if (w.length > 5 && w.endsWith('ing')) w = w.slice(0, -3);
-  else if (w.length > 4 && w.endsWith('ed')) w = w.slice(0, -2);
-  if (w.length > 3 && /(.)\1$/.test(w) && !/[aeiou]$/.test(w)) w = w.slice(0, -1); // runn -> run, swimm -> swim
-  if (w.length > 3 && w.endsWith('e')) w = w.slice(0, -1);                          // wave/waves and danc(e)/dancing
+  const w = String(word || '');
+  if (w.length > 4 && w.endsWith('ies')) return w.slice(0, -3) + 'y';         // puppies -> puppy
+  if (w.length > 4 && /(?:s|x|z|ch|sh)es$/.test(w)) return w.slice(0, -2);    // beaches -> beach, boxes -> box
+  if (w.length > 3 && w.endsWith('s') && !w.endsWith('ss')) return w.slice(0, -1); // cars -> car, seas -> sea
   return w;
 }
 
+// Owner text is clamped to MAX_OWNER_INPUT_CHARS, but the cut has to land between words.
+// A slice on a character index leaves a fragment of a word, and that fragment goes on to
+// become evidence - `beach` minted out of an owner typing `beachfront`, which licenses a
+// claim nobody saw, purely because of where the 300th character fell. So a partial word
+// is dropped whole, and the ellipsis says so: it survives the tokenizer as whitespace,
+// so it marks the cut for the model without adding a word to the evidence set.
 function clamp(text) {
-  return String(text || '').trim().slice(0, MAX_OWNER_INPUT_CHARS);
+  const s = String(text || '').trim();
+  if (s.length <= MAX_OWNER_INPUT_CHARS) return s;
+  let cut = s.slice(0, MAX_OWNER_INPUT_CHARS);
+  // The character after the cap decides whether the last token in `cut` was finished:
+  // whitespace means it was, anything else means we are inside a word.
+  if (!/\s/.test(s[MAX_OWNER_INPUT_CHARS])) cut = cut.replace(/\S*$/, '');
+  cut = cut.replace(/\s+$/, '');
+  return cut ? `${cut}\u2026` : '';
 }
 
 function buildVisionPrompt({ pageName = '', ownerNote = '', customPrompt = '', frameCount = 3 } = {}) {
@@ -178,7 +195,15 @@ function checkGrounding({ seen = '', caption = '', tags = [], ownerNote = '' } =
   // a clip the owner labelled a rescue is not an invention. Every offending tag is
   // reported, not only the first: the owner has to see the whole picture and the audit
   // counts these strings.
-  const maxPart = Math.max(0, ...[...evidenceStems].map(s => s.length + 3));
+  // A tag split never needs a part longer than the longest evidence stem plus the
+  // longest plural suffix `stem` can strip - two net characters (`puppies` is seven and
+  // stems to five), so the three in `+ 3` is slack, not a requirement. Measured with a
+  // loop, not a spread into Math.max: `seen` is deliberately unbounded, and 200k
+  // evidence stems spread as function arguments threw RangeError where this loop cannot.
+  let maxPart = 0;
+  for (const s of evidenceStems) {
+    if (s.length + 3 > maxPart) maxPart = s.length + 3;
+  }
   for (const t of tags) {
     const text = String(t).slice(1).toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
     if (!tagIsBacked(text, evidenceStems, maxPart)) reasons.push(`tag ${t} is not in what it saw`);
