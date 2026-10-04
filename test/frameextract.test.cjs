@@ -412,3 +412,95 @@ test('the PATH fallback honours the platform and env it was given, not the machi
   assert.equal(onLinux.ffmpeg, path.join('/opt/fake-bin', 'ffmpeg'), 'an injected linux platform must not borrow the host .exe');
   assert.equal(onLinux.ffprobe, path.join('/opt/fake-bin', 'ffprobe'));
 });
+
+// ---------------------------------------------------------------- Task 5 carried fixes.
+// Both are contract fixes, and the contract belongs to the caller: captionCompose.cjs hands
+// `extractFrames` to its `deps.frames` seam and treats a rejection as impossible, and it
+// routes `missing-file` into the queue as "this clip is not on disk". A resolves-always module
+// that mis-classifies is worse than one that throws, so both are pinned here.
+
+test('a throw nobody can stringify still resolves, because resolves-always is the contract (Task 5 fix 1)', async () => {
+  await withTempDir(async (dir) => {
+    // Object.create(null) has no toString and no valueOf: `String(err)` inside the catch
+    // threw, and the promise the whole caption path depends on rejected.
+    const r = await F.extractFrames({
+      ffmpeg: 'ffmpeg', ffprobe: 'ffprobe', filePath: 'C:\\x\\a.mp4', dir, key: 'NULLPROBE',
+      runProbe: async () => { throw Object.create(null); },
+      runFfmpeg: async () => {},
+    });
+    assert.equal(r.ok, false, 'resolves, never rejects');
+    assert.equal(r.reason, 'unreadable-video');
+    assert.equal(r.note, 'the video could not be read', 'with no words to show, the standing sentence is shown');
+  });
+});
+
+test('a decoder throw nobody can stringify resolves as no-frames and leaves nothing behind (Task 5 fix 1)', async () => {
+  await withTempDir(async (dir) => {
+    const r = await F.extractFrames({
+      ffmpeg: 'ffmpeg', ffprobe: 'ffprobe', filePath: 'C:\\x\\a.mp4', dir, key: 'NULLDECODE',
+      runProbe: async () => ({ duration: 10 }),
+      runFfmpeg: async () => { throw Object.create(null); },
+    });
+    assert.equal(r.ok, false, 'resolves, never rejects');
+    assert.equal(r.reason, 'no-frames');
+    assert.deepEqual(fs.readdirSync(dir), [], 'a failed decode leaves no half file at the frame path');
+  });
+});
+
+test('a clip whose PATH contains "no such file" is not reported as missing (Task 5 fix 2)', async () => {
+  await withTempDir(async (dir) => {
+    // The echoed command line and the tool's own sentence both embed the caller's path, so an
+    // unanchored "no such file" test classified EVERY probe failure on such a clip as
+    // missing-file: the owner is told the file is gone when it is there and corrupt.
+    const tricky = 'D:\\Videos\\no such file or directory\\clip.mp4';
+    const r = await F.extractFrames({
+      ffmpeg: 'ffmpeg', ffprobe: 'ffprobe', filePath: tricky, dir, key: 'TRICKYPATH',
+      runProbe: async () => { throw ffprobeFailed(tricky, 'Invalid data found when processing input'); },
+      runFfmpeg: async () => {},
+    });
+    assert.equal(r.reason, 'unreadable-video', JSON.stringify(r));
+    assert.match(r.note, /Invalid data found/, 'and the real sentence is still what the owner reads');
+  });
+});
+
+test('the absent-file decision reads the tool sentence, and survives a shim that drops stderr (Task 5 fix 2)', async () => {
+  await withTempDir(async (dir) => {
+    const tricky = 'D:\\Videos\\no such file or directory\\clip.mp4';
+    // A retry/logging shim commonly keeps `message` and discards `stderr`, so the message
+    // fallback has to classify the same way the stderr does.
+    const messageOnly = (why) => new Error(`Command failed: ffprobe -v error -show_entries format=duration -of json ${tricky}\n${tricky}: ${why}`);
+    const corrupt = await F.extractFrames({
+      ffmpeg: 'ffmpeg', ffprobe: 'ffprobe', filePath: tricky, dir, key: 'MSGONLYBAD',
+      runProbe: async () => { throw messageOnly('Invalid data found when processing input'); },
+      runFfmpeg: async () => {},
+    });
+    assert.equal(corrupt.reason, 'unreadable-video', JSON.stringify(corrupt));
+
+    const gone = await F.extractFrames({
+      ffmpeg: 'ffmpeg', ffprobe: 'ffprobe', filePath: tricky, dir, key: 'MSGONLYGONE',
+      runProbe: async () => { throw messageOnly('No such file or directory'); },
+      runFfmpeg: async () => {},
+    });
+    assert.equal(gone.reason, 'missing-file', 'the phrase in its own position still means gone');
+  });
+});
+
+test('a missing clip on a long path is still missing-file (Task 5 fix 2)', async () => {
+  await withTempDir(async (dir) => {
+    // The owner-facing note is capped at 300 characters, and a deeply nested Windows path reaches
+    // that cap before the tool's sentence ends. Classifying from the capped note therefore
+    // reported "unreadable-video" for a file that simply is not there - the owner would be told
+    // their video is broken when the honest sentence is "I cannot find it".
+    const deep = `D:\\Users\\fixii\\Documents\\My Work\\client reels\\2026\\quarter-4\\campaign-autumn-launch\\raw footage\\selects\\${'x'.repeat(300)}\\gone.mp4`;
+    const r = await F.extractFrames({
+      ffmpeg: 'ffmpeg', ffprobe: 'ffprobe', filePath: deep, dir, key: 'LONGPATH',
+      runProbe: async () => { throw ffprobeFailed(deep, 'No such file or directory'); },
+      runFfmpeg: async () => {},
+    });
+    assert.equal(r.reason, 'missing-file', JSON.stringify(r));
+    assert.ok(r.note.length > 0 && r.note.length <= 300, `the note is present and stays capped (${r.note.length})`);
+    assert.ok(!/no such file/i.test(r.note),
+      'and the sentence the decision needed is the part the cap cut off - which is precisely why the decision is not taken from this string');
+  });
+});
+

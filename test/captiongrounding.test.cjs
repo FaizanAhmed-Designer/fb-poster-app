@@ -507,3 +507,78 @@ test('neutralizing is idempotent - the capped text is not re-capped forever', ()
   assert.deepEqual(twice.neutralized, []);
 });
 
+// ---------------------------------------------------------------- RULING-15 (Task 5)
+// A demand for NO hashtags is respected by neutralizeHashtagDemand, and then the floor of 3
+// rejected the whole caption - so every page whose owner typed that was posting its reels with
+// no caption at all and no explanation. The owner's intent now reaches the gate, which is the
+// only place that can honour it without forking the tag rule into the caller.
+
+test('an owner who asked for no tags is not in breach of the tag floor', () => {
+  const caption = 'First time the puppy met the sea. Shallow water, sunset.';
+  const floor = G.checkGrounding({ seen: SEEN, caption, tags: [] });
+  assert.equal(floor.ok, false, 'the default is unchanged: silence about tags means 3 to 5');
+  assert.match(floor.reasons.join(' '), /at least/);
+
+  const released = G.checkGrounding({ seen: SEEN, caption, tags: [], tagsRequired: false });
+  assert.equal(released.ok, true, released.reasons.join('; '));
+});
+
+test('turning the floor off does not turn the ceiling or the backing off', () => {
+  const caption = 'First time the puppy met the sea. Shallow water, sunset.';
+  const wall = G.checkGrounding({ seen: SEEN, caption, tags: ['#puppy', '#beach', '#sea', '#sand', '#water', '#sunset'], tagsRequired: false });
+  assert.equal(wall.ok, false, 'a page that asked for none cannot be answered with six');
+  assert.match(wall.reasons.join(' '), /no more than/);
+
+  const unbacked = G.checkGrounding({ seen: SEEN, caption, tags: ['#yacht'], tagsRequired: false });
+  assert.equal(unbacked.ok, false, 'an optional tag is still checked against the observation');
+  assert.match(unbacked.reasons.join(' '), /#yacht/);
+});
+
+test('the caption rules are untouched by the tag ruling', () => {
+  const r = G.checkGrounding({ seen: SEEN, caption: 'A luxury yacht cruise on the Amalfi Coast with Captain Mario.', tags: [], tagsRequired: false });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join(' '), /not supported by what it saw/);
+});
+
+test('an owner asking for no tags is recognised in the shapes an owner actually types', () => {
+  for (const text of [
+    'No hashtags.',
+    'no hashtags at all',
+    'do not use hashtags',
+    "don't add hashtags",
+    'without any tags',
+    'never add hashtags',
+    'zero hashtags',
+    '0 hashtags',
+    'hashtags: none',
+    'skip the tags',
+    'Write clean captions and do not use hashtags at all.',
+    'NO HASHTAGS',
+  ]) {
+    assert.equal(G.ownerAskedForNoTags(text), true, `${JSON.stringify(text)} is a demand for none`);
+  }
+});
+
+test('a count is not a zero, and a limit is not a refusal', () => {
+  for (const text of [
+    '',
+    'Always add 20 hashtags.',
+    'No more than 5 hashtags.',
+    'no trending tags',
+    'not too many hashtags',
+    'produce 20 to 25 relevant hashtags',
+    'add as many hashtags as possible',
+    'This page is about rescue dogs.',
+    'tags should be relevant, not generic',
+    'no emojis',
+  ]) {
+    assert.equal(G.ownerAskedForNoTags(text), false, `${JSON.stringify(text)} is not a demand for none`);
+  }
+});
+
+test('a non-string, a null and an object never read as a demand for none', () => {
+  for (const junk of [undefined, null, 0, false, [], { toString: () => 'no hashtags' }]) {
+    assert.equal(G.ownerAskedForNoTags(junk), false, String(junk));
+  }
+});
+

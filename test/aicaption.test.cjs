@@ -583,6 +583,18 @@ test('buildPrompt uses an already-sanitized custom prompt instead of capping it 
   const raw = buildPrompt('a puppy', 'v.mp4', 'Always add 20 hashtags.');
   assert.doesNotMatch(raw, /20 hashtags/, 'the last-resort cap for a caller that did not sanitize');
   assert.match(raw, new RegExp(`Custom instructions: Always add ${MIN_TAGS} to ${MAX_TAGS} hashtags\\.`));
+
+  // Pinned with the one input shape that can tell "used as given" from "matched again"
+  // (Task 5 fix 4). The sentence above this block could not: a wall-free Urdu instruction
+  // survives a second matcher run untouched, so the test passed with the double run in it.
+  // An object that says `neutralized: []` next to a count of 20 can only mean one thing -
+  // the caller already ran the matcher and chose to report nothing - and a second run here
+  // would rewrite it to "3 to 5 hashtags" behind the caller's back.
+  const alreadyRun = { text: 'Always add 20 hashtags.', neutralized: [] };
+  const pinned = buildPrompt('a puppy', 'v.mp4', alreadyRun);
+  assert.match(pinned, /Custom instructions: Always add 20 hashtags\./,
+    'the object form is used verbatim, so the cap can only have run once');
+  assert.doesNotMatch(pinned, new RegExp(`Custom instructions: Always add ${MIN_TAGS} to ${MAX_TAGS} hashtags`));
 });
 
 test('generateCaption reports a capped wall once, not twice', async () => {
@@ -608,5 +620,27 @@ test('the hashtag sanitizer lives with the bounds it enforces', () => {
   const G = require('../captionGrounding.cjs');
   assert.equal(typeof G.neutralizeHashtagDemand, 'function', 'captionGrounding owns MIN_TAGS/MAX_TAGS and the gate');
   assert.equal(A.neutralizeHashtagDemand, undefined, 'the module that owns HTTP keeps no copy of it');
+});
+
+// Task 5 fix 3: the guard that decides whether the file name is sent keyed off raw truthiness,
+// and every call site hands over `row.meta_context` exactly as the queue stores it - so a row
+// whose metadata was `"   "` (a real shape: metadata.json entries typed with a space) was
+// "context", re-admitted the name, and swapped the no-invention rule for the invention prompt.
+test('a whitespace-only context is no context: the file name stays out (Task 5 fix 3)', () => {
+  const blank = buildPrompt('   ', 'golden-retriever-beach-day.mp4', '');
+  assert.ok(!blank.includes('golden-retriever-beach-day.mp4'),
+    `"   " is not a description, so the name must not ride in beside it:\n${blank.split('\n').filter(l => l.includes('Video file')).join('\n')}`);
+  assert.match(blank, /do NOT name a subject/i, 'the honesty rule is the one that speaks');
+  assert.doesNotMatch(blank, /context for the video/, 'and no empty context is offered as if it were evidence');
+
+  for (const nothing of ['', '   ', '\n\t ', undefined, null]) {
+    const p = buildPrompt(nothing, 'a-rescue-dog-at-the-beach.mp4', '');
+    assert.ok(!p.includes('a-rescue-dog-at-the-beach.mp4'), `${JSON.stringify(nothing)} must not admit the name`);
+  }
+
+  // Real context still arrives, trimmed rather than padded with the caller's whitespace.
+  const real = buildPrompt('  a rescue dog at the beach  ', 'video-7.mp4', '');
+  assert.match(real, /Video file: video-7\.mp4/);
+  assert.match(real, /context for the video: a rescue dog at the beach/, 'the words the owner typed, without their stray spaces');
 });
 

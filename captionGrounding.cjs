@@ -179,6 +179,43 @@ function buildVisionPrompt({ pageName = '', ownerNote = '', customPrompt = '', f
   ].join('\n');
 }
 
+// ---------------------------------------------------------------- the owner's tag choice
+//
+// RULING-15. neutralizeHashtagDemand deliberately leaves a demand for NO hashtags alone - the
+// owner asking for less is not the bug - and then this module's own floor of 3 rejected every
+// such caption, so a page whose owner typed "no hashtags" posted its reels with no caption at
+// all and no explanation. The fix is not a weaker floor: it is telling the floor what the owner
+// asked for, which only a reader of the owner's own text can do. So this predicate exists here,
+// beside MIN_TAGS and the gate that uses it, and returns a boolean the caller passes on as
+// `tagsRequired`.
+//
+// Deliberately narrow. It reads the shapes an owner types when they want none, and it does NOT
+// read a count as a zero: "no more than 5 hashtags" and "not too many hashtags" are limits, and
+// the word between the negation and the noun is exactly what distinguishes the two. A phrasing
+// this misses behaves as it did before the ruling (the floor applies); the direction of the
+// mistake is a caption with hashtags the owner did not want, never a reel that lost its caption.
+const ZERO_CUE = String.raw`no|not|never|zero|without|nil|none|0|avoid|skip|omit|exclude|drop|stop|quit|don'?t|dont|do\s+not|does\s+not|can'?t|cannot|refrain|refuse|ban|forbid`;
+// 'more', 'most', 'many', 'fewer', 'less' and 'than' are NOT here on purpose: they are what a
+// limit looks like, and letting one through would turn "no more than 5 hashtags" into a refusal.
+const ZERO_FILLER = String.raw`any|all|at\s+all|the|really|just|please|additional|other|further|these|those|such`;
+const ZERO_VERB = String.raw`use|using|used|add|adding|include|including|appending|append|insert|put|writing|write|posting|post|create|make|have|want|need|bother(?:\s+with)?|with`;
+const ZERO_TAG_SHAPES = [
+  // "no hashtags", "without any tags", "skip the tags", "0 hashtags", "don't add hashtags"
+  // The `(?:...)[\s,]+` and `(?:...)\s+` groupings are not fussiness: alternation binds loosest
+  // of all, so an unwrapped `a|b|c\s+` puts the whitespace on `c` only, and every multi-word
+  // owner sentence then fails to match.
+  new RegExp(String.raw`\b(?:${ZERO_CUE})\b[,\s:]*(?:(?:${ZERO_FILLER})[\s,]+)*(?:(?:${ZERO_VERB})\s+)?(?:hashtags?|tags?)\b`, 'i'),
+  // "hashtags: none", "tags are not wanted"
+  new RegExp(String.raw`\b(?:hashtags?|tags?)\b[,\s:]*(?:are\s+)?(?:not\s+(?:wanted|needed|required|necessary|allowed)|none|zero)\b`, 'i'),
+];
+
+function ownerAskedForNoTags(text) {
+  // Only the owner's own words, and only as text: a number or an object with a toString is a
+  // caller mistake, and reading a demand out of it would drop tags from a page that never asked.
+  if (typeof text !== 'string' || !text.trim()) return false;
+  return ZERO_TAG_SHAPES.some((re) => re.test(text));
+}
+
 function tagList(tags) {
   const raw = Array.isArray(tags) ? tags : String(tags || '').split(/[\s,]+/);
   const cleaned = raw.map(t => String(t).trim().replace(/^#*/, '').replace(/\s+/g, '')).filter(Boolean)
@@ -238,7 +275,14 @@ function splitsIntoEvidence(text, start, evidenceStems, maxPart, failed) {
 // own words. Counting shared content words is a blunt test, and deliberately so: it
 // lets a paraphrase through (finding 2 is about making that true of inflected forms as
 // well) and stops an invented story cold.
-function checkGrounding({ seen = '', caption = '', tags = [], ownerNote = '' } = {}) {
+//
+// `tagsRequired` is RULING-15's seam: the caller passes false when the page owner's own
+// instructions asked for no hashtags. It relaxes the FLOOR only. The ceiling and the rule
+// that every tag must be backed by the observation stay on, so honouring "none" cannot be
+// used to post a wall or to smuggle a tag nobody saw, and every caption rule above it is
+// untouched. The default is the app's own 3-to-5 rule, exactly as it was.
+function checkGrounding({ seen = '', caption = '', tags = [], ownerNote = '', tagsRequired = true } = {}) {
+  const needTags = tagsRequired !== false;
   const reasons = [];
   const body = String(caption || '').trim();
   if (body.length < MIN_CAPTION_CHARS) reasons.push('caption came back too short to post');
@@ -270,7 +314,7 @@ function checkGrounding({ seen = '', caption = '', tags = [], ownerNote = '' } =
     }
   }
 
-  if (tags.length < MIN_TAGS) reasons.push(`needs at least ${MIN_TAGS} hashtags, got ${tags.length}`);
+  if (needTags && tags.length < MIN_TAGS) reasons.push(`needs at least ${MIN_TAGS} hashtags, got ${tags.length}`);
   if (tags.length > MAX_TAGS) reasons.push(`needs no more than ${MAX_TAGS} hashtags, got ${tags.length}`);
   // A tag may come from the owner's note as readily as from the frame - "#rescue" on
   // a clip the owner labelled a rescue is not an invention. Every offending tag is
@@ -298,4 +342,4 @@ function assembleCaption({ caption = '', tags = [] } = {}) {
   return line ? `${body}\n\n${line}` : body;
 }
 
-module.exports = { MIN_TAGS, MAX_TAGS, neutralizeHashtagDemand, buildVisionPrompt, normaliseParsed, checkGrounding, assembleCaption };
+module.exports = { MIN_TAGS, MAX_TAGS, neutralizeHashtagDemand, ownerAskedForNoTags, buildVisionPrompt, normaliseParsed, checkGrounding, assembleCaption };

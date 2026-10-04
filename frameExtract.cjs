@@ -33,11 +33,20 @@ const PART_SUFFIX = '.part'; // the decode lands here, and only a finished decod
 const MIN_REUSABLE_BYTES = 500;
 const NOTE_LIMIT = 300;
 
-// What ffprobe/ffmpeg print when the file simply is not there. Deciding "missing" from the
-// decoder's own words is deliberate: any other signal has to ask WHICH runner the caller
-// passed, and a caller that wraps the probe in a retry or logging shim would then be told
-// every deleted clip is a corrupt video.
-const FILE_ABSENT_RE = /no such file or directory|no such file|does not exist|cannot locate file|system cannot find the file/i;
+// What ffprobe/ffmpeg say when the file simply is not there, in the shape this machine's
+// ffprobe actually writes it - `<path>: No such file or directory`, verified against
+// tools/bin/ffprobe.exe, where a missing file, a missing folder and a missing drive all say
+// exactly that. Deciding "missing" from the decoder's own words is deliberate: any other
+// signal has to ask WHICH runner the caller passed, and a caller that wraps the probe in a
+// retry or logging shim would then be told every deleted clip is a corrupt video.
+//
+// The anchor is load-bearing. The error text also contains the caller's file path twice - once
+// in the echoed command line and once in the tool's own sentence - so the previous unanchored
+// version classified EVERY probe failure on a clip that lives in a folder named
+// `no such file or directory` as missing-file, and the owner was told the file was gone when it
+// was on disk and merely unreadable. A path cannot contain a colon on Windows, and requiring
+// `:` before the phrase and end-of-line after it means only the tool's own sentence can match.
+const FILE_ABSENT_RE = /:\s*(?:no such file(?: or directory)?|file not found|system cannot find the path|cannot locate file)\s*$/im;
 
 // `scale=-2:720` - what this used to do - fixes the HEIGHT, so a landscape 1920x1080 clip
 // came back as 1280x720: about 1.8x the pixels and 2.5x the bytes of a portrait frame, while
@@ -117,10 +126,33 @@ const runFfmpegDefault = async ({ ffmpeg, filePath, at, outPath }) => {
 };
 
 // The first line of whatever the tool said - that is the part a non-technical owner can act on.
+//
+// `String(err)` used to be the last resort here, and it threw on an error object built with a
+// null prototype (no toString, no valueOf). describeError runs INSIDE extractFrames' own catch
+// blocks, so that throw escaped as a rejected promise and broke the resolves-always contract
+// every caller relies on - captionCompose hands this module to `deps.frames` and has no
+// rejection to catch. A failure to describe an error is never worth losing the contract for.
+function asText(value) {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  try { return String(value); } catch { return ''; }
+}
+
 function describeError(err) {
   if (!err) return '';
-  const raw = typeof err === 'string' ? err : (err.stderr || err.message || String(err));
-  return String(raw).split(/\r?\n/).map(s => s.trim()).filter(Boolean).join(' | ').slice(0, NOTE_LIMIT);
+  const raw = typeof err === 'string' ? err : (err?.stderr ?? err?.message ?? '');
+  return asText(raw).split(/\r?\n/).map(s => s.trim()).filter(Boolean).join(' | ').slice(0, NOTE_LIMIT);
+}
+
+// Which sentence decides "the file is not there": the tool's own, not describeError's output.
+// describeError joins the lines with ` | `, which buries the phrase mid-line and destroys the
+// end-of-line anchor above; and the message it builds also repeats the caller's path from the
+// echoed command line, which is how a folder named "no such file or directory" used to make
+// every corrupt clip look deleted.
+function probeSaidMissingFile(err) {
+  if (!err) return false;
+  const raw = typeof err === 'string' ? err : (err?.stderr ?? err?.message ?? '');
+  return FILE_ABSENT_RE.test(asText(raw));
 }
 
 // A frame from an earlier run may be reused only if it is big enough to be a picture at all.
@@ -149,7 +181,7 @@ async function extractFrames({ ffmpeg, ffprobe, filePath, dir, key = 'x', reason
   let info;
   try { info = await runProbe({ ffprobe, filePath }); } catch (err) {
     const said = describeError(err);
-    return fail(FILE_ABSENT_RE.test(said) ? 'missing-file' : 'unreadable-video', said || 'the video could not be read');
+    return fail(probeSaidMissingFile(err) ? 'missing-file' : 'unreadable-video', said || 'the video could not be read');
   }
   const stamps = frameTimestamps(info && info.duration);
   if (!stamps.length) {

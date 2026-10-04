@@ -43,15 +43,21 @@ function buildPrompt(context, fileName, customPrompt) {
   const custom = customPrompt && typeof customPrompt === 'object' && typeof customPrompt.text === 'string'
     ? customPrompt.text.trim()
     : neutralizeHashtagDemand(typeof customPrompt === 'string' ? customPrompt.trim() : '').text;
+  // Trimmed once, and it is the trimmed value that decides: every production call site hands
+  // over `row.meta_context` exactly as the queue stores it, and metadata.json entries typed as
+  // a space are common. A whitespace-only context is NO context - raw truthiness on it used to
+  // re-admit the file name two lines below the rule that forbids inventing a subject, and then
+  // offered the blank as "the context for the video".
+  const ctx = String(context ?? '').trim();
   return [
     'You are an expert social media copywriter who writes long, viral, high-engagement Facebook Reels captions.',
     // A file name is something the model WAS given, and `golden-retriever-beach-day.mp4` is
     // exactly the kind of subject the no-context rule two lines below forbids it from naming.
     // So it is not sent at all when there is nothing else to describe, and when there is it
     // is sent labelled as what it is: a label, not evidence.
-    ...(context ? [`Video file: ${fileName} - the file name says nothing about what is in it; describe only the context below.`] : []),
-    context
-      ? `This is the AI-video generation prompt / context for the video: ${context}`
+    ...(ctx ? [`Video file: ${fileName} - the file name says nothing about what is in it; describe only the context below.`] : []),
+    ctx
+      ? `This is the AI-video generation prompt / context for the video: ${ctx}`
       : 'The owner has not described this video and you cannot see it. Write a short, honest caption that works for any clip on this page, and do NOT name a subject, place, product or event you were not given.',
     '',
     'DEFAULT STYLE — follow this only where the custom instructions at the end do not say otherwise:',

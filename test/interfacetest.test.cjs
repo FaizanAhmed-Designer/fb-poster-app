@@ -16,7 +16,11 @@ function pairsOf(file) {
   const out = [];
   let m;
   while ((m = DESTRUCTURE.exec(src)) !== null) {
-    const names = m[1].split(',').map(s => s.trim().split(':').pop()).filter(Boolean);
+    // `DEFAULT_DEPS: DEFAULT_CAPTION_DEPS` asks the module for DEFAULT_DEPS and binds it
+    // locally under the other name, so the LEFT side is what has to exist in the exports -
+    // checking the right side would report a working app as broken. server.cjs's caption
+    // require is the alias this rule is written for.
+    const names = m[1].split(',').map(s => s.trim().split(':')[0]).filter(Boolean);
     out.push({ module: m[2], names });
   }
   DESTRUCTURE.lastIndex = 0;

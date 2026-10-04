@@ -354,7 +354,7 @@ const { startMonitor, getMonitorSnapshot, recordEvent } = require('./monitor.cjs
 
 const { DEFAULT_SETTINGS, AI_MODELS, DAY_KEYS, mergeSettings, validatePattern, validateWeeklyPattern, planSchedule, capacityInRange, slotsForDay, formatInZone, zonedDayParts, nextFreeStart } = require('./scheduling.cjs');
 const { getUsage24h, getUsage1h } = require('./limits.cjs');
-const { generateCaption, formatCaption } = require('./aicaption.cjs');
+const { composeCaptionForRow, runCaptionBatch, DEFAULT_DEPS: DEFAULT_CAPTION_DEPS, GROUND_REASONS } = require('./captionCompose.cjs');
 const accounts = require('./accounts.cjs');
 const license = require('./licenseClient.cjs');
 const { notifyChannels } = require('./notify.cjs');
@@ -391,6 +391,73 @@ function stopPowerWatcher() {
 // Per-page settings resolver (each page keeps its own schedule/pattern).
 async function getSettings(pageId) {
   return accounts.getPageSettings(pageId, LOCAL_USER);
+}
+
+// ---------- Captions: one behaviour, three triggers ----------
+//
+// The folder import, the per-row button and "AI captions for all" all used to hand-roll the
+// same text call with the same invented-from-a-file-name result. They now share
+// composeCaptionForRow for the decision and writeCaptionOutcome for the row, so there is one
+// answer to "what does a caption cost this app" and one place that writes it.
+//
+// The five grounding columns go out in ONE statement: a row whose caption says one thing and
+// whose caption_reason says another is a row the owner cannot read. On a refusal the columns
+// keep the values the row already had, because a failed attempt must neither delete a caption
+// the owner typed nor re-label it as machine-made - and `caption` is never set to anything this
+// path did not vouch for.
+//
+// Nothing here can stop a post. A caption is written or it is not, and the reel goes either
+// way; that is the ruling the design doc records, and it is why the routes answer 200 with a
+// reason instead of 5xx when the model refuses to describe the clip.
+function captionOutcome(row, r) {
+  const ok = r.ok === true;
+  return {
+    caption: String(ok ? (r.caption || '') : ((row && row.caption) || '')).slice(0, 2200),
+    // The observation is kept even on a refusal (that is what the owner reads to explain the
+    // clip themselves), and a row that timed out keeps whatever it saw on an earlier pass.
+    seen: String(r.seen || (row && row.seen) || ''),
+    source: ok ? 'vision' : String((row && row.caption_source) || ''),
+    grounded: ok ? true : (row && row.caption_grounded) === true,
+    // A reason outside the known set is a bug upstream, and 'not-grounded' is the honest
+    // translation of "we cannot vouch for this": the queue never renders a word it has no
+    // sentence for.
+    reason: ok ? '' : (GROUND_REASONS.has(r.reason) ? r.reason : 'not-grounded'),
+  };
+}
+
+async function writeCaptionOutcome(row, r) {
+  const o = captionOutcome(row, r);
+  try {
+    await pool.query(
+      `update queue set caption = $2, seen = $3, caption_source = $4, caption_grounded = $5, caption_reason = $6
+        where id = $1 and user_id = $7 and status in ('queued','failed')`,
+      [row.id, o.caption, o.seen, o.source, o.grounded, o.reason, LOCAL_USER]
+    );
+  } catch (e) {
+    // A row that was deleted mid-import, or a database that is down, is not a reason to throw
+    // in the middle of someone's folder sync. The caption is missing; the reel still posts.
+    logWarn('caption write failed', { row: row.id, error: String(e.message || e).slice(0, 200) });
+  }
+  return o;
+}
+
+async function runCaption(row, pageId, deps = DEFAULT_CAPTION_DEPS, opts = {}) {
+  const s = await getSettings(pageId);
+  const page = await validPageId(pageId);
+  const r = await composeCaptionForRow(row, { ...s, pageName: (page && page.name) || '' }, deps, opts);
+  await writeCaptionOutcome(row, r);
+  if (!r.ok) logWarn('caption not grounded', { row: row.id, reason: r.reason, detail: String(r.detail || '').slice(0, 240) });
+  return r;
+}
+
+// The batch body both batch triggers call. Sequential, one per-clip deadline, and a whole-run
+// budget so an import of 25 clips cannot caption until tomorrow - the rows past the budget get
+// `caption-timeout` on the record rather than silence.
+async function captionRows(rows, pageId) {
+  return runCaptionBatch(rows, {
+    composeOne: (row, opts) => runCaption(row, pageId, DEFAULT_CAPTION_DEPS, opts),
+    refuseOne: async (row, r) => { await writeCaptionOutcome(row, r); },
+  });
 }
 
 // ---------- Accounts (each account holds one token + its pages) ----------
@@ -661,22 +728,20 @@ function resolveMeta(lut, fileName) {
   return hit || null;
 }
 
+// The folder-import trigger. One query for the rows instead of one per clip, then the shared
+// batch: the same deadline, the same budget, the same five columns as the two button triggers.
+// It stays fire-and-forget - the import has already answered the user, and a caption is not
+// something a folder load should make them watch.
 async function autoGenerateCaptions(ids, pageId) {
   const s = await getSettings(pageId);
-  if (!s.ai_enabled || !s.ai_api_key) return;
-  let first = true;
-  for (const id of ids) {
-    try {
-      const { rows } = await pool.query(`select * from queue where id = $1 and status = 'queued'`, [id]);
-      const row = rows[0];
-      if (!row || row.caption) continue;
-      if (!first) await new Promise(r => setTimeout(r, 1500));
-      first = false;
-      const parsed = await generateCaption({ apiKey: s.ai_api_key, model: s.ai_model, context: row.meta_context, fileName: row.file_name, customPrompt: s.ai_prompt });
-      await pool.query(`update queue set caption = $2 where id = $1 and status = 'queued'`, [id, formatCaption(parsed).slice(0, 2200)]);
-      console.log(`[AI] caption generated for ${row.file_name}`);
-    } catch (e) { console.error('[AI] caption failed', id, e.message); }
-  }
+  if (!s.ai_enabled || !s.ai_api_key) return { done: 0, grounded: 0, refused: 0, failed: [], ms: 0 };
+  const { rows } = await pool.query(
+    `select * from queue where id = ANY($1::uuid[]) and user_id = $2 and status = 'queued' and caption = '' order by created_at`,
+    [ids, LOCAL_USER]
+  );
+  const report = await captionRows(rows, pageId);
+  for (const f of report.failed) logWarn('[AI] caption not written', { row: f.id, reason: f.reason });
+  return report;
 }
 
 app.post('/api/folder/verify', async (req, res) => {
@@ -1231,23 +1296,49 @@ app.patch('/api/queue/:id/caption', async (req, res) => {
   } catch (e) { failRoute(req, res, e, 500); }
 });
 
+// One clip, on request. Answers 200 even when the caption was refused: the reel still posts,
+// and the queue shows why the caption is empty. A 4xx/5xx here would read as "the app broke",
+// which is the opposite of what happened.
 app.post('/api/queue/:id/ai-caption', async (req, res) => {
   try {
     const pageId = String(req.body?.pageId || '');
-    const s = await getSettings(pageId);
-    if (!s.ai_api_key) return res.status(400).json({ error: 'AI API key not set — add your Groq API key in Settings' });
-    const { rows } = await pool.query(`select * from queue where id = $1 and user_id = $2 and page_id = $3 and status in ('queued','failed')`, [req.params.id, LOCAL_USER, pageId]);
-    if (!rows.length) return res.status(404).json({ error: 'Video not found on this page' });
-    const row = rows[0];
-    const parsed = await generateCaption({ apiKey: s.ai_api_key, model: s.ai_model, context: row.meta_context, fileName: row.file_name, customPrompt: s.ai_prompt });
-    const caption = formatCaption(parsed).slice(0, 2200);
-    await pool.query(`update queue set caption = $2 where id = $1`, [row.id, caption]);
-    res.json({ ok: true, caption });
+    const row = await getRowForPage(req.params.id, pageId);
+    if (!row || !['queued', 'failed'].includes(row.status)) return res.status(404).json({ error: 'Video not found on this page' });
+    const r = await runCaption(row, pageId);
+    res.json({
+      ok: r.ok === true,
+      reason: r.ok ? '' : r.reason,
+      detail: String(r.detail || ''),
+      caption: r.caption || '',
+      seen: r.seen || '',
+      modelNote: String(r.modelNote || ''),
+    });
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
 });
 
+// The owner's own words are always trusted - that is the point of asking instead of guessing.
+// No gate, no provider, no ffmpeg: whoever watched the clip outranks whatever a model inferred
+// from three frames of it. Marked 'owner' and grounded so the queue never shows it as a guess.
+app.post('/api/queue/:id/caption-owner', async (req, res) => {
+  const pageId = String(req.body?.pageId || '');
+  const row = await getRowForPage(req.params.id, pageId);
+  if (!row) return res.status(404).json({ error: 'Video not found on this page' });
+  const text = String(req.body?.text || '').trim().slice(0, 2200);
+  if (!text) return res.status(400).json({ error: 'Type one line about the clip first.' });
+  const { rowCount } = await pool.query(
+    `update queue set caption = $2, caption_source = 'owner', caption_grounded = true, caption_reason = ''
+      where id = $1 and user_id = $3 and page_id = $4 and status in ('queued','failed')`,
+    [row.id, text, LOCAL_USER, pageId]
+  );
+  // A row that moved out of the queue between the read and the write is not captioned, and the
+  // owner is told rather than shown a saved- confirmation for a caption that went nowhere.
+  if (!rowCount) return res.status(404).json({ error: 'Video not found on this page' });
+  res.json({ ok: true, caption: text });
+});
+
+// Every caption this page is missing, in order, under one run budget.
 app.post('/api/queue/ai-caption-all', async (req, res) => {
   try {
     const pageId = String(req.body?.pageId || '');
@@ -1259,20 +1350,23 @@ app.post('/api/queue/ai-caption-all', async (req, res) => {
       `select * from queue where user_id = $1 and page_id = $2 and status in ('queued','failed')${regenerate ? '' : ` and caption = ''`} order by created_at`,
       [LOCAL_USER, pageId]
     );
-    let done = 0, failed = 0;
-    let first = true;
-    let firstErr = '';
-    for (const row of rows) {
-      try {
-        if (!first) await new Promise(r => setTimeout(r, 1500));
-        first = false;
-        const parsed = await generateCaption({ apiKey: s.ai_api_key, model: s.ai_model, context: row.meta_context, fileName: row.file_name, customPrompt: s.ai_prompt });
-        await pool.query(`update queue set caption = $2 where id = $1 and status in ('queued','failed')`, [row.id, formatCaption(parsed).slice(0, 2200)]);
-        done++;
-      } catch (e) { failed++; if (!firstErr) firstErr = (e && e.message) || String(e); }
-    }
-    if (firstErr) logError('ai-caption-all failed', { message: firstErr });
-    res.json({ ok: true, generated: done, failed, total: rows.length, error: firstErr || undefined });
+    const report = await captionRows(rows, pageId);
+    // `generated`/`failed`/`total` are what the toast reads today and they keep their meaning:
+    // `failed` stays a COUNT, because `showToast(\`AI: ${r.generated} generated, ${r.failed}
+    // failed\`)` would print [object Object] for an array. The per-row detail is new, next to it,
+    // so the queue can say WHICH clip and WHY instead of "7 failed".
+    if (report.failed.length) logWarn('ai-caption-all finished with refusals', { page: pageId, failed: report.failed.length, refused: report.refused, ms: report.ms });
+    res.json({
+      ok: true,
+      generated: report.grounded,
+      failed: report.failed.length,
+      total: rows.length,
+      grounded: report.grounded,
+      refused: report.refused,
+      results: report.failed,
+      ms: report.ms,
+      error: report.failed.length ? `${report.failed.length} refused, first: ${report.failed[0].reason}` : undefined,
+    });
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
