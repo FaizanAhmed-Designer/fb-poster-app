@@ -3,7 +3,16 @@ const fs = require('fs');
 const crypto = require('crypto');
 const express = require('express');
 const multer = require('multer');
-require('dotenv').config({ path: process.env.DOTENV_CONFIG_PATH });
+require('dotenv').config({ path: process.env.DOTENV_CONFIG_PATH, override: true });
+
+// An installed bundle keeps uploads/backups/logs in %LOCALAPPDATA%\FBPoster via
+// the provisioned .env, which the Start Menu shortcut passes as DOTENV_CONFIG_PATH.
+// Running it with `node server.cjs` instead would silently write mutable state
+// into Program Files, so refuse rather than scatter data there.
+if (!process.env.DOTENV_CONFIG_PATH && fs.existsSync(path.join(__dirname, 'runtime'))) {
+  console.error('[FB-POSTER] Refusing to start: this looks like an installed copy but DOTENV_CONFIG_PATH is not set. Launch it via the "FB Poster" Start Menu shortcut (Start-FBPoster.cmd), not by running node directly.');
+  process.exit(2);
+}
 
 const { logInfo, logWarn, logError } = require('./logger.cjs');
 const { pool, init } = require('./localdb.cjs');
@@ -20,6 +29,9 @@ process.on('unhandledRejection', (reason) => {
 async function gracefulShutdown(signal) {
   logWarn(`Received ${signal} — shutting down gracefully`);
   try {
+    // A keep-alive socket stuck mid-stream can make server.close() never call
+    // back; unref'd, this only fires when shutdown would otherwise wedge.
+    const force = setTimeout(() => process.exit(0), 5000); force.unref();
     stopScheduler();
     stopMonitor();
     if (httpServer) {
@@ -93,8 +105,12 @@ app.get('/health', (req, res) => res.json({ ok: true, service: 'fb-poster', now:
 app.get('/ready', async (req, res) => {
   try {
     const snap = getMonitorSnapshot();
+    // The system-report UI reads monitor.healthy / last_tick_age_ms off /ready,
+    // so derive them here exactly as /api/monitor/status does.
+    const ageMs = snap.last_tick_at ? Date.now() - new Date(snap.last_tick_at).getTime() : null;
+    const monitor = { ...snap, last_tick_age_ms: ageMs, healthy: snap.started && ageMs != null && ageMs < 5 * 60_000 && snap.last_tick_ok };
     const { rows } = await pool.query('select 1');
-    res.json({ ok: rows.length === 1, db: true, monitor: snap });
+    res.json({ ok: rows.length === 1, db: true, monitor });
   } catch (e) {
     res.status(503).json({ ok: false, db: false, error: e.message });
   }
@@ -199,7 +215,11 @@ app.get('/api/monitor/events.csv', async (req, res) => {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="monitor-events.csv"');
     res.send(lines.join('\n'));
-  } catch (e) { res.status(500).send(`error: ${e.message}`); }
+  } catch (e) {
+    // Keep the CSV error body (this endpoint answers a download link), but log it.
+    logError('HTTP error', { status: 500, method: req.method, path: req.path, message: e.message });
+    if (!res.headersSent) res.status(500).send(`error: ${e.message}`);
+  }
 });
 
 function parseSemver(v) {
@@ -606,7 +626,7 @@ app.post('/api/folder/load', async (req, res) => {
     const result = await importFolder(folder, pageId, page);
     res.json(result);
   } catch (e) {
-    res.status(e.httpStatus || 500).json({ error: e.message });
+    failRoute(req, res, e, e.httpStatus || 500);
   }
 });
 
@@ -757,7 +777,7 @@ app.post('/api/folder/sync', async (req, res) => {
     const result = await importFolder(s.sync_folder, pageId, page);
     res.json({ ...result, syncFolder: s.sync_folder });
   } catch (e) {
-    res.status(e.httpStatus || 500).json({ error: e.message });
+    failRoute(req, res, e, e.httpStatus || 500);
   }
 });
 
@@ -1558,7 +1578,11 @@ init().then(() => {
   httpServer.timeout = 30000;
   httpServer.keepAliveTimeout = 65000;
   httpServer.headersTimeout = 66000;
-  httpServer.on('error', (err) => console.error('[FB-POSTER] Server error:', err));
+  httpServer.on('error', (err) => {
+    logError('HTTP listen error', { code: err.code, message: err.message });
+    if (err.code === 'EADDRINUSE') { console.error(`[FB-POSTER] Port ${PORT} is already in use — is another FB Poster instance already running?`); process.exit(2); }
+    process.exit(1);
+  });
 }).catch(e => {
   // Turn cryptic pg driver errors into a clear, actionable message so a boot
   // failure explains itself instead of silently restart-looping.
@@ -1601,9 +1625,9 @@ function startFolderSync() {
         const page = await validPageId(r.page_id);
         if (!page) continue;
         try { await importFolder(r.sync_folder, r.page_id, page); }
-        catch (e) { console.error(`[SYNC] ${r.page_id} failed:`, e.message); }
+        catch (e) { logError('[SYNC] page import failed', { page: r.page_id, error: e.message }); }
       }
-    } catch (e) { console.error('[SYNC] tick failed:', e.message); }
+    } catch (e) { logError('[SYNC] tick failed', { error: e.message }); }
   };
   setInterval(() => { tick().catch(() => {}); }, 5 * 60 * 1000);
 }

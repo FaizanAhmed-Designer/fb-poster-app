@@ -1027,8 +1027,9 @@ $('loadFolder').onclick = async () => {
     if (r.previouslyDeleted) parts.push(`${r.previouslyDeleted} previously deleted (skipped)`);
     if (r.skipped) parts.push(`${r.skipped} non-mp4`);
     if (r.tooBig) parts.push(`${r.tooBig} too large`);
+    if (r.errors) parts.push(`${r.errors} unreadable (see logs)`);
     $('uploadMsg').textContent = parts.join(' · ') || 'Nothing found.';
-    $('uploadMsg').className = 'chip ok';
+    $('uploadMsg').className = r.errors ? 'chip warn' : 'chip ok';
     // Auto-schedule already timed these rows, so only untimed drafts need spreading.
     const next = (r.queued && !r.scheduled) ? '. Next: Spread All Queued in Step 3.' : '';
     showToast(`${r.page}: ${parts.join(' · ') || 'Nothing found'}${next}`, r.queued ? 'success' : 'info');

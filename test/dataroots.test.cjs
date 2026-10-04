@@ -32,6 +32,6 @@ test('logger.cjs LOG_DIR honors LOG_DIR env with a __dirname fallback', () => {
 
 test('server.cjs loads the data-dir .env via DOTENV_CONFIG_PATH', () => {
   const s = read('server.cjs');
-  assert.match(s, /require\('dotenv'\)\.config\(\{\s*path:\s*process\.env\.DOTENV_CONFIG_PATH\s*\}\)/,
+  assert.match(s, /require\('dotenv'\)\.config\(\{\s*path:\s*process\.env\.DOTENV_CONFIG_PATH[^)]*\}\)/,
     "server.cjs must pass DOTENV_CONFIG_PATH to dotenv.config({path}) — dotenv 17's plain config() ignores the env var");
 });
