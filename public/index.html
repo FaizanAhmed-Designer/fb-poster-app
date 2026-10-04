@@ -251,6 +251,25 @@
           <span id="limitChip" class="chip"></span>
         </div>
 
+        <!-- ONE guided path. Everything below it stays available, but this is the
+             only route a first-time user needs to follow. -->
+        <section class="card setup-guide-card" id="setupGuide">
+          <div class="card-header">
+            <div class="card-icon green">🧭</div>
+            <div>
+              <div class="step-num">Start here</div>
+              <h2>Set up auto-posting</h2>
+            </div>
+          </div>
+          <p class="sub">Five steps, in order. Finish one and the next lights up. Nothing posts until you say so.</p>
+          <ol class="setup-steps" id="setupSteps"></ol>
+          <div class="setup-actions">
+            <button id="setupNext" class="primary"><span class="spinner"></span><span class="btn-text">Do the next step</span></button>
+            <button id="setupStart" class="ghost" title="Saves your times, checks the token can still post, then puts every queued video on those times."><span class="spinner"></span><span class="btn-text">Start auto-pilot</span></button>
+          </div>
+          <p class="setup-note" id="setupNote"></p>
+        </section>
+
         <section class="card" id="settingsCard">
           <div class="card-header">
             <div class="card-icon amber">⚙️</div>
@@ -310,7 +329,7 @@
               <button id="saveSettings" class="primary"><span class="spinner"></span><span class="btn-text">Save Settings</span></button>
             </div>
           </div>
-          <p class="sub" style="margin:8px 0 0;font-size:12px;">💡 <b>Off (recommended):</b> imported videos wait as <b>Drafts</b> and post nothing until you hit “Post All Now” or “Spread All Queued”. <b>On:</b> videos auto-schedule to these times right after import.</p>
+          <p class="sub" style="margin:8px 0 0;font-size:12px;">💡 <b>Off:</b> imported videos wait as <b>Drafts</b> and nothing posts until you press <b>Start auto-pilot</b> at the top. <b>On:</b> videos get a time from the pattern above as soon as they are imported.</p>
           <div id="settingsMsg" class="chip" style="margin-top:8px;"></div>
         </section>
 
@@ -399,19 +418,24 @@
             <span id="queueCount" class="chip"></span>
           </div>
           <div id="preflight" class="preflight" hidden></div>
-          <p class="sub" style="margin-top:6px;">Videos start as <b>Drafts</b> (nothing posts automatically). Give them times with <b>“Spread All Queued”</b> below, or hit <b>“Post All Now”</b> to start posting one-by-one at safe intervals. Each row’s time box lets you fine-tune a single video.</p>
+          <p class="sub" style="margin-top:6px;">Videos wait here as <b>Drafts</b> until you press <b>Start auto-pilot</b> at the top — that gives every one of them a time from your saved pattern. To post the first one immediately instead, use <b>More queue actions</b> below. Each row’s time box lets you fine-tune a single video.</p>
           <div class="row-between" style="margin-top:8px;">
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;"><input type="checkbox" id="selectAll"> Select All</label>
             <div style="display:flex;gap:8px;">
               <button id="refreshQueue" class="ghost">🔄 Refresh</button>
-              <button id="aiCaptionAll" class="ghost"><span class="spinner"></span><span class="btn-text">🤖 AI Captions</span></button>
-              <button id="clearPosted" class="ghost"><span class="spinner"></span><span class="btn-text">🧹 Clear Posted</span></button>
               <button id="deleteSelected" class="danger" disabled>Delete Selected</button>
-              <span id="scheduleGuard" class="chip warn" title="Spreading now would use the times already saved, not the ones you just typed. Save Settings in Step 1 first." hidden>⚠ Save Step 1 first</span>
-              <button id="scheduleAll" class="ghost" title="Gives every queued video on this page a time from the Step 1 pattern. Nothing is posted."><span class="spinner"></span><span class="btn-text">⚡ Spread All Queued</span></button>
-              <button id="postAll" class="primary"><span class="spinner"></span><span class="btn-text">Post All Now</span></button>
+              <span id="scheduleGuard" class="chip warn" title="Your typed times are not saved yet. Use Start auto-pilot above — it saves them and puts every queued video on them." hidden>⚠ Times not saved</span>
             </div>
           </div>
+          <details class="more-options">
+            <summary>More queue actions</summary>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+              <button id="scheduleAll" class="ghost" title="Gives every queued video on this page a time from the Step 1 pattern. Nothing is posted. Use “Start auto-pilot” above unless you only want this one step."><span class="spinner"></span><span class="btn-text">⚡ Apply saved times only</span></button>
+              <button id="postAll" class="ghost"><span class="spinner"></span><span class="btn-text">Post one now, rest on schedule</span></button>
+              <button id="aiCaptionAll" class="ghost"><span class="spinner"></span><span class="btn-text">🤖 AI Captions</span></button>
+              <button id="clearPosted" class="ghost"><span class="spinner"></span><span class="btn-text">🧹 Clear Posted</span></button>
+            </div>
+          </details>
           <div class="tabs" id="queueTabs">
             <button class="tab active" data-tab="all">All <span class="tab-count" id="countAll">0</span></button>
             <button class="tab" data-tab="queued">Queued <span class="tab-count" id="countQueued">0</span></button>
@@ -513,7 +537,7 @@
               <h2>Schedule Planner</h2>
             </div>
           </div>
-          <p class="sub">Drag any video to a different day to reschedule it. <b>“Campaign Spread”</b> auto-distributes every queued video on this page, but only inside the Start/End dates beside it.</p>
+          <p class="sub">Drag any video to a different day to reschedule it. <b>“Start auto-pilot”</b> above puts every queued video on your saved times. Campaign Spread does the same thing but only inside a date range you choose.</p>
 
           <div class="planner-toolbar">
             <div class="planner-range">
@@ -525,16 +549,19 @@
                 </select>
               </label>
             </div>
-            <div class="planner-bulk">
+          </div>
+          <details class="more-options">
+            <summary>Campaign spread (pick a date range)</summary>
+            <div class="planner-bulk" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
               <label>Start
                 <input type="date" id="campaignStart">
               </label>
               <label>End (optional)
                 <input type="date" id="campaignEnd">
               </label>
-              <button id="bulkSpread" class="primary sm" title="Same spread as the Queue tab, but confined to the Start/End dates beside it — leave End blank to run open-ended."><span class="spinner"></span><span class="btn-text">📅 Campaign Spread</span></button>
+              <button id="bulkSpread" class="primary sm" title="Same spread as “Apply saved times”, but confined to the Start/End dates beside it — leave End blank to run open-ended."><span class="spinner"></span><span class="btn-text">📅 Campaign Spread</span></button>
             </div>
-          </div>
+          </details>
           <div id="bulkMsg" class="chip" style="margin:8px 0;"></div>
           <div id="previewGrid"></div>
         </section>

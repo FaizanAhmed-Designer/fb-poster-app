@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-const state = { accounts: [], pages: [], currentPageId: null, connected: false, expanded: {} };
+const state = { accounts: [], pages: [], currentPageId: null, connected: false, expanded: {}, settings: null, tokenCheck: undefined };
 
 async function api(url, opts = {}) {
   const res = await fetch(url, {
@@ -392,6 +392,9 @@ function switchPage(pageId) {
   stopMonitorPolling();
   lastQueueSig = '';
   allRows = [];
+  // A verified token belongs to one page's account; carrying the verdict across a
+  // page switch would tell the user the new page is safe when it was never checked.
+  state.tokenCheck = undefined;
   $('queueList').innerHTML = '';
   loadSettings();
   renderScheduleGuard();
@@ -719,6 +722,150 @@ function markSettingsDirty() { settingsDirty = true; renderScheduleGuard(); }
 function renderScheduleGuard() {
   const el = $('scheduleGuard');
   if (el) el.hidden = !settingsDirty;
+  renderSetupGuide();
+}
+
+// ---------- Guided setup: the one path, in order ----------
+// Every state here comes from the server or the live queue, so the guide can never
+// claim a step is done that only exists in the form.
+function setupSteps() {
+  const s = state.settings;
+  const queued = allRows.filter(r => r.status === 'queued').length;
+  const t = state.tokenCheck;
+  const batch = s ? (s.import_batch_size || 25) : 25;
+  return [
+    {
+      label: 'Pick your timezone and posting times',
+      detail: s ? `${s.timezone} · ${s.reels_per_day}/day at ${(s.pattern || []).join(', ')}` : 'Loading your saved times…',
+      target: 'settingsCard',
+      done: !!(s && (s.pattern || []).length),
+    },
+    {
+      label: 'Choose the folder your videos live in',
+      detail: s && s.sync_folder ? s.sync_folder : 'No folder yet — videos in it join the queue automatically',
+      target: 'folderCard',
+      done: !!(s && s.sync_folder),
+    },
+    {
+      label: `Put up to ${batch} videos in the queue`,
+      detail: queued ? `${queued} queued and waiting to post` : 'Nothing queued yet — load the folder',
+      target: 'queueCard',
+      done: queued > 0,
+    },
+    {
+      label: 'Check the token can still post',
+      detail: t === undefined ? 'Not checked yet — press "Do step 4"'
+        : t.ok ? (t.daysLeft === null ? 'Verified — no expiry set' : `Verified — ${t.daysLeft} day(s) left`)
+          : `Could not verify: ${t.reason || 'unknown reason'}`,
+      target: 'setupGuide',
+      done: !!(t && t.ok),
+      action: 'verify',
+    },
+    {
+      label: 'Start auto-pilot',
+      detail: s && s.auto_schedule ? 'On — videos post themselves at your times' : 'Off — press Start auto-pilot below',
+      target: 'settingsCard',
+      done: !!(s && s.auto_schedule),
+    },
+  ];
+}
+
+function renderSetupGuide() {
+  const box = $('setupSteps');
+  if (!box) return;
+  const steps = setupSteps();
+  const firstOpen = steps.findIndex(x => !x.done);
+  box.innerHTML = steps.map((x, i) => `
+    <li class="setup-step ${x.done ? 'done' : ''}${i === firstOpen ? ' current' : ''}" data-index="${i}" data-target="${esc(x.target)}">
+      <span class="setup-num">${x.done ? '✓' : i + 1}</span>
+      <span class="setup-label">${esc(x.label)}<span class="setup-detail">${esc(x.detail)}</span></span>
+    </li>`).join('');
+  box.querySelectorAll('.setup-step').forEach(el => {
+    el.onclick = () => goToSetupStep(Number(el.dataset.index));
+  });
+
+  const next = $('setupNext');
+  const note = $('setupNote');
+  const start = $('setupStart');
+  if (next) {
+    const text = next.querySelector('.btn-text');
+    if (firstOpen === -1) {
+      next.disabled = true;
+      if (text) text.textContent = 'All set';
+      if (note) note.textContent = 'Everything is in place. Videos post themselves at your times, and new ones from the folder join as slots free up.';
+    } else {
+      next.disabled = false;
+      if (text) text.textContent = `Do step ${firstOpen + 1}`;
+      if (note) note.textContent = steps[firstOpen].label + '.';
+    }
+  }
+  if (start) {
+    // Auto-pilot is meaningless without times and without something to post, so
+    // the button waits for those two rather than failing later with a vague error.
+    start.disabled = !steps[0].done || !steps[2].done;
+    const text = start.querySelector('.btn-text');
+    if (text) text.textContent = steps[4].done ? 'Re-apply my times' : 'Start auto-pilot';
+  }
+}
+
+function goToSetupStep(i) {
+  const steps = setupSteps();
+  const step = steps[i];
+  if (!step) return;
+  if (step.action === 'verify') { verifyPageToken(); return; }
+  const target = document.getElementById(step.target);
+  if (!target) return;
+  target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const focusable = target.querySelector('select, input:not([type=hidden]), button');
+  if (focusable) setTimeout(() => focusable.focus({ preventScroll: true }), 400);
+}
+
+$('setupNext')?.addEventListener('click', () => {
+  const open = setupSteps().findIndex(x => !x.done);
+  if (open >= 0) goToSetupStep(open);
+});
+
+// The single "reschedule everything on the times I just chose" action. It saves
+// first (so the typed times are the ones applied), passes the server's
+// verify-before-auto-pilot gate, then schedules the whole queue.
+$('setupStart')?.addEventListener('click', async () => {
+  const btn = $('setupStart');
+  const queued = allRows.filter(r => r.status === 'queued').length;
+  if (!queued) { showToast('Queue something first — step 3.', 'warning'); return; }
+  if (!confirm(`Start auto-pilot?\n\n• Saves the times you chose\n• Checks the token can still post\n• Puts all ${queued} queued video(s) on those times\n\nNothing is posted immediately.`)) return;
+  setLoading(btn, true);
+  try {
+    const body = collectSettings();
+    body.auto_schedule = true;
+    const saved = await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
+    settingsDirty = false;
+    if (saved.tokenWarning) showToast(saved.tokenWarning, 'warning');
+    const r = await api('/api/schedule/apply', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
+    let text = `Auto-pilot on — ${r.scheduled} video(s) scheduled (nothing posted yet)`;
+    if (r.overflow > 0) text += `. ${r.overflow} did not fit and will be picked up later`;
+    showToast(text, 'success');
+    await loadSettings();
+    refreshQueue(); refreshPreview(); refreshPageCounts();
+  } catch (e) {
+    showToast(e.message, 'error');
+    if (e.status === 409) $('autoSchedule').checked = false;
+    renderSetupGuide();
+  }
+  setLoading(btn, false);
+});
+
+async function verifyPageToken() {
+  if (!state.currentPageId) return;
+  const box = $('setupSteps');
+  if (!box) return;
+  try {
+    state.tokenCheck = await api(`/api/pages/${encodeURIComponent(state.currentPageId)}/verify-token`, { method: 'POST' });
+  } catch (e) {
+    state.tokenCheck = { ok: false, reason: e.message };
+  }
+  renderSetupGuide();
+  if (state.tokenCheck.ok) showToast('Token verified — this page can post.', 'success');
+  else showToast(state.tokenCheck.reason || 'Token could not be verified.', state.tokenCheck.unverified ? 'warning' : 'error');
 }
 
 function guardUnsavedSettings() {
@@ -813,6 +960,9 @@ async function loadSettings() {
   if (!state.currentPageId) return;
   try {
     const s = await api(`/api/settings?pageId=${encodeURIComponent(state.currentPageId)}`);
+    // The guide reads the *saved* settings, not the form, so an unsaved edit can
+    // never make a step look complete that the server does not know about.
+    state.settings = s;
     $('reelsPerDay').value = s.reels_per_day;
     if ($('timezone')) $('timezone').value = s.timezone || 'Europe/London';
     $('minGap').value = s.min_gap_minutes / 60;
@@ -835,6 +985,7 @@ async function loadSettings() {
     const st = $('aiKeyStatus');
     st.className = 'chip ' + (s.ai_api_key_set ? 'ok' : 'warn');
     st.textContent = s.ai_api_key_set ? 'API key saved ✓' : 'No API key yet';
+    renderSetupGuide();
   } catch (e) { $('settingsMsg').className = 'chip err'; $('settingsMsg').textContent = e.message; }
 }
 
@@ -1053,7 +1204,7 @@ $('loadFolder').onclick = async () => {
     $('uploadMsg').textContent = parts.join(' · ') || 'Nothing found.';
     $('uploadMsg').className = r.errors ? 'chip warn' : 'chip ok';
     // Auto-schedule already timed these rows, so only untimed drafts need spreading.
-    const next = (r.queued && !r.scheduled) ? '. Next: Spread All Queued in Step 3.' : '';
+    const next = (r.queued && !r.scheduled) ? '. Next: press Start auto-pilot at the top.' : '';
     showToast(`${r.page}: ${parts.join(' · ') || 'Nothing found'}${next}`, r.queued ? 'success' : 'info');
     refreshQueue(); refreshPreview(); refreshPageCounts();
   } catch (e) {
@@ -1418,6 +1569,9 @@ async function refreshQueue() {
     $('countQueued').textContent = pending;
     $('countFailed').textContent = failed;
     $('countPosted').textContent = posted;
+    // Before the unchanged-signature early return below: the guide tracks queue
+    // counts, and it must refresh even when the list itself does not need repainting.
+    renderSetupGuide();
     const sig = rows.map(r => `${r.id}|${r.status}|${r.scheduled_for}|${r.error}|${r.caption}|${r.fb_post_id}`).join('~');
     if (sig === lastQueueSig && $('queueList').childElementCount > 0) return;
     lastQueueSig = sig;
