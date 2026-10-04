@@ -69,6 +69,36 @@ test('new rows default to ungrounded with no caption source', async () => {
   await db.query('delete from queue where file_hash=$1', ['h2']);
 });
 
+test('v12 gives a queue row a place to say where its bytes live', async () => {
+  const { rows } = await db.query(
+    `select column_name, is_nullable, column_default from information_schema.columns
+      where table_schema='public' and table_name='queue' and column_name in ('storage_kind','storage_ref')`);
+  assert.equal(rows.length, 2, 'both storage columns must exist - v12 did not run');
+  const kind = rows.find(r => r.column_name === 'storage_kind');
+  assert.equal(kind.is_nullable, 'NO');
+  assert.equal(String(kind.column_default).replace(/::.*$/, '').replace(/^'|'$/g, ''), 'file',
+    'the default is the desktop answer, so every old row and old insert keeps working');
+  const ref = rows.find(r => r.column_name === 'storage_ref');
+  assert.equal(String(ref.column_default).replace(/::.*$/, '').replace(/^'|'$/g, ''), '',
+    'not null: absence is an empty string, not a null every reader has to handle');
+});
+
+test('a stored row carries its url and its delete id together', async () => {
+  // The point of the pair: file_path is what the scheduler streams from and storage_ref is
+  // what makes the asset deletable. A row holding only the first is a bill nobody can cancel.
+  const { rows } = await db.query(
+    `insert into queue (user_id, file_path, file_name, file_hash, page_id, file_size, storage_kind, storage_ref)
+     values ('local-user','https://res.cloudinary.com/x/v1/reel.mp4','reel.mp4','hs1','p1',4096,'cloudinary','fb-poster/reel')
+     returning file_path, storage_kind, storage_ref, file_size`);
+  assert.deepEqual(rows[0], {
+    file_path: 'https://res.cloudinary.com/x/v1/reel.mp4',
+    storage_kind: 'cloudinary',
+    storage_ref: 'fb-poster/reel',
+    file_size: '4096',
+  });
+  await db.query('delete from queue where file_hash=$1', ['hs1']);
+});
+
 test('a page that never chose a vision model still gets the one that works', async () => {
   // information_schema says the default is there; this says the value a real
   // page_settings row actually carries, because that is what the caption call reads.

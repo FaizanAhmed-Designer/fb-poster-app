@@ -22,7 +22,7 @@ const QUIET = { DOTENV_CONFIG_QUIET: 'true', DOTENV_CONFIG_PATH: path.join(ROOT,
 function resolved(env) {
   const script = 'const {pool}=require(process.argv[1]);'
     + 'const o=pool.options;'
-    + 'process.stdout.write(JSON.stringify({host:o.host,port:o.port,user:o.user,password:o.password,database:o.database}));'
+    + 'process.stdout.write(JSON.stringify({host:o.host,port:o.port,user:o.user,password:o.password,database:o.database,ssl:o.ssl}));'
     + 'process.exit(0)';
   const out = execFileSync(process.execPath, ['-e', script, path.join(ROOT, 'localdb.cjs')], {
     cwd: ROOT,
@@ -43,6 +43,41 @@ test('a hosted DATABASE_URL supplies host, port, user, password and database', (
   assert.equal(r.user, 'fb');
   assert.equal(r.password, 'sw33t!pass', 'the percent-encoding in the URL is the password, not noise');
   assert.equal(r.database, 'kooyebdb');
+});
+
+// TLS is not decoration on a hosted connection string: the database password rides in the
+// first packet, so a URL that says nothing must not end up sending it in plaintext across
+// the internet. These meanings are libpq's, so a string copied from Neon or Supabase
+// behaves here the way it behaves at psql.
+const sslOf = (env) => resolved({ PG_HOST: '', PG_PORT: '', PG_USER: '', PG_PASSWORD: '', PG_DATABASE: '', ...env }).ssl;
+
+test('sslmode in the URL decides TLS the way libpq does', () => {
+  assert.deepEqual(sslOf({ DATABASE_URL: 'postgres://fb:pw@db.example.com:5432/adb?sslmode=require' }),
+    { rejectUnauthorized: false }, 'require encrypts, it does not verify - same as psql');
+  assert.deepEqual(sslOf({ DATABASE_URL: 'postgres://fb:pw@db.example.com:5432/adb?sslmode=verify-full' }),
+    { rejectUnauthorized: true }, 'verify-full verifies the certificate');
+  assert.deepEqual(sslOf({ DATABASE_URL: 'postgres://fb:pw@db.example.com:5432/adb?sslmode=verify-ca' }),
+    { rejectUnauthorized: true });
+  assert.equal(sslOf({ DATABASE_URL: 'postgres://fb:pw@db.example.com:5432/adb?sslmode=disable' }), undefined,
+    'an explicit disable means the local cluster, and local mode must not change');
+});
+
+test('a hosted connection with no sslmode verifies by default', () => {
+  // Neon and Supabase both serve a real CA-signed cert, so the safe default works. The
+  // opt-out exists because a proxy or an old pooler can break verification, and an
+  // operator needs a way through that does not involve editing code at midnight.
+  assert.deepEqual(sslOf({ APP_MODE: 'hosted', DATABASE_URL: 'postgres://fb:pw@db.example.com:5432/adb' }),
+    { rejectUnauthorized: true });
+  assert.deepEqual(sslOf({
+    APP_MODE: 'hosted', DATABASE_URL: 'postgres://fb:pw@db.example.com:5432/adb', DATABASE_SSL_NO_VERIFY: '1',
+  }), { rejectUnauthorized: false }, 'the opt-out has to actually reach the pool');
+});
+
+test('local desktop mode gains no ssl option at all', () => {
+  // The portable cluster on 127.0.0.1 has no TLS, and this is the test that keeps this
+  // change from being a behaviour change for the installed app.
+  const r = resolved({ PG_HOST: '127.0.0.1', PG_PORT: '5433', PG_USER: 'outreachpro', PG_PASSWORD: 'localpass', PG_DATABASE: 'fb_poster' });
+  assert.equal(r.ssl, undefined, 'no ssl key: pg keeps its own default, exactly as before');
 });
 
 test('an explicit PG_* still beats DATABASE_URL', () => {
@@ -98,6 +133,20 @@ test('shipped code loads the env without writing a banner to stdout', () => {
   // stdout as data. dotenv 17's advisory line is neither.
   for (const f of ['server.cjs', 'localdb.cjs']) {
     assert.match(read(f), /require\('dotenv'\)\.config\(\{[^}]*quiet:\s*true/, `${f} must load dotenv quietly`);
+  }
+});
+
+test('the image copies every directory the root modules require', () => {
+  // A directory that is not in the image is a MODULE_NOT_FOUND at container start, and it
+  // is the kind of break that only happens hosted - the desktop run has the whole tree.
+  const d = read('Dockerfile');
+  const dirs = new Set();
+  for (const f of fs.readdirSync(ROOT).filter((n) => n.endsWith('.cjs'))) {
+    for (const m of read(f).matchAll(/require\(['"]\.\/([\w-]+)\//g)) dirs.add(m[1]);
+  }
+  assert.ok(dirs.size >= 1, 'the scan found requires from subdirectories at all');
+  for (const dir of [...dirs].sort()) {
+    assert.match(d, new RegExp(`^COPY ${dir}( |$)`, 'm'), `Dockerfile must COPY ${dir}`);
   }
 });
 

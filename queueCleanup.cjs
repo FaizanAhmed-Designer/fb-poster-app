@@ -12,13 +12,28 @@ function shouldRemoveSourceFile(filePath, uploadRoot, optedIn) {
   return !!optedIn;
 }
 
-function removeSourceFiles(rows, uploadRoot, optedIn) {
-  let sourceRemoved = 0;
-  for (const row of rows) {
+// Deleting a queued video used to mean unlinking a file. A hosted row's bytes live in
+// someone else's storage and are billed by the gigabyte-month, so "the row is gone" and
+// "the space is back" are two different facts - and the second one fails quietly forever
+// if nothing counts it. `orphaned` is an asset the row no longer points at; `failed` is
+// one we tried to remove and could not. Both are reported, neither is thrown: the row is
+// already deleted, and a storage hiccup must not come back as a failed delete.
+async function removeSourceFiles(rows, uploadRoot, optedIn, store) {
+  let removed = 0; let orphaned = 0; let failed = 0;
+  for (const row of rows || []) {
+    if (row.storage_kind && row.storage_kind !== 'file') {
+      if (!store) { orphaned++; continue; }
+      if (!row.storage_ref) { orphaned++; continue; }
+      try {
+        const r = await store.delete(row.storage_ref);
+        if (r && r.deleted) removed++; else failed++;
+      } catch { failed++; }
+      continue;
+    }
     if (!shouldRemoveSourceFile(row.file_path, uploadRoot, optedIn)) continue;
-    try { fs.unlinkSync(row.file_path); sourceRemoved++; } catch { /* already gone */ }
+    try { fs.unlinkSync(row.file_path); removed++; } catch { /* already gone */ }
   }
-  return sourceRemoved;
+  return { removed, orphaned, failed };
 }
 
 // The queue row and its suppression log must change together. Deleting the row
@@ -40,10 +55,10 @@ async function withTransaction(pool, fn) {
   }
 }
 
-async function deleteQueuedVideo(pool, { id, userId, pageId, deleteSource, uploadRoot }) {
+async function deleteQueuedVideo(pool, { id, userId, pageId, deleteSource, uploadRoot, store }) {
   const rows = await withTransaction(pool, async (client) => {
     const { rows } = await client.query(
-      `delete from queue where id = $1 and user_id = $2 and page_id = $3 and status in ('queued','failed','duplicate') returning file_path, file_hash, file_name`,
+      `delete from queue where id = $1 and user_id = $2 and page_id = $3 and status in ('queued','failed','duplicate') returning file_path, file_hash, file_name, storage_kind, storage_ref`,
       [id, userId, pageId]
     );
     for (const row of rows) {
@@ -59,14 +74,14 @@ async function deleteQueuedVideo(pool, { id, userId, pageId, deleteSource, uploa
 
   // Unlinking happens after the commit: the filesystem cannot be rolled back,
   // so doing it inside would risk deleting a file for a row that comes back.
-  const sourceRemoved = removeSourceFiles(rows, uploadRoot, deleteSource);
-  return { deleted: rows.length, sourceRemoved };
+  const cleanup = await removeSourceFiles(rows, uploadRoot, deleteSource, store);
+  return { deleted: rows.length, sourceRemoved: cleanup.removed, orphaned: cleanup.orphaned, failed: cleanup.failed };
 }
 
-async function clearPostedVideos(pool, { userId, pageId, deleteAfterPost, uploadRoot }) {
+async function clearPostedVideos(pool, { userId, pageId, deleteAfterPost, uploadRoot, store }) {
   const rows = await withTransaction(pool, async (client) => {
     const { rows } = await client.query(
-      `delete from queue where user_id = $1 and page_id = $2 and status = 'posted' returning file_path, file_hash, file_name`,
+      `delete from queue where user_id = $1 and page_id = $2 and status = 'posted' returning file_path, file_hash, file_name, storage_kind, storage_ref`,
       [userId, pageId]
     );
     for (const row of rows) {
@@ -80,8 +95,8 @@ async function clearPostedVideos(pool, { userId, pageId, deleteAfterPost, upload
     return rows;
   });
 
-  const sourceRemoved = removeSourceFiles(rows, uploadRoot, deleteAfterPost);
-  return { cleared: rows.length, sourceRemoved };
+  const cleanup = await removeSourceFiles(rows, uploadRoot, deleteAfterPost, store);
+  return { cleared: rows.length, sourceRemoved: cleanup.removed, orphaned: cleanup.orphaned, failed: cleanup.failed };
 }
 
-module.exports = { shouldRemoveSourceFile, deleteQueuedVideo, clearPostedVideos };
+module.exports = { shouldRemoveSourceFile, removeSourceFiles, deleteQueuedVideo, clearPostedVideos };

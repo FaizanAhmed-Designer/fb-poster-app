@@ -109,6 +109,42 @@ test('resume: skips start and upload when session offset == file size', async ()
   assert.ok(!calls.some(u => u.includes('rupload')));
 });
 
+test('remote source: the identical chunk protocol, with no file descriptor anywhere', async () => {
+  // The whole case for range-streaming: Facebook sees the same start/chunk/finish sequence
+  // and the same headers whether the bytes came off a disk or out of a CDN. If this test
+  // ever needs a filePath, the abstraction has leaked into the protocol.
+  const { rangeSource } = require('../mediaSource.cjs');
+  const seen = { start: null, chunks: [] };
+  global.fetch = async (url, opts) => {
+    if (url.includes('video_reels')) {
+      const b = JSON.parse(opts.body);
+      if (b.upload_phase === 'start') { seen.start = b.video_file_size; return jsonRes({ video_id: 'v-r', upload_url: 'u' }); }
+      return jsonRes({ success: true, post_id: 'post-r' });
+    }
+    if (url.includes('/video-upload/')) {
+      seen.chunks.push({ off: opts.headers.Offset, len: opts.headers['Content-Length'], ent: opts.headers['X-Entity-Length'] });
+      return jsonRes({ success: true });
+    }
+    if (url.includes('fields=status')) return jsonRes({ status: { publishing_phase: { publish_status: 'published' } } });
+    if (url.startsWith('https://cdn.test')) {
+      const m = /bytes=(\d+)-(\d+)/.exec(opts.headers.Range);
+      const n = Number(m[2]) - Number(m[1]) + 1;
+      return { status: 206, headers: { get: (k) => k.toLowerCase() === 'content-range' ? `bytes ${m[1]}-${m[2]}/${FULL}` : String(n) }, arrayBuffer: async () => Buffer.allocUnsafe(n).fill(3).buffer };
+    }
+    throw new Error('unexpected url ' + url);
+  };
+  const source = rangeSource({ url: 'https://cdn.test/reel.mp4', size: FULL, fetchFn: (u, o) => global.fetch(u, o) });
+  const r = await publishVideo({
+    pageId: 'page-1', pageToken: 'tok', source, caption: 'hi', verifyTries: 1, verifyDelay: 1,
+  });
+  assert.strictEqual(r.postId, 'post-r');
+  assert.strictEqual(seen.start, FULL, 'the reserve uses the queue column, not a local stat');
+  assert.deepEqual(seen.chunks, [
+    { off: '0', len: String(CHUNK_SIZE), ent: String(FULL) },
+    { off: String(CHUNK_SIZE), len: String(CHUNK_SIZE), ent: String(FULL) },
+  ], 'two 8 MB chunks at the same offsets a local file would have produced');
+});
+
 test('OffsetInvalidError: realigns from bytes_transferred and continues', async () => {
   const offsets = [];
   global.fetch = async (url, opts) => {

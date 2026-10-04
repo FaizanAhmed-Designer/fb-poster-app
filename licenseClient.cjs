@@ -1,5 +1,6 @@
 const fs = require('fs');
 const { pool } = require('./localdb.cjs');
+const { licenseMode } = require('./config/mode.cjs');
 
 const LOCAL_USER = 'local-user';
 
@@ -7,8 +8,11 @@ function serverUrl() {
   return (process.env.LICENSE_SERVER_URL || 'http://127.0.0.1:8090').replace(/\/+$/, '');
 }
 
+// Delegates to config/mode.cjs so APP_MODE is parsed in exactly one place. The answer is
+// unchanged: 'server' or 'local'. A 'hosted' run answers 'local' here on purpose - it
+// posts with the owner's own tokens, not through the license server.
 function getMode() {
-  return String(process.env.APP_MODE || 'local').toLowerCase() === 'server' ? 'server' : 'local';
+  return licenseMode();
 }
 
 function isServerMode() {

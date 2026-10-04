@@ -2,6 +2,7 @@ const { Pool, Client } = require('pg');
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { isHosted } = require('./config/mode.cjs');
 
 // Load the env file BEFORE snapshotting PG below. This module reads process.env once,
 // at require time, so any script that requires localdb.cjs before server.cjs (which is
@@ -33,13 +34,41 @@ function pgConfigFromEnv() {
   const picked = (key) => process.env[`PG_${key.toUpperCase()}`]
     || (fromUrl && fromUrl[key])
     || base[key];
-  return {
+  const cfg = {
     host: picked('host'),
     port: Number(picked('port')),
     user: picked('user'),
     password: picked('password'),
     database: picked('database'),
   };
+  // Only present when a TLS decision was actually made. The installed desktop app never
+  // sees this key, so pg keeps its own default against the portable cluster - this change
+  // must not be a behaviour change for local mode.
+  const ssl = sslFromUrl(url);
+  if (ssl) cfg.ssl = ssl;
+  return cfg;
+}
+
+// libpq's meanings, so a string copied out of Neon or Supabase does here what it does at
+// psql. The reason this is not just "on/off": the database password rides in the first
+// packet, so a hosted connection that quietly skipped TLS would ship it across the
+// internet in plaintext - and a hosted database is exactly where the Facebook page tokens
+// for every page this app posts to now live.
+function sslFromUrl(url) {
+  const m = /[?&]sslmode=([^&#]*)/i.exec(String(url || ''));
+  const mode = m ? decodeURIComponent(m[1]).toLowerCase() : '';
+  // The operator's escape hatch wins over the URL, because a proxy or an old pooler can
+  // fail verification and the way through must not require editing code at midnight.
+  if (String(process.env.DATABASE_SSL_NO_VERIFY || '').trim() === '1') return { rejectUnauthorized: false };
+  if (mode === 'disable') return undefined;
+  // 'prefer' in libpq falls back to plaintext, which node-postgres cannot do with one
+  // option; encrypting without verifying is the nearer and safer reading of it.
+  if (mode === 'require' || mode === 'prefer' || mode === 'no-verify') return { rejectUnauthorized: false };
+  if (mode === 'verify-ca' || mode === 'verify-full') return { rejectUnauthorized: true };
+  if (mode) return { rejectUnauthorized: true };
+  // No sslmode at all: a hosted run verifies by default (both Neon and Supabase serve a
+  // CA-signed certificate, so this works), and a local run gets nothing.
+  return isHosted() ? { rejectUnauthorized: true } : undefined;
 }
 
 // postgres://user:pass@host:port/db?sslmode=require  (and postgresql://)
@@ -374,6 +403,18 @@ const MIGRATIONS = [
     // picked some other model is left exactly as they left it, and re-running is a no-op.
     await p.query(`update settings set ai_model = 'openai/gpt-oss-120b' where ai_model = 'llama-3.3-70b-versatile'`);
     await p.query(`update page_settings set ai_model = 'openai/gpt-oss-120b' where ai_model = 'llama-3.3-70b-versatile'`);
+  },
+  async (p) => {
+    // v12 - a queued video can live off this machine. `file_path` keeps its meaning for the
+    // desktop app and holds the fetch URL for a hosted row, so every reader asks
+    // storage_kind before it touches the filesystem rather than guessing from the text.
+    // storage_ref is not decoration: without the provider's own id a deleted row leaves its
+    // bytes billed forever, which is how hosted storage runs out of space silently.
+    await p.query(`alter table queue add column if not exists storage_kind text not null default 'file'`);
+    await p.query(`alter table queue add column if not exists storage_ref text not null default ''`);
+    // The same clip must not be posted twice just because it was uploaded twice, and the
+    // duplicate shield that does this on a desktop reads a hash of local bytes.
+    await p.query(`create index if not exists queue_page_hash_idx on queue (user_id, page_id, file_hash)`);
   },
 ];
 

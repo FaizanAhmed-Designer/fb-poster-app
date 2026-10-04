@@ -22,11 +22,15 @@ WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
-# Root-level .cjs modules, the web client, and the legal pages Facebook's app review
-# fetches. license-server/, test*, installer/, docs/ and .env are excluded by
-# .dockerignore - the operator backend and the desktop packaging have no business in
-# a public image.
+# Root-level .cjs modules plus the subdirectories they require. A directory that is not
+# copied is a MODULE_NOT_FOUND at container start, so this list is asserted in
+# test/hosted.test.cjs against the requires in the root modules - add a require, the test
+# tells you to add the COPY. license-server/, test*, installer/, docs/ and .env are
+# excluded by .dockerignore - the operator backend and the desktop packaging have no
+# business in a public image.
 COPY *.cjs ./
+COPY config ./config
+COPY storage ./storage
 COPY public ./public
 COPY privacy-policy.html terms.html ./
 

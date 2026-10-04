@@ -1,5 +1,6 @@
 const { pool } = require('./localdb.cjs');
 const { resolvePageToken } = require('./fb.cjs');
+const { resolveApiKey } = require('./aicaption.cjs');
 const { mergeSettings, validatePattern, validateWeeklyPattern, validTimezone, validModelId, DEFAULT_SETTINGS } = require('./scheduling.cjs');
 
 const LOCAL_USER = 'local-user';
@@ -180,7 +181,7 @@ async function refreshToken(accountId, userId = LOCAL_USER) {
 
 async function getAppAiKey(userId = LOCAL_USER) {
   const { rows } = await pool.query('select ai_api_key from app_config where user_id = $1', [userId]);
-  return rows[0]?.ai_api_key || '';
+  return resolveApiKey(process.env, rows[0]?.ai_api_key);
 }
 
 async function setAppAiKey(key, userId = LOCAL_USER) {

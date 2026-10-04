@@ -39,6 +39,18 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 // so the matcher runs once per string instead of twice, and the cap cannot be "tidied away"
 // from either side. A raw string is still capped here: the three production call sites reach
 // this function through generateCaption today, but a direct caller must not have to know that.
+
+// The key a caption call should use. GROQ_API_KEY is checked first: on a desktop there is
+// no env file a non-technical owner will ever open, so the database is the only place the
+// key can live, but a hosted deploy has no UI until it has a row and the platform has a
+// secrets screen. Setting the env is a deliberate act by whoever owns the container, so it
+// wins rather than being silently outranked by a value left in the database.
+function resolveApiKey(env, storedKey) {
+  const fromEnv = String((env || process.env).GROQ_API_KEY || '').trim();
+  const stored = String(storedKey || '').trim();
+  return fromEnv || stored;
+}
+
 function buildPrompt(context, fileName, customPrompt) {
   const custom = customPrompt && typeof customPrompt === 'object' && typeof customPrompt.text === 'string'
     ? customPrompt.text.trim()
@@ -337,5 +349,5 @@ async function captionFromFrames({ apiKey, model = VISION_MODEL, images = [], pr
 module.exports = {
   generateCaption, formatCaption, buildPrompt,
   VISION_MODEL, TEXT_MODEL, RETIRED_DEFAULT_MODEL, MAX_IMAGES,
-  buildVisionMessages, captionFromFrames, listModels,
+  buildVisionMessages, captionFromFrames, listModels, resolveApiKey,
 };

@@ -15,6 +15,17 @@ const keepAwake = createKeepAwake({
 });
 function isKeepingAwake() { return keepAwake.isActive(); }
 const { validateVideo } = require('./validateVideo.cjs');
+const { isRemote, sourceFor, rowProblem } = require('./mediaSource.cjs');
+const { storageFor } = require('./storage/index.cjs');
+
+// The scheduler only needs storage to reclaim an asset after a successful post, so the
+// object is built on first use rather than at require time: importing this module in a
+// tool that never posts should not need CLOUDINARY_URL to exist.
+let schedulerStore = null;
+function storage() {
+  if (!schedulerStore) schedulerStore = storageFor(process.env, { uploadRoot: process.env.UPLOAD_DIR || require('path').join(__dirname, 'uploads') });
+  return schedulerStore;
+}
 const { createSingleFlight } = require('./singleflight.cjs');
 const { getUploadStatus, getVideoPermalink } = require('./fb.cjs');
 const { getPageSettings, resolvePageAcrossAccounts } = require('./accounts.cjs');
@@ -40,6 +51,20 @@ async function cleanupAfterPost(row) {
     const s = await getPageSettings(row.page_id, row.user_id);
     if (!s.delete_after_post) return;
     if (!row.file_path) return;
+    // A stored asset is reclaimed through storage, not the filesystem. Nothing here throws:
+    // the video is already posted, and a failed cleanup must not turn into a failed post.
+    if (isRemote(row.file_path)) {
+      if (!row.storage_ref) {
+        logWarn('[SCHED] posted video has no storage id — its bytes cannot be reclaimed', { file: row.file_name });
+        return;
+      }
+      try {
+        const r = await storage().delete(row.storage_ref);
+        if (r && r.deleted) logInfo('[SCHED] deleted stored video after post', { file: row.file_name, ref: row.storage_ref });
+        else logWarn('[SCHED] storage did not confirm the delete', { file: row.file_name, result: r && r.result });
+      } catch (e) { logWarn('[SCHED] storage delete failed, asset still billed', { error: e.message, ref: row.storage_ref }); }
+      return;
+    }
     if (!fs.existsSync(row.file_path)) {
       logInfo(`[SCHED] source video already gone, nothing to delete`, { file: row.file_name });
       return;
@@ -250,8 +275,12 @@ async function doProcessRow(row, opts = {}) {
     }
     pageToken = resolved.pageToken;
   }
-  if (!fs.existsSync(row.file_path)) {
-    const err = new Error('video file not found'); err.missingFile = true;
+  // A remote row has no file to lose. The existsSync rule below is what tells a desktop
+  // user their folder moved, and it is also what would park every hosted row forever.
+  const remote = isRemote(row.file_path);
+  const problem = rowProblem(row, fs.existsSync);
+  if (problem) {
+    const err = new Error(problem); err.missingFile = true;
     await handleFailure(row, err);
     return true;
   }
@@ -261,9 +290,15 @@ async function doProcessRow(row, opts = {}) {
     const probe = await validateVideo(row.file_path);
     if (probe?.landscape) videoWarn = ' (landscape video — crops to 9:16)';
   } catch (err) {
-    const e = new Error(String(err.message || err)); e.invalidVideo = true;
-    await handleFailure(row, e);
-    return true;
+    // ffprobe reads a URL only as well as the CDN lets it seek, so a probe failure on a
+    // remote clip says nothing about the clip. The desktop behaviour is unchanged: a local
+    // file that cannot be read is a broken file and gets parked.
+    if (!remote) {
+      const e = new Error(String(err.message || err)); e.invalidVideo = true;
+      await handleFailure(row, e);
+      return true;
+    }
+    logWarn('[SCHED] could not probe the remote clip, posting anyway', { rowId: row.id, error: String(err.message || err) });
   }
 
   if (serverMode) {
@@ -305,7 +340,9 @@ async function doProcessRow(row, opts = {}) {
     const { postId, videoId, permalink } = await postWithRetry({
       pageId,
       pageToken,
-      filePath: row.file_path,
+      // A desktop row still opens its file exactly as it always did; a hosted row streams
+      // Range windows off the CDN. The chunk protocol below is the same for both.
+      ...(remote ? { source: sourceFor(row) } : { filePath: row.file_path }),
       caption: row.caption,
       session,
       onProgress: async (offset, videoId) => {

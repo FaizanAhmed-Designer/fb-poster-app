@@ -254,6 +254,25 @@ test('a video streams only to the user whose row it is', async () => {
   await db.query('delete from queue where id=$1', [other]);
 });
 
+test('a stored video sends the browser to its url instead of 404ing a file that is not here', async () => {
+  const url = 'https://res.cloudinary.com/demo/video/upload/fb-poster/local-user/reel.mp4';
+  const ins = await db.query(`insert into queue (user_id, file_path, file_name, file_hash, page_id, file_size, storage_kind, storage_ref)
+      values ('local-user',$1,'reel.mp4','stored-hash-1',$2,2048,'cloudinary','fb-poster/reel') returning id`, [url, PAGE]);
+  const id = ins.rows[0].id;
+  // redirect:'manual' for two reasons. The obvious one is that following the redirect is
+  // what an auto-fetching test client does, and this one would then make a real outbound
+  // request to a CDN during the suite. The other is that the status the browser sees is the
+  // thing under test.
+  const res = await fetch(`${app.base}/uploads/${id}`, { redirect: 'manual', signal: AbortSignal.timeout(30000) });
+  assert.equal(res.status, 302, 'a preview that quietly 404s looks to the owner like a broken video, not a missing disk');
+  assert.equal(res.headers.get('location'), url, 'and it goes to the stored asset, not to a path');
+  // The same scope rule as a file: another user's row must not hand out its url.
+  const foreign = await db.query(`insert into queue (user_id, file_path, file_name, file_hash, page_id, storage_kind)
+      values ('someone-else',$1,'theirs.mp4','stored-hash-2',$2,'cloudinary') returning id`, [url, PAGE]);
+  assert.equal((await app.api('GET', `/uploads/${foreign.rows[0].id}`)).status, 404);
+  await db.query('delete from queue where file_hash = any($1)', [['stored-hash-1', 'stored-hash-2']]);
+});
+
 test('the admin routes stay closed without the key', async () => {
   const noKey = await app.api('POST', '/api/admin/backup', {});
   assert.equal(noKey.status, 403, JSON.stringify(noKey.json));

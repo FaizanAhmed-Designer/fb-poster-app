@@ -18,6 +18,11 @@ if (!process.env.DOTENV_CONFIG_PATH && fs.existsSync(path.join(__dirname, 'runti
 }
 
 const { logInfo, logWarn, logError } = require('./logger.cjs');
+const { bindAddress, isHosted } = require('./config/mode.cjs');
+const { storageFor } = require('./storage/index.cjs');
+// Read once, after dotenv has loaded: this decides the bind default, the storage, and
+// which of the Windows-only helpers are worth starting.
+const HOSTED = isHosted();
 const { pool, init, acquireInstanceLock, releaseInstanceLock } = require('./localdb.cjs');
 const { stopMonitor } = require('./monitor.cjs');
 const { stopScheduler } = require('./scheduler.cjs');
@@ -74,8 +79,16 @@ app.use(express.json({ limit: '2mb' }));
 // Three paths stay open on purpose: /health and /ready, which the platform's probe
 // needs and which reveal nothing, and /privacy and /terms, which Facebook's app
 // review fetches anonymously and rejects the app for not serving.
+// Declared here, before the guard, because the guard is a decision about this address.
+// Only /api/admin/* has its own authentication, so binding every interface would hand the
+// whole queue — and the ability to post to Facebook — to anyone on the LAN. An installed
+// desktop app therefore binds loopback; a hosted run has to bind the interface the platform
+// routes to, and pays for that with the password rule below.
+const HOST = bindAddress();
 const PUBLIC_BIND = (() => {
-  const h = String(process.env.HOST || '127.0.0.1').trim().toLowerCase();
+  // The same function decides the bind address and whether it is public, so the guard
+  // cannot disagree with the socket. A hosted run with no HOST means 0.0.0.0 on purpose.
+  const h = HOST.trim().toLowerCase();
   return !(h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]');
 })();
 const PUBLIC_USER = String(process.env.PUBLIC_USER || 'admin');
@@ -105,6 +118,20 @@ app.use((req, res, next) => {
   res.set('WWW-Authenticate', 'Basic realm="FB Poster", charset="UTF-8"');
   return res.status(401).json({ error: 'This FB Poster is hosted, so it needs the password set in the app settings.' });
 });
+
+// A hosted run has no folder to watch. This is not a policy choice: importFolder reads a
+// directory and then renames the files inside it, and there is no such directory in a
+// container. Answering once is better than the alternative, which is readdirSync throwing
+// on every five-minute sync pass forever and a queue that never fills.
+const FOLDER_IMPORT_UNAVAILABLE = {
+  error: 'Folder import is a desktop feature. In a hosted FB Poster the videos are in storage, not on this machine - upload them from the browser instead.',
+  code: 'FOLDER_IMPORT_UNAVAILABLE',
+};
+function hostedFolderBlocked(req, res) {
+  if (!HOSTED) return false;
+  res.status(409).json(FOLDER_IMPORT_UNAVAILABLE);
+  return true;
+}
 
 // Express 4 never forwards a rejected async handler to next(err): an await that
 // throws outside a try/catch leaves the response unsent until server.timeout
@@ -137,6 +164,13 @@ let httpServer = null;
 
 const UPLOAD_ROOT = process.env.UPLOAD_DIR || path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOAD_ROOT, { recursive: true });
+// Where a queued video's bytes live. Built once, at load: the mode is fixed by the env the
+// process started with, and a route discovering at upload time that the container was never
+// configured for storage is the worst possible moment to find out.
+let STORE = null;
+let STORAGE_PROBLEM = '';
+try { STORE = storageFor(process.env, { uploadRoot: UPLOAD_ROOT }); }
+catch (e) { STORAGE_PROBLEM = e.message; }
 const BACKUP_ROOT = process.env.BACKUP_DIR || path.join(__dirname, 'backups');
 fs.mkdirSync(BACKUP_ROOT, { recursive: true });
 const MAX_FOLDER_VIDEO_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
@@ -802,6 +836,7 @@ async function autoGenerateCaptions(ids, pageId) {
 }
 
 app.post('/api/folder/verify', async (req, res) => {
+  if (hostedFolderBlocked(req, res)) return;
   const folder = String(req.body?.path || '').trim();
   const pageId = String(req.body?.pageId || '');
   if (!folder) return res.status(400).json({ error: 'Folder path required' });
@@ -895,6 +930,7 @@ app.post('/api/folder/verify', async (req, res) => {
 });
 
 app.post('/api/folder/load', async (req, res) => {
+  if (hostedFolderBlocked(req, res)) return;
   const folder = String(req.body?.path || '').trim();
   const pageId = String(req.body?.pageId || '');
   if (!folder) return res.status(400).json({ error: 'Folder path required' });
@@ -1082,6 +1118,7 @@ async function runImportFolder(folder, pageId, page) {
 
 // Manual sync trigger: import from the folder linked to this page in settings.
 app.post('/api/folder/sync', async (req, res) => {
+  if (hostedFolderBlocked(req, res)) return;
   const pageId = String(req.body?.pageId || '');
   if (!pageId) return res.status(400).json({ error: 'pageId required' });
   const page = await validPageId(pageId);
@@ -1465,6 +1502,7 @@ app.delete('/api/queue/:id', async (req, res) => {
       pageId,
       deleteSource,
       uploadRoot: UPLOAD_ROOT,
+      store: STORE,
     });
     if (!result.deleted) return res.status(404).json({ error: 'Video not found on this page (it may already be posted or was removed)' });
     res.json({ ok: true, ...result });
@@ -1498,6 +1536,7 @@ app.post('/api/queue/clear-posted', async (req, res) => {
       pageId,
       deleteAfterPost: settings.delete_after_post,
       uploadRoot: UPLOAD_ROOT,
+      store: STORE,
     });
     res.json({ ok: true, ...result });
   } catch (e) { failRoute(req, res, e, 500); }
@@ -1730,17 +1769,38 @@ app.post('/api/upload', upload.fields([{ name: 'files', maxCount: 200 }, { name:
     const key = f.originalname;
     const caption = String(captionMap[key] || captionMap[key.toLowerCase()] || '').slice(0, 2200);
     const metaContext = String(contextMap[key] || contextMap[key.toLowerCase()] || '').slice(0, 2000);
+    // Where the bytes go from here. On a desktop this is the multer path and nothing else
+    // happens; hosted, the same file is pushed to storage and the row points at the URL,
+    // because the container's own disk is gone by the next deploy.
+    let target = { path: f.path, kind: 'file', ref: '' };
+    if (HOSTED) {
+      try {
+        const up = await STORE.upload(f.path, { folder: `fb-poster/${LOCAL_USER}/${pageId}` });
+        target = { path: up.url, kind: STORE.kind, ref: up.ref };
+      } catch (e) {
+        fs.unlink(f.path, () => {});
+        return failRoute(req, res, Object.assign(new Error(`The video could not be stored: ${e.message}`), { httpStatus: 502 }), 502);
+      }
+    }
     try {
       const { rows } = await pool.query(
-        `insert into queue (user_id, file_path, file_name, file_hash, caption, file_size, page_id, meta_context)
-         values ($1,$2,$3,$4,$5,$6,$7,$8) returning id`,
-        [LOCAL_USER, f.path, f.originalname, hash, caption, f.size, pageId, metaContext]
+        `insert into queue (user_id, file_path, file_name, file_hash, caption, file_size, page_id, meta_context, storage_kind, storage_ref)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id`,
+        [LOCAL_USER, target.path, f.originalname, hash, caption, f.size, pageId, metaContext, target.kind, target.ref]
       );
       queued.push(rows[0].id);
     } catch (e) {
-      if (e.code === '23505') { duplicates.push(f.originalname); fs.unlink(f.path, () => {}); }
+      if (e.code === '23505') {
+        duplicates.push(f.originalname);
+        // A duplicate in this mode means the bytes were just uploaded and are already
+        // orphaned. Leaving them is how a storage bill grows one clip at a time.
+        if (target.ref) await STORE.delete(target.ref).catch(() => {});
+        fs.unlink(f.path, () => {});
+      }
       else return failRoute(req, res, e, 500);
     }
+    // The staged copy has served its purpose once the asset is stored.
+    if (target.ref) fs.unlink(f.path, () => {});
   }
   const s = await getSettings(pageId);
   let scheduled = 0;
@@ -1761,8 +1821,17 @@ app.get('/uploads/:id', async (req, res) => {
   if (!m) return res.status(400).json({ error: 'Bad id' });
   // Scoped like every other queue query: the id alone would stream any row's
   // file_path, including a source video living outside uploads/.
-  const { rows } = await pool.query('select file_path from queue where id = $1 and user_id = $2', [req.params.id, LOCAL_USER]);
+  const { rows } = await pool.query('select file_path, storage_kind from queue where id = $1 and user_id = $2', [req.params.id, LOCAL_USER]);
   if (!rows.length || !rows[0].file_path) return res.status(404).json({ error: 'Not found' });
+  // A stored asset is not on this machine, so sending it would 404 the thumbnail and the
+  // modal both. The browser already knows how to range-request a video URL, and the URL
+  // came out of our own insert - still checked, because "our own column" is a promise about
+  // the writer, not about the data.
+  if (rows[0].storage_kind !== 'file') {
+    const u = String(rows[0].file_path);
+    if (!/^https:\/\//i.test(u)) return res.status(409).json({ error: 'Stored video has no fetchable url', code: 'STORAGE_URL_UNUSABLE' });
+    return res.redirect(302, u);
+  }
   res.sendFile(rows[0].file_path, err => { if (err && !res.headersSent) res.status(404).json({ error: 'File missing' }); });
 });
 
@@ -1934,10 +2003,6 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 8081;
-// Only /api/admin/* is authenticated, so binding every interface would hand the
-// whole queue — and the ability to post to Facebook — to anyone on the LAN.
-// Set HOST=0.0.0.0 deliberately to expose it.
-const HOST = process.env.HOST || '127.0.0.1';
 // One switch stops every loop that acts on its own: scheduling, the token monitor,
 // folder auto-sync, retention and the power watcher.
 const AUTOMATION_OFF = ['0', 'false', 'off', 'no'].includes(String(process.env.FBPOSTER_AUTOMATION || '1').trim().toLowerCase());
@@ -1966,6 +2031,15 @@ init().then(async () => {
     console.error('[FB-POSTER] Set PUBLIC_PASSWORD (and PUBLIC_USER, default "admin") to run this hosted.');
     await pool.end().catch(() => {});
     process.exit(4);
+  }
+  // Exit 5, not 4: a missing password and a missing storage bucket are different mistakes,
+  // and a supervisor that restarts on either will loop forever on the one that needs a
+  // human to fix the configuration.
+  if (STORAGE_PROBLEM) {
+    console.error('[FB-POSTER] REFUSING TO START: ' + STORAGE_PROBLEM);
+    console.error('[FB-POSTER] A hosted run with nowhere to put a video cannot accept one, and the first upload is the worst moment to discover it.');
+    await pool.end().catch(() => {});
+    process.exit(5);
   }
   httpServer = app.listen(PORT, HOST, () => {
     console.log(`[FB-POSTER] listening on http://127.0.0.1:${PORT}  (bound to ${HOST})`);
@@ -2132,6 +2206,9 @@ function startRetention() {
 // Every 5 minutes, scan each page that has a linked sync_folder and import any
 // new content automatically (dedup + posted_log keep it idempotent).
 function startFolderSync() {
+  // The routes above refuse a folder in this mode; the timer must refuse it too, or it retries
+  // a directory that will never exist on a schedule and fills the log with the same failure.
+  if (HOSTED) { logWarn('[FB-POSTER] folder auto-sync is off: a hosted run has no folder on this machine'); return; }
   const tick = async () => {
     try {
       const { rows } = await pool.query(

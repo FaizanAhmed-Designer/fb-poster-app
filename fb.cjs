@@ -1,4 +1,4 @@
-const fs = require('fs');
+const { fileSource } = require('./mediaSource.cjs');
 
 const API = 'v26.0';
 const CHUNK_SIZE = 8 * 1024 * 1024;
@@ -123,15 +123,15 @@ async function getVideoPermalink({ videoId, token }) {
   }
 }
 
-async function uploadChunks({ token, videoId, filePath, fromOffset, fileSize, onProgress }) {
+async function uploadChunks({ token, videoId, source, fromOffset, fileSize, onProgress }) {
   let offset = fromOffset;
-  const fd = fs.openSync(filePath, 'r');
   const uploadUrl = `https://rupload.facebook.com/video-upload/${API}/${videoId}`;
+  source.open();
   try {
     while (offset < fileSize) {
       const len = Math.min(CHUNK_SIZE, fileSize - offset);
-      const buf = Buffer.allocUnsafe(len);
-      fs.readSync(fd, buf, 0, len, offset);
+      const buf = await source.read(offset, len);
+      const sent = buf.length;
       let uploaded = false;
       let realigned = false;
       for (let attempt = 0; attempt < 3 && !uploaded; attempt++) {
@@ -142,7 +142,7 @@ async function uploadChunks({ token, videoId, filePath, fromOffset, fileSize, on
             headers: {
               Authorization: `OAuth ${token}`,
               'Content-Type': 'video/mp4',
-              'Content-Length': String(len),
+              'Content-Length': String(sent),
               'X-Entity-Length': String(fileSize),
               Offset: String(offset),
               'File-Size': String(fileSize),
@@ -158,7 +158,7 @@ async function uploadChunks({ token, videoId, filePath, fromOffset, fileSize, on
         }
         if (res.status >= 200 && res.status < 300 && !body.error) {
           const bt = Number(body.bytes_transferred ?? body.bytes_transfered);
-          offset = Number.isFinite(bt) && bt > offset ? bt : offset + len;
+          offset = Number.isFinite(bt) && bt > offset ? bt : offset + sent;
           uploaded = true;
         } else {
           const err = toFbError(body, `upload failed at ${offset} bytes`);
@@ -187,7 +187,7 @@ async function uploadChunks({ token, videoId, filePath, fromOffset, fileSize, on
       onProgress && await onProgress(offset, videoId);
     }
   } finally {
-    fs.closeSync(fd);
+    source.close();
   }
   return offset;
 }
@@ -206,8 +206,12 @@ async function verifyPublished({ videoId, token, tries, delay }) {
   return last;
 }
 
-async function publishVideo({ pageId, pageToken, filePath, caption, session, onProgress, verifyTries = 4, verifyDelay = 8000 }) {
-  const size = fs.statSync(filePath).size;
+async function publishVideo({ pageId, pageToken, filePath, source, caption, session, onProgress, verifyTries = 4, verifyDelay = 8000 }) {
+  // One byte source, chosen by the row: a desktop row opens its file descriptor exactly as
+  // it always did, a hosted row streams Range windows. The size is what the start phase
+  // reserves with Facebook, so it comes from the source and nothing else.
+  const src = source || fileSource(filePath);
+  const size = src.size;
   const base = `https://graph.facebook.com/${API}/${pageId}/video_reels`;
 
   let videoId = session?.videoId || null;
@@ -228,7 +232,7 @@ async function publishVideo({ pageId, pageToken, filePath, caption, session, onP
   }
 
   if (offset < size) {
-    offset = await uploadChunks({ token: pageToken, videoId, filePath, fromOffset: offset, fileSize: size, onProgress });
+    offset = await uploadChunks({ token: pageToken, videoId, source: src, fromOffset: offset, fileSize: size, onProgress });
   }
 
   const finRes = await fetch(base, {
