@@ -368,10 +368,12 @@ function checkGrounding({ seen = '', caption = '', tags = [], ownerNote = '' } =
 
   if (tags.length < MIN_TAGS) reasons.push(`needs at least ${MIN_TAGS} hashtags, got ${tags.length}`);
   if (tags.length > MAX_TAGS) reasons.push(`needs no more than ${MAX_TAGS} hashtags, got ${tags.length}`);
-  const observed = words(seen);
+  // A tag may come from the owner's note as readily as from the frame - "#rescue" on
+  // a clip the owner labelled a rescue is not an invention.
+  const tagSource = [...words(seen), ...words(ownerNote)];
   for (const t of tags) {
     const stem = t.slice(1).toLowerCase();
-    if (!observed.some(w => w.startsWith(stem.slice(0, Math.min(stem.length, 5))))) {
+    if (!tagSource.some(w => w.startsWith(stem.slice(0, Math.min(stem.length, 5))))) {
       reasons.push(`tag ${t} is not in what it saw`);
       break;
     }
@@ -894,8 +896,9 @@ async function captionFromFrames({ apiKey, model = VISION_MODEL, images = [], pr
         const gone = res.status === 404 || /model|does not exist|not found|decommission/i.test(msg);
         if (gone && asked !== VISION_MODEL) {
           note = `"${asked}" was not available, so "${VISION_MODEL}" answered instead.`;
-          asked = VISION_MODEL; attempt = retries; // one retry at the known vision model, then report
-          continue;
+          asked = VISION_MODEL;
+          attempt = -1;   // restart the retry budget on the model that is known to exist
+          continue;       // safe: the next pass cannot re-enter this branch, asked === VISION_MODEL
         }
         if (res.status === 429 || res.status === 503) { await sleep(((Number(res.headers.get('retry-after')) || 1) * 1000) * Math.pow(2, attempt)); continue; }
         return { parsed: null, error: `provider-error: ${String(msg).slice(0, 200)}`, modelUsed: asked, modelNote: note };
@@ -1398,12 +1401,15 @@ test('the build fetches and verifies ffmpeg instead of committing it', () => {
   const build = read('installer/build-installer.cmd');
   const fetch = read('installer/fetch-ffmpeg.cmd');
   assert.match(build, /call "?%HERE%\\fetch-ffmpeg\.cmd"?/, 'the build must invoke the fetcher');
+  assert.match(build, /ffmpeg could not be fetched or verified/, 'and must refuse to build without it');
   assert.match(fetch, /gyan\.dev\/ffmpeg\/builds\/ffmpeg-release-essentials\.zip/);
-  assert.match(fetch, /certutil -hashfile .* SHA256/, 'the downloaded archive is checked, not trusted');
-  assert.match(fetch, /ffmpeg-win64\.sha256/i, 'the extracted binary digest is recorded');
-  assert.match(fetch, /if not exist .*tools\\bin\\ffmpeg\.exe/, 'a machine that already has it is not re-downloaded');
+  assert.match(fetch, /certutil -hashfile/, 'the archive and the binary are both hashed, not trusted');
+  assert.match(fetch, /ffmpeg-win64\.sha256/i, 'the extracted binary digest is written down');
+  assert.match(fetch, /if exist "%BIN%\\ffmpeg\.exe"/, 'a machine that already has it is not re-downloaded');
+  assert.match(fetch, /LSS 10000000/, 'an undersized executable stops the build');
+  assert.match(fetch, /ffmpeg\.exe" -version/, 'and the binary has to actually run');
   assert.ok(read('.gitignore').includes('tools/bin/'), 'the binary itself stays out of git');
-  assert.match(build, /xcopy[^\n]*tools\\bin[^\n]*%APP%[^\n]*ffmpeg\.exe/, 'ffmpeg is staged into the payload');
+  assert.match(build, /copy \/y "%REPO%\\tools\\bin\\ffmpeg\.exe" "%APP%\\tools\\bin\\ffmpeg\.exe"/, 'ffmpeg is staged into the payload');
 });
 
 test('SOURCES.md pins where the shipped binary came from', () => {
@@ -1524,9 +1530,21 @@ the archive and binary digests next to the file they describe."
 - Consumes: everything above.
 - Produces: a measured answer to "does this actually describe the video?", plus no remaining reference to the unavailable default model.
 
-- [ ] **Step 1: Fix the stored default**
+- [ ] **Step 1: Fix the default, and repair the databases that already have it**
 
-In `localdb.cjs` change `alter table settings add column if not exists ai_model text not null default 'llama-3.3-70b-versatile'` and the `page_settings` equivalent to `'openai/gpt-oss-120b'`. Add the vision default already defined in Task 1. Note in a comment that the old value is not offered by this account.
+Editing the `default 'llama-3.3-70b-versatile'` text inside an already-applied migration changes only fresh installs — the owner's database has had that column since v3, so a silent default would stay wrong there. Do both:
+
+In `localdb.cjs`, change the two `ai_model` defaults (in `settings` and in `page_settings`) to `'openai/gpt-oss-120b'` for fresh installs, and **append to the v11 migration from Task 1** a repair for existing rows:
+
+```js
+    // The old default is not offered by this account, so every row carrying it has
+    // been silently falling back. Editing the v3-era default above only helps fresh
+    // installs; existing databases still hold the unusable value, so move them too.
+    await p.query(`update settings set ai_model = 'openai/gpt-oss-120b' where ai_model = 'llama-3.3-70b-versatile'`);
+    await p.query(`update page_settings set ai_model = 'openai/gpt-oss-120b' where ai_model = 'llama-3.3-70b-versatile'`);
+```
+
+Also point the owner's own dev database at this fact rather than guessing: `node -e` a SELECT of distinct `ai_model` values before and after, and put both counts in the commit message.
 
 - [ ] **Step 2: Add a contract test with teeth**
 
