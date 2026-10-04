@@ -72,8 +72,10 @@ function defaultSourceEnv() {
 function toPg(cfg) {
   // A hosted URL (Neon, Supabase) arrives as one DATABASE_URL instead of the five PG_
   // variables, and requires TLS. The URL is parsed here rather than passed whole so the
-  // password is redacted like every other secret this tool touches.
-  if (cfg.DATABASE_URL && !cfg.PG_PASSWORD) {
+  // password is redacted like every other secret this tool touches. A normalized config
+  // (see main()) also carries DATABASE_URL beside its PG_ fields; the URL still decides
+  // TLS there, since a hosted endpoint refuses plaintext.
+  if (cfg.DATABASE_URL) {
     const u = new URL(String(cfg.DATABASE_URL));
     if (!/^postgres(ql)?:$/.test(u.protocol)) throw new Error('DATABASE_URL must be a postgres:// url');
     if (!u.password) throw new Error('DATABASE_URL has no password - refusing to guess one');
@@ -88,7 +90,11 @@ function toPg(cfg) {
       password: decodeURIComponent(u.password),
       database: decodeURIComponent(u.pathname.replace(/^\//, '')) || 'fb_poster',
       connectionTimeoutMillis: 8000,
+      // rejectUnauthorized:false is the libpq "require" posture (encrypt, trust the
+      // server cert); verify-ca/verify-full verify. Only sslmode=disable skips TLS.
       ssl: needsTls ? { rejectUnauthorized: verify } : undefined,
+      // Neon cold-starts can exceed the default; keep it tight but survivable.
+      keepAlive: true,
     };
   }
   if (!cfg.PG_PASSWORD) throw new Error('no PG_PASSWORD (or DATABASE_URL) in the env file - refusing to guess one');
@@ -200,8 +206,25 @@ async function main() {
   const targetPath = opts.targetEnv || M.defaultTargetEnvPath(process.env);
   const targetEnv = readEnvFile(targetPath, 'target');
 
-  const srcCfg = { ...sourceEnv };
-  const tgtCfg = targetEnv;
+  // A DATABASE_URL target (Neon et al) is normalized here, once, so identityOf,
+  // assertDistinctDatabases and backupTarget all see the same shape the toPg() helper
+  // will see - not a raw URL string that identityOf cannot read.
+  function normalize(cfg) {
+    if (cfg.DATABASE_URL && !cfg.PG_PASSWORD) {
+      const u = new URL(String(cfg.DATABASE_URL));
+      return {
+        PG_HOST: u.hostname,
+        PG_PORT: u.port || '5432',
+        PG_USER: decodeURIComponent(u.username || ''),
+        PG_PASSWORD: decodeURIComponent(u.password || ''),
+        PG_DATABASE: decodeURIComponent(u.pathname.replace(/^\//, '')) || 'fb_poster',
+        DATABASE_URL: cfg.DATABASE_URL,
+      };
+    }
+    return cfg;
+  }
+  const srcCfg = normalize({ ...sourceEnv });
+  const tgtCfg = normalize(targetEnv);
   const secrets = [srcCfg.PG_PASSWORD, tgtCfg.PG_PASSWORD, srcCfg.DATABASE_URL, tgtCfg.DATABASE_URL];
   SECRETS = secrets;
 
@@ -213,6 +236,12 @@ async function main() {
   const tgt = new Client(toPg(tgtCfg));
   await src.connect();
   await tgt.connect();
+  // A hosted endpoint can hand out sessions with an empty search_path (Neon's pooled
+  // does), which turns every unqualified table name into "relation does not exist".
+  // The tool quotes table names everywhere; pin the schema instead of qualifying every
+  // statement, so the local path keeps running exactly as before.
+  await tgt.query('set search_path to public');
+  await src.query('set search_path to public');
 
   try {
     const tables = M.TABLE_ORDER.concat(opts.includeHistory ? M.HISTORY_TABLES : []);
@@ -261,13 +290,22 @@ async function main() {
       return 2;
     }
 
-    const backup = backupTarget(tgtCfg, secrets);
-    if (!backup.ok) {
-      console.log(`\nRefusing to write: the target could not be backed up (${backup.error}).`);
-      console.log('Set PG_DUMP to your pg_dump.exe, or take a backup yourself, then retry.');
-      return 2;
+    // The pre-write backup matters only when there is something to lose. A target whose
+    // every table is empty has nothing: skipping it there is what makes a FIRST deploy
+    // work from a machine with no pg_dump matching the server's major version (Neon runs
+    // 18; a desktop's 16 pg_dump refuses outright).
+    const tgtIsEmpty = (await Promise.all(plan.filter(p => !p.skipped).map(p => countOf(tgt, p.table)))).every(n => n === 0 || n === null);
+    if (tgtIsEmpty) {
+      console.log('\nTarget is empty - skipping the pre-write backup (nothing to lose).');
+    } else {
+      const backup = backupTarget(tgtCfg, secrets);
+      if (!backup.ok) {
+        console.log(`\nRefusing to write: the target could not be backed up (${backup.error}).`);
+        console.log('Set PG_DUMP to your pg_dump.exe, or take a backup yourself, then retry.');
+        return 2;
+      }
+      console.log(`\nBacked up the target to ${path.basename(backup.file)}`);
     }
-    console.log(`\nBacked up the target to ${path.basename(backup.file)}`);
 
     for (const p of plan) {
       if (p.skipped) continue;

@@ -34,9 +34,15 @@ function pgConfigFromEnv() {
   const picked = (key) => process.env[`PG_${key.toUpperCase()}`]
     || (fromUrl && fromUrl[key])
     || base[key];
+  // A URL that omits the port means the Postgres standard 5432 - Neon's pooled
+  // endpoints, for one, ship no port in the string. Falling back to the desktop's
+  // base port (5433) here would send a hosted run's first boot into a ten-second
+  // timeout on every connection, so the desktop default applies only when there is
+  // no URL at all. An explicit PG_PORT still wins over both.
+  const port = process.env.PG_PORT || (fromUrl ? (fromUrl.port ?? 5432) : base.port);
   const cfg = {
     host: picked('host'),
-    port: Number(picked('port')),
+    port: Number(port),
     user: picked('user'),
     password: picked('password'),
     database: picked('database'),
@@ -135,7 +141,9 @@ async function ensureDatabase() {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(PG.database)) {
     throw new Error(`Unsafe PG_DATABASE name "${PG.database}" (letters, numbers, underscore only)`);
   }
-  const probe = new Client({ host: PG.host, port: PG.port, user: PG.user, password: PG.password, database: PG.database });
+  // The probe carries the same TLS decision as the pool: a hosted URL that requires
+  // SSL must not fail the "is the database up" check for the very reason it exists.
+  const probe = new Client({ host: PG.host, port: PG.port, user: PG.user, password: PG.password, database: PG.database, ...(PG.ssl ? { ssl: PG.ssl } : {}) });
   try {
     await probe.connect();
     await probe.end();
@@ -144,7 +152,7 @@ async function ensureDatabase() {
     try { await probe.end(); } catch {}
     if (e.code !== '3D000') throw e;
   }
-  const admin = new Client({ host: PG.host, port: PG.port, user: PG.user, password: PG.password, database: 'postgres' });
+  const admin = new Client({ host: PG.host, port: PG.port, user: PG.user, password: PG.password, database: 'postgres', ...(PG.ssl ? { ssl: PG.ssl } : {}) });
   let lastErr = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {

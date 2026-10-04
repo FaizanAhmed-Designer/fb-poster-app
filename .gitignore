@@ -17,3 +17,5 @@ _archive/
 installer/build/
 installer/dist/
 logs/
+source.env
+neon.env
