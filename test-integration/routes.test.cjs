@@ -38,8 +38,11 @@ const SETTINGS = {
 const VIDEO_DIR = () => path.join(app.tmp, 'videos');
 
 before(async () => {
-  beforeFingerprint = await H.fingerprint();
   app = await H.start();
+  // start() took the fingerprint; it is exposed here so the first test can assert what
+  // it covers. The comparison itself is the harness's job (verifyNoRealDamage), so
+  // every test file is guarded and not only this one.
+  beforeFingerprint = app.beforeFingerprint;
   db = await app.db();
   // An account whose page has a token, so routes see a connected page. Nothing is
   // ever posted from here, because the loops are off and no test calls a post route.
@@ -53,13 +56,11 @@ after(async () => {
   if (db) await db.end().catch(() => {});
   if (app) {
     await app.stop().catch(() => {});
-    await H.dropScratch();
-    fs.rmSync(app.tmp, { recursive: true, force: true });
+    // The real databases are compared before anything else in teardown can throw, so
+    // evidence of damage is never hidden behind a failed scratch drop or removal.
+    await H.verifyNoRealDamage();
+    try { await H.dropScratch(); } finally { H.cleanup(app); }
   }
-  const afterFingerprint = await H.fingerprint();
-  const touched = Object.keys(beforeFingerprint).filter(k => String(beforeFingerprint[k]) !== String(afterFingerprint[k]));
-  assert.deepEqual(touched, [],
-    `the suite changed a real database: ${touched.map(k => `${k} ${beforeFingerprint[k]}->${afterFingerprint[k]}`).join(', ')}`);
 });
 
 async function setSettings(body) {
