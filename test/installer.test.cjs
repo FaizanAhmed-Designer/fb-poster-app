@@ -97,17 +97,25 @@ test('start-hidden.vbs runs the bundled node hidden with a watchdog', () => {
   assert.ok(!/C:\\Program Files/i.test(s), 'no hardcoded Program Files path');
 });
 
-test('Enable-247-admin.cmd registers a per-user scheduled task and self-elevates', () => {
+test('the 24/7 task is registered per-user, self-elevated, and stores no password for logon mode', () => {
+  // Creation moved from the .cmd into Install-247Task.ps1 + FBPoster247.xml.tpl,
+  // because schtasks has no CLI flag for waking the machine. The guarantees the old
+  // assertions made still have to hold, now split across the two files.
   assert.ok(exists('installer/launcher/Enable-247-admin.cmd'), 'Enable-247-admin.cmd must exist');
-  const s = read('installer/launcher/Enable-247-admin.cmd');
-  assert.match(s, /schtasks\s+\/Create/, 'must create a scheduled task');
-  assert.match(s, /FBPoster247/, 'task name must be FBPoster247');
-  assert.match(s, /Start-FBPoster\.cmd/, 'task action must run the launcher');
-  assert.match(s, /RunAs|\/RL\s+HIGHEST|-Verb\s+RunAs/, 'must self-elevate / request highest privileges');
-  assert.match(s, /ONSTART|ONLOGON/, 'must offer an at-startup and/or at-logon trigger');
-  assert.match(s, /\s\/NP\b/, 'mode [2] ONLOGON must use /NP so no password is stored');
-  assert.match(s, /\s\/RP\b/, 'mode [1] ONSTART must use /RP for an explicit password prompt');
-  assert.ok(!/net session/i.test(s), 'must not use `net session` as the elevation probe (LanmanServer-disabled => relaunch loop)');
+  assert.ok(exists('installer/launcher/Install-247Task.ps1'), 'the XML builder must exist');
+  const cmd = read('installer/launcher/Enable-247-admin.cmd');
+  const ps = read('installer/launcher/Install-247Task.ps1');
+  const both = cmd + '\n' + ps;
+
+  assert.match(ps, /'\/Create', '\/TN', \$Task/, 'must create a scheduled task');
+  assert.match(cmd, /set "TASK=FBPoster247"/, 'task name must be FBPoster247');
+  assert.match(both, /start-hidden\.vbs|__HIDDEN__/, 'task action must run the hidden launcher');
+  assert.match(cmd, /-Verb\s+RunAs/, 'must self-elevate');
+  assert.match(both, /BootTrigger|'Startup'/, 'must offer an at-startup trigger');
+  assert.match(both, /LogonTrigger|'Logon'/, 'must offer an at-logon mode');
+  assert.match(ps, /'InteractiveToken'/, 'logon mode must store no password');
+  assert.match(ps, /'\/RP', '\*'/, 'startup mode must prompt for the password instead of embedding it');
+  assert.ok(!/net session/i.test(cmd), 'must not use `net session` as the elevation probe (LanmanServer-disabled => relaunch loop)');
 });
 
 test('Uninstall-247.cmd deletes the scheduled task', () => {
@@ -257,3 +265,64 @@ test('FBPoster.iss surfaces the 24/7 enable/remove shortcuts that INSTALL.md nam
   assert.match(s, /Enable-247-admin\.cmd/, 'must create a Start Menu shortcut for Enable-247-admin.cmd');
   assert.match(s, /Uninstall-247\.cmd/, 'must create a Start Menu shortcut for Uninstall-247.cmd');
 });
+
+// ---------------------------------------------------------------------------
+// 24/7 wake-to-run. Each rule below is something schtasks really rejected while
+// this was being written, not a style preference.
+// ---------------------------------------------------------------------------
+
+test('the 24/7 task template is a definition schtasks can actually read', () => {
+  const tpl = read('installer/launcher/FBPoster247.xml.tpl');
+  assert.match(tpl, /^<\?xml version="1\.0" encoding="UTF-16"\?>/, 'schtasks rejects a UTF-8 declaration');
+  assert.match(tpl, /<Task version="1\.2" xmlns="http:\/\/schemas\.microsoft\.com\/windows\/2004\/02\/mit\/task">/);
+  assert.match(tpl, /<WakeToRun>__WAKE__<\/WakeToRun>/, 'the wake switch must be a substituted token');
+
+  // Two hyphens in a row are illegal inside an XML comment, and the parser blames a
+  // line number instead of saying what is wrong.
+  const comments = [...tpl.matchAll(/<!--([\s\S]*?)-->/g)].map(m => m[1]);
+  assert.ok(comments.length >= 1, 'template should document itself');
+  for (const c of comments) {
+    assert.ok(!c.includes('--'), `template comment contains a double hyphen: ${c.slice(0, 60)}`);
+  }
+  // Nothing may precede the root element except the declaration and comments.
+  // (lastIndexOf('-->') is NOT a valid way to find the header: the body carries its
+  // own inline comments, so this strips every comment instead.)
+  const body = tpl.replace(/<!--[\s\S]*?-->/g, '').replace(/<\?xml[^>]*\?>/, '').trim();
+  assert.ok(body.startsWith('<Task '), 'text before the root element is invalid document content');
+});
+
+test('the task script writes UTF-16, validates before invoking, and uses XML vocabulary', () => {
+  const ps = read('installer/launcher/Install-247Task.ps1');
+  assert.match(ps, /\[System\.Text\.Encoding\]::Unicode/, 'must write UTF-16LE, not UTF-8');
+  assert.match(ps, /LoadXml\(\$xml\)/, 'must validate the XML locally before calling schtasks');
+  assert.match(ps, /__RUNLEVEL__', \$runLevel/);
+  assert.match(ps, /'HighestAvailable'/);
+  assert.match(ps, /'LeastPrivilege'/);
+  assert.doesNotMatch(ps, /__RUNLEVEL__', 'Limited'/, 'Limited is CLI vocabulary and is rejected in XML');
+  assert.match(ps, /@\('\/Create', '\/TN', \$Task, '\/XML', \$outFile, '\/F'\)/, 'logon mode must not pass /RU');
+  assert.match(ps, /'\/RU', \$ru, '\/RP', '\*'/, 'startup mode lets schtasks prompt for the password');
+
+  // WakeToRun is a task-level setting. In schema 1.2 it is not valid inside a trigger.
+  const triggerBlock = ps.slice(ps.indexOf('$checkTrigger'), ps.indexOf('$baseTrigger'));
+  assert.doesNotMatch(triggerBlock, /WakeToRun/, 'no WakeToRun inside the trigger definition');
+});
+
+test('Enable-247-admin.cmd elevates, asks about waking, and binds the flag correctly', () => {
+  const cmd = read('installer/launcher/Enable-247-admin.cmd');
+  assert.match(cmd, /Start-Process -FilePath '%~f0' -Verb RunAs/, 'must still self-elevate');
+  assert.match(cmd, /choice \/c YN \/m.*wake/i, 'waking stays the user call, not ours');
+  assert.match(cmd, /set "WAKE=1"/, '-File passes strings, so a bool parameter needs 1/0');
+  assert.doesNotMatch(cmd, /set "WAKE=true"/, '"true" would not bind and the script aborts');
+  assert.match(cmd, /set "PS1=.*Install-247Task\.ps1"/, 'must point at the XML builder');
+  assert.match(cmd, /-File "%PS1%" -Mode %MODE% -Wake %WAKE%/, 'delegates the XML work with the chosen mode');
+  assert.match(cmd, /if not "!RC!"=="0"/, 'must read the exit code with delayed expansion');
+  assert.match(cmd, /FBPoster247\.xml\.tpl/, 'must refuse to run when the template is missing');
+});
+
+test('the new launcher files ship, because the installer copies the whole launcher dir', () => {
+  const build = read('installer/build-installer.cmd');
+  assert.match(build, /xcopy "%HERE%\\launcher" "%APP%\\launcher\\" \/e/, 'recursive copy, no per-file allowlist');
+  const iss = read('installer/FBPoster.iss');
+  assert.match(iss, /Source: "\{#BuildDir\}\\\*";.*recursesubdirs/, 'the installer packs everything staged');
+});
+
