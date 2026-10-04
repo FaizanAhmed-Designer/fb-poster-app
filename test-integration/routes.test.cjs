@@ -17,7 +17,6 @@ const fs = require('fs');
 const path = require('path');
 
 const H = require('./app.cjs');
-const { Client: PgClient } = require('pg');
 const { normalizeBatchSize, DEFAULT_IMPORT_BATCH } = require('../importWindow.cjs');
 
 const { before, after } = require('node:test');
@@ -54,12 +53,7 @@ after(async () => {
   if (db) await db.end().catch(() => {});
   if (app) {
     await app.stop().catch(() => {});
-    // Drop the scratch database and remove the temp data dir the app wrote into.
-    const c = new PgClient({ ...H.PG, database: 'postgres' });
-    await c.connect();
-    await c.query('select pg_terminate_backend(pid) from pg_stat_activity where datname=$1', [H.SCRATCH_DB]);
-    await c.query(`drop database ${H.SCRATCH_DB}`);
-    await c.end();
+    await H.dropScratch();
     fs.rmSync(app.tmp, { recursive: true, force: true });
   }
   const afterFingerprint = await H.fingerprint();

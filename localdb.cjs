@@ -306,6 +306,20 @@ const MIGRATIONS = [
     await p.query(`alter table page_settings add column if not exists import_batch_size int not null default 25`);
     await p.query(`alter table queue add column if not exists attempts int not null default 0`);
   },
+  async (p) => {
+    // Captions are generated from decoded frames now, so the row has to carry what
+    // the model actually observed alongside what it wrote. `seen` is what makes a
+    // fabricated caption detectable; `caption_reason` is what the queue shows in
+    // place of a caption; `caption_source` separates a checked AI caption from a
+    // line the owner typed, which is always trusted.
+    await p.query(`alter table queue add column if not exists seen text not null default ''`);
+    await p.query(`alter table queue add column if not exists caption_source text not null default ''`);
+    await p.query(`alter table queue add column if not exists caption_grounded boolean not null default false`);
+    await p.query(`alter table queue add column if not exists caption_reason text not null default ''`);
+    // The model that sees images is a different model from the one that writes text,
+    // and it is per page because accounts differ in which models they can reach.
+    await p.query(`alter table page_settings add column if not exists ai_vision_model text not null default 'qwen/qwen3.8-27b'`);
+  },
 ];
 
 async function runMigrations(pool) {

@@ -15,7 +15,12 @@
 //   5. UPDATE_FEED_URL points at a closed localhost port, so an update check can only
 //      fail fast - the suite never reaches the internet;
 //   6. every other fb_poster* database is row-count fingerprinted before the first
-//      request and compared again at the end.
+//      request and compared again at the end;
+//   7. `npm run test:integration` runs the files one at a time (--test-concurrency=1).
+//      Every file owns the same scratch database name and the same port, so two files
+//      booting in parallel would drop each other's database mid-run - which is worse
+//      than a failure, because the surviving file is then writing into a database the
+//      other one recreated.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -79,6 +84,18 @@ function portFree(port) {
     s.once('listening', () => s.close(() => resolve(true)));
     s.listen(port, '127.0.0.1');
   });
+}
+
+// Tear the scratch database down: kick out whatever is still connected, then drop it.
+// Every integration test file owns a server and a scratch database, so this lives here
+// rather than being re-typed in each file's `after`. The name is the hard-coded one, so
+// a test file can never point the teardown at the owner's real data.
+async function dropScratch() {
+  const c = admin();
+  await c.connect();
+  await c.query('select pg_terminate_backend(pid) from pg_stat_activity where datname=$1', [SCRATCH_DB]);
+  await c.query(`drop database if exists ${SCRATCH_DB}`);
+  await c.end();
 }
 
 async function stop(child) {
@@ -191,4 +208,4 @@ async function spawnSecondInstance(env) {
   });
 }
 
-module.exports = { start, fingerprint, spawnSecondInstance, stop, SCRATCH_DB, PORT, TABLES, PG };
+module.exports = { start, fingerprint, spawnSecondInstance, stop, dropScratch, SCRATCH_DB, PORT, TABLES, PG };
