@@ -7,9 +7,11 @@
 // The vision PROMPT is not built here. captionGrounding.buildVisionPrompt owns it, so a
 // caption and the gate that checks it are written against one set of rules; a second
 // builder here would let them drift apart and the feature would stop meaning anything.
-// This module consumes only that module's tag bounds - which is also why the bounds are
-// imported once at the top instead of being typed as numbers anywhere below.
-const { MIN_TAGS, MAX_TAGS } = require('./captionGrounding.cjs');
+// For the same reason the hashtag-count cap is not here either: neutralizeHashtagDemand
+// edits a count that captionGrounding's MIN_TAGS/MAX_TAGS define and whose own gate
+// measures the result, so it lives there and this module only calls it on text on its way
+// out. Nothing below rewrites a rule.
+const { MIN_TAGS, MAX_TAGS, neutralizeHashtagDemand } = require('./captionGrounding.cjs');
 
 const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_MODELS_URL = 'https://api.groq.com/openai/v1/models';
@@ -24,96 +26,30 @@ const RETIRED_DEFAULT_MODEL = 'llama-3.3-70b-versatile';
 const FALLBACK_MODEL = TEXT_MODEL;
 // Each image costs about 2048 tokens, so a fourth frame is paid for out of the answer.
 const MAX_IMAGES = 3;
+// A provider-said wait is honoured, not multiplied: these sleeps happen inside a batch
+// posting loop, where a provider confidently advertising "retry in 300s" for every
+// rate-limited clip would stall the whole queue. Ceiling on the WAIT, not on the retrying.
+const MAX_RETRY_WAIT_MS = 30_000;
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-// ---------------------------------------------------------------- the stored hashtag wall
-//
-// Deleting the app's own "produce 20 to 25 hashtags" line is only half the fix. The page
-// owner's saved custom instructions (page_settings.ai_prompt) are echoed into every prompt
-// as a FINAL OVERRIDE, so a page whose owner pasted a hashtag demand there keeps producing
-// a wall: on the legacy path it gets posted, and on the vision path checkGrounding rejects
-// 6+ tags and the reel goes out with no caption at all - a 100% self-inflicted rejection
-// rate for that page.
-//
-// So: rewrite the demand, keep the voice. The owner's tone, language, structure and
-// "always add a question" survive untouched; only an explicit count of hashtags is capped
-// to the bounds the app can actually post, and the phrases it rewrote come back so a
-// caller can tell the owner what happened to their own instruction. A demand for NO
-// hashtags is respected - it is the owner asking for less, and turning it into "3 to 5"
-// would be the app overriding a choice that was never the bug.
-const PRE_QUAL = String.raw`(?:at\s+(?:least|most)|no\s+more\s+than|minimum(?:\s+of)?|maximum(?:\s+of)?|up\s+to|around|about|roughly|exactly|max\s+of)\s+`;
-const COUNT = String.raw`\d{1,3}(?:\s*(?:-|–|—|~|to)\s*\d{1,3})?`;
-// The adjectives an owner reaches for between a number and the noun. Bounded to four
-// words so the pattern cannot wander across a sentence and swallow unrelated text.
-const DESC = String.raw`(?:relevant|related|viral|trending|niche|popular|best|top|engaging|broad|specific|simple|clean|good|seo|reach|keyword|hashtag|tag)`;
-const NOUN = String.raw`(?:hashtags?|tags?)`;
-const COUNT_BEFORE = new RegExp(String.raw`\b(?:${PRE_QUAL})?${COUNT}(?:\s+(?:${DESC})\w*)*\s+${NOUN}\b`, 'gi');
-const COUNT_AFTER = new RegExp(String.raw`\b${NOUN}\s*(?:[:=(]|of)?\s*(?:${PRE_QUAL})?${COUNT}\b`, 'gi');
-const WALL_PHRASE = new RegExp(String.raw`\b(?:as\s+many\s+${NOUN}\s+as\s+(?:possible|you\s+(?:can|could))|${NOUN}\s+for\s+(?:maximum\s+|best\s+|max\s+)?reach|(?:lots|plenty|tons|stacks)\s+of|a\s+lot\s+of|many|infinite|endless|maximum|max)\s+${NOUN}\b`, 'gi');
-
-function neutralizeHashtagDemand(text) {
-  const src = String(text || '');
-  if (!src.trim()) return { text: src, neutralized: [] };
-
-  const spans = [];
-  for (const re of [COUNT_BEFORE, COUNT_AFTER, WALL_PHRASE]) {
-    re.lastIndex = 0;
-    // Every pattern ends on the noun itself, so a match is always a hashtag clause and
-    // never a number that merely wandered near one.
-    for (const m of src.matchAll(re)) {
-      const phrase = m[0];
-      spans.push({ start: m.index, end: m.index + phrase.length, phrase, numbers: (phrase.match(/\d{1,3}/g) || []).map(Number), noun: /hashtag/i.test(phrase) ? 'hashtags' : 'tags' });
-    }
-  }
-  if (!spans.length) return { text: src, neutralized: [] };
-  spans.sort((a, b) => a.start - b.start || b.end - a.end);
-  // Two patterns can agree on part of a sentence ("hashtags: 20 hashtags"); keep the
-  // first, longest span at each offset instead of replacing the same text twice.
-  const kept = [];
-  let lastEnd = -1;
-  for (const s of spans) {
-    if (s.start < lastEnd) continue;
-    kept.push(s);
-    lastEnd = s.end;
-  }
-
-  const isPhraseDemand = (s) => !s.numbers.length;
-  const isOutOfBounds = (s) => s.numbers.length > 0 && s.numbers.some(n => n > MAX_TAGS || n < MIN_TAGS);
-  // One clause naming a count the app can honour is the owner writing the way they want.
-  // More than one clause, or any count outside the bounds, is the wall - and then every
-  // clause is bounded, because "4-5 broad + 4-5 niche + the rest" adds up to twenty.
-  const keepAsWritten = kept.length === 1 && !isPhraseDemand(kept[0]) && !isOutOfBounds(kept[0]);
-  if (keepAsWritten) return { text: src, neutralized: [] };
-
-  // What gets reported is what the owner asked for that could not be posted: a count
-  // outside the bounds, a range that is not the app's own bound, or a demand with no number
-  // in it at all. The app's own "3 to 5 hashtags" line is not the owner's demand, so a
-  // prompt that carries both is reported as the one clause that actually was a problem.
-  const isTheBoundItself = (s) => s.numbers.length === 2 && Math.min(...s.numbers) === MIN_TAGS && Math.max(...s.numbers) === MAX_TAGS;
-  const isDemandBeyondTheBound = (s) => isPhraseDemand(s) || !isTheBoundItself(s);
-
-  let out = '';
-  let cursor = 0;
-  const neutralized = [];
-  for (const s of kept) {
-    out += src.slice(cursor, s.start);
-    out += `${MIN_TAGS} to ${MAX_TAGS} ${s.noun}`;
-    if (isDemandBeyondTheBound(s)) neutralized.push(s.phrase);
-    cursor = s.end;
-  }
-  out += src.slice(cursor);
-  return { text: out, neutralized };
-}
-
+// The third argument is either the raw stored custom instructions or the already-sanitized
+// { text, neutralized } result of neutralizeHashtagDemand. generateCaption passes the second
+// one, because it reads `neutralized` to tell the owner their own saved count was capped -
+// so the matcher runs once per string instead of twice, and the cap cannot be "tidied away"
+// from either side. A raw string is still capped here: the three production call sites reach
+// this function through generateCaption today, but a direct caller must not have to know that.
 function buildPrompt(context, fileName, customPrompt) {
-  const rawCustom = typeof customPrompt === 'string' ? customPrompt.trim() : '';
-  // The stored value goes through the cap before it is echoed, so an owner who saved a
-  // wall before this shipped does not keep getting one.
-  const custom = neutralizeHashtagDemand(rawCustom).text;
+  const custom = customPrompt && typeof customPrompt === 'object' && typeof customPrompt.text === 'string'
+    ? customPrompt.text.trim()
+    : neutralizeHashtagDemand(typeof customPrompt === 'string' ? customPrompt.trim() : '').text;
   return [
     'You are an expert social media copywriter who writes long, viral, high-engagement Facebook Reels captions.',
-    `Video file: ${fileName}`,
+    // A file name is something the model WAS given, and `golden-retriever-beach-day.mp4` is
+    // exactly the kind of subject the no-context rule two lines below forbids it from naming.
+    // So it is not sent at all when there is nothing else to describe, and when there is it
+    // is sent labelled as what it is: a label, not evidence.
+    ...(context ? [`Video file: ${fileName} - the file name says nothing about what is in it; describe only the context below.`] : []),
     context
       ? `This is the AI-video generation prompt / context for the video: ${context}`
       : 'The owner has not described this video and you cannot see it. Write a short, honest caption that works for any clip on this page, and do NOT name a subject, place, product or event you were not given.',
@@ -203,7 +139,9 @@ async function callGroq({ apiKey, model, prompt, fetchImpl = fetch }) {
     const err = new Error(msg);
     err.status = res.status;
     const ra = Number(res.headers && res.headers.get('retry-after'));
-    if (Number.isFinite(ra) && ra > 0) err.retryAfterMs = ra * 1000;
+    // The same ceiling as the vision path: an advertised wait is honoured, but never at a
+    // length that parks a whole batch of queued clips.
+    if (Number.isFinite(ra) && ra > 0) err.retryAfterMs = Math.min(ra * 1000, MAX_RETRY_WAIT_MS);
     throw err;
   }
   const content = body?.choices?.[0]?.message?.content;
@@ -227,28 +165,40 @@ async function callGroqWithRetry({ apiKey, model, prompt, fetchImpl = fetch, ret
 }
 
 // Text-only callers keep working. What changed: no topic is invented from a file name, a
-// saved hashtag wall in the owner's instructions is capped, and a substitution is said out
-// loud instead of happening in silence - including the retired default, which this account
-// does not even offer, so asking for it is one wasted round trip per caption.
+// saved hashtag wall in the owner's instructions is capped, and a substitution is reported in
+// the return value the way the vision path reports one - `console.warn` alone left the legacy
+// rows unable to show which model wrote them. `fileName` is still accepted, because all three
+// production call sites pass it, but buildPrompt only sends it when there is context to put
+// beside it. Retired default: this account does not even offer it, so asking for it is one
+// wasted round trip per caption.
 async function generateCaption({ apiKey, model, context, fileName, customPrompt, fetchImpl = fetch, retries = 3, sleepImpl = sleep } = {}) {
   if (!apiKey) throw new Error('AI API key not set — add your Groq API key in Settings');
-  const { text, neutralized } = neutralizeHashtagDemand(typeof customPrompt === 'string' ? customPrompt : '');
-  if (neutralized.length) {
-    console.warn(`[AI] capped the hashtag count in this page's saved custom instructions to ${MIN_TAGS} to ${MAX_TAGS}: ${neutralized.map(p => `"${p}"`).join(', ')}`);
+  // The one place the owner's saved text is capped on this path: `neutralized` is what makes
+  // the warn below true, and buildPrompt is handed this result instead of running the same
+  // matcher over the same string a second time and throwing the report away.
+  const custom = neutralizeHashtagDemand(typeof customPrompt === 'string' ? customPrompt : '');
+  if (custom.neutralized.length) {
+    console.warn(`[AI] capped the hashtag count in this page's saved custom instructions to ${MIN_TAGS} to ${MAX_TAGS}: ${custom.neutralized.map(p => `"${p}"`).join(', ')}`);
   }
-  const prompt = buildPrompt(context, fileName, text);
+  const prompt = buildPrompt(context, fileName, custom);
   const asked = String(model || '').trim() || TEXT_MODEL;
   const target = asked === RETIRED_DEFAULT_MODEL ? FALLBACK_MODEL : asked;
+  const notes = [];
   if (target !== asked) {
     console.warn(`[AI] "${asked}" is not offered on this Groq account, so "${target}" writes this caption. Pick a model in Settings.`);
+    notes.push(`"${asked}" is not offered on this Groq account, so "${target}" writes this caption.`);
   }
   const call = (m) => callGroqWithRetry({ apiKey, model: m, prompt, fetchImpl, retries, sleepImpl });
   try {
-    return await call(target);
+    return { ...(await call(target)), modelUsed: target, modelNote: notes.join(' ') };
   } catch (e) {
-    if (target !== FALLBACK_MODEL && (e.status === 404 || /model|decommission|not found/i.test(e.message))) {
+    // Only a message that says this model is gone justifies swapping it for another: the old
+    // pattern matched any text containing "model", so a 400 about the request itself was
+    // answered with a different model and the real error never reached the owner.
+    if (target !== FALLBACK_MODEL && (e.status === 404 || /does not exist|not found|decommissioned/i.test(e.message))) {
       console.warn(`[AI] "${target}" was not available, so "${FALLBACK_MODEL}" answered instead.`);
-      return await call(FALLBACK_MODEL);
+      notes.push(`"${target}" was not available, so "${FALLBACK_MODEL}" answered instead.`);
+      return { ...(await call(FALLBACK_MODEL)), modelUsed: FALLBACK_MODEL, modelNote: notes.join(' ') };
     }
     throw e;
   }
@@ -299,15 +249,23 @@ async function captionFromFrames({ apiKey, model = VISION_MODEL, images = [], pr
   // Checked before anything goes out: a frame that is not a data URL is a caller mistake
   // (the frame objects instead of their .dataUrl, or an undefined entry that would be
   // dropped by JSON.stringify and leave the model answering about a video it cannot see).
-  const unusable = images.filter(u => typeof u !== 'string' || !/^data:image\//i.test(u.trim()));
-  if (unusable.length) return { parsed: null, error: `images-not-usable: every image must be a data:image URL from frameExtract, got ${unusable.length} of ${images.length} that are not (${JSON.stringify(String(unusable[0]).slice(0, 60))})`, modelNote: '' };
+  const notUsable = (u) => typeof u !== 'string' || !/^data:image\//i.test(String(u).trim());
+  if (images.some(notUsable)) {
+    // Reported by position and type, never by value: Task 5 routes this string into the
+    // row's stored `detail`, which is rendered in the queue, and a caller that swapped its
+    // arguments would otherwise print an API key fragment on screen.
+    const count = images.filter(notUsable).length;
+    const firstAt = images.findIndex(notUsable);
+    return { parsed: null, error: `images-not-usable: every image must be a data:image URL from frameExtract - ${count} of ${images.length} are not (first at index ${firstAt}, type ${typeof images[firstAt]}; the value is not echoed)`, modelNote: '' };
+  }
   if (images.length > MAX_IMAGES) return { parsed: null, error: `too many images - the API takes at most ${MAX_IMAGES}`, modelNote: '' };
   // The prompt arrives already built - by captionGrounding.buildVisionPrompt, with the
-  // owner's saved instructions echoed into it. If that saved text still carries a hashtag
-  // count, this request would ask for a wall and get refused by its own grounding check, so
-  // the count is capped here too, out loud, using the same bounds the gate measures against.
-  // This is not a second prompt builder: it changes no rule, it only refuses to send a
-  // number this app cannot post.
+  // owner's saved instructions echoed into it. captionGrounding owns this cap now (it defines
+  // MIN_TAGS/MAX_TAGS and its gate measures the result); calling it again here on arrival is
+  // the last-resort defence for a caller that hands over text built without it - Task 5 caps
+  // at the source, and either way this refuses to send a count this app cannot post. If the
+  // saved text still carried one, the request would ask for a wall and be refused by its own
+  // grounding check, so the post would go out with no caption at all.
   const text = neutralizeHashtagDemand(String(prompt || promptText || ''));
   if (text.neutralized.length) {
     console.warn(`[AI] capped a hashtag count in the vision prompt to ${MIN_TAGS} to ${MAX_TAGS}: ${text.neutralized.map(p => `"${p}"`).join(', ')}`);
@@ -325,7 +283,11 @@ async function captionFromFrames({ apiKey, model = VISION_MODEL, images = [], pr
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
         const msg = body?.error?.message || `Groq HTTP ${res.status}`;
-        const gone = res.status === 404 || /model|does not exist|not found|decommission/i.test(msg);
+        // Only a reply that says THIS MODEL IS GONE justifies asking a different one. The
+        // old pattern included a bare `model`, so any 400 or 500 whose text happened to
+        // contain that word was answered with a substitution and the real error - the one
+        // the owner could act on - never surfaced.
+        const gone = res.status === 404 || /does not exist|not found|decommissioned/i.test(msg);
         if (gone && asked !== VISION_MODEL) {
           note = `"${asked}" was not available, so "${VISION_MODEL}" answered instead.`;
           asked = VISION_MODEL;
@@ -333,9 +295,14 @@ async function captionFromFrames({ apiKey, model = VISION_MODEL, images = [], pr
           continue;       // safe: the next pass cannot re-enter this branch, asked === VISION_MODEL
         }
         // Rate limits are the retry case. The wait is skipped on the last attempt, because
-        // there is nothing left to wait for - it would only delay the answer.
+        // there is nothing left to wait for - it would only delay the answer. And it is
+        // capped: retry-after is honoured, not multiplied by the backoff exponent up to some
+        // absurd length, because this sleep happens inside a loop over a queue of clips.
         if (res.status === 429 || res.status === 503) {
-          if (attempt < retries) await sleepImpl(((Number(res.headers && res.headers.get('retry-after')) || 1) * 1000) * Math.pow(2, attempt));
+          if (attempt < retries) {
+            const ra = (Number(res.headers && res.headers.get('retry-after')) || 1) * 1000;
+            await sleepImpl(Math.min(ra * Math.pow(2, attempt), MAX_RETRY_WAIT_MS));
+          }
           continue;
         }
         return { parsed: null, error: `provider-error: ${String(msg).slice(0, 200)}`, modelUsed: asked, modelNote: note };
@@ -357,8 +324,12 @@ async function captionFromFrames({ apiKey, model = VISION_MODEL, images = [], pr
   return { parsed: null, error: 'provider-error: gave up after retries', modelUsed: asked, modelNote: note };
 }
 
+// Task 5's contract is the seven below it owns: VISION_MODEL, TEXT_MODEL,
+// RETIRED_DEFAULT_MODEL, MAX_IMAGES, buildVisionMessages, captionFromFrames, listModels.
+// neutralizeHashtagDemand is NOT here any more - it lives with the bounds it enforces, in
+// captionGrounding, and Task 5 should import it from there.
 module.exports = {
-  generateCaption, formatCaption, buildPrompt, neutralizeHashtagDemand,
+  generateCaption, formatCaption, buildPrompt,
   VISION_MODEL, TEXT_MODEL, RETIRED_DEFAULT_MODEL, MAX_IMAGES,
   buildVisionMessages, captionFromFrames, listModels,
 };

@@ -455,3 +455,55 @@ test('a very long observation is checked, not crashed', () => {
   }, 'a long observation must be measured, not crashed on');
   assert.equal(r.ok, false, 'and it is still an ordinary rejection, not a pass');
 });
+
+// ------------------------------------ the hashtag-count cap (moved here with the function)
+//
+// neutralizeHashtagDemand used to live in aicaption.cjs, the module that owns HTTP. It edits
+// a count that these constants define and that checkGrounding measures against, so it moved
+// here and these tests moved with it - same assertions, one fewer module that has to remember
+// the bounds. It rewrites an existing count and nothing else: no prompt is built here.
+const { MIN_TAGS, MAX_TAGS } = G;
+
+test('the copy of the retired default an owner may have pasted in is neutralized too', () => {
+  const stored = 'Default hashtags: produce 20 to 25 relevant hashtags (keywords) for maximum reach.';
+  const { text, neutralized } = G.neutralizeHashtagDemand(stored);
+  assert.doesNotMatch(text, /20 to 25/);
+  assert.match(text, new RegExp(`${MIN_TAGS} to ${MAX_TAGS} hashtags`));
+  assert.ok(neutralized.length >= 1, JSON.stringify(neutralized), 'the caller can tell the owner what was capped');
+});
+
+test('one count the owner chose on purpose survives; a pile of them does not', () => {
+  const single = G.neutralizeHashtagDemand('Generate me 5 hashtags related to Animal wild life videos.');
+  assert.equal(single.text, 'Generate me 5 hashtags related to Animal wild life videos.', '3 to 5 already covers 5');
+  assert.deepEqual(single.neutralized, []);
+
+  const pile = G.neutralizeHashtagDemand('add 4-5 broad viral hashtags, plus 4-5 niche hashtags and the rest medium ones');
+  assert.doesNotMatch(pile.text, /\d+-\d+/);
+  assert.equal((pile.text.match(new RegExp(`${MIN_TAGS} to ${MAX_TAGS} hashtags`, 'g')) || []).length, 2, 'both clauses bounded');
+});
+
+test('a demand written after the noun is caught as well', () => {
+  const r = G.neutralizeHashtagDemand('hashtags: 25 please');
+  assert.doesNotMatch(r.text, /25/);
+  assert.match(r.text, new RegExp(`${MIN_TAGS} to ${MAX_TAGS} hashtags`));
+});
+
+test('an owner who asked for NO hashtags is not handed a wall', () => {
+  const r = G.neutralizeHashtagDemand('Write clean captions and do not use hashtags at all.');
+  assert.equal(r.text, 'Write clean captions and do not use hashtags at all.');
+  assert.deepEqual(r.neutralized, []);
+});
+
+test('a quantity demand with no number in it is still a wall', () => {
+  const r = G.neutralizeHashtagDemand('add as many hashtags as possible for reach');
+  assert.doesNotMatch(r.text, /as many hashtags as possible/i);
+  assert.match(r.text, new RegExp(`${MIN_TAGS} to ${MAX_TAGS} hashtags`));
+});
+
+test('neutralizing is idempotent - the capped text is not re-capped forever', () => {
+  const once = G.neutralizeHashtagDemand('Always add 20 hashtags.').text;
+  const twice = G.neutralizeHashtagDemand(once);
+  assert.equal(twice.text, once);
+  assert.deepEqual(twice.neutralized, []);
+});
+

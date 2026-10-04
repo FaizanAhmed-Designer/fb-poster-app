@@ -73,6 +73,87 @@ function clamp(text) {
   return cut ? `${cut}\u2026` : '';
 }
 
+// ---------------------------------------------------------------- the stored hashtag wall
+//
+// Deleting the app's own "produce 20 to 25 hashtags" line is only half the fix. The page
+// owner's saved custom instructions (page_settings.ai_prompt) are echoed into every prompt
+// as a FINAL OVERRIDE, so a page whose owner pasted a hashtag demand there keeps producing
+// a wall: on the legacy path it gets posted, and on the vision path checkGrounding rejects
+// 6+ tags and the reel goes out with no caption at all - a 100% self-inflicted rejection
+// rate for that page.
+//
+// So: rewrite the demand, keep the voice. The owner's tone, language, structure and
+// "always add a question" survive untouched; only an explicit count of hashtags is capped
+// to the bounds this module already owns and its gate already measures against - which is
+// why the matcher lives here and not in the module that owns HTTP. It is a rewriter of an
+// existing count, nothing more: it does not build a prompt, add a rule, or decide what a
+// caption may claim (that is checkGrounding). A demand for NO hashtags is respected - it is
+// the owner asking for less, and turning it into "3 to 5" would be the app overriding a
+// choice that was never the bug.
+const PRE_QUAL = String.raw`(?:at\s+(?:least|most)|no\s+more\s+than|minimum(?:\s+of)?|maximum(?:\s+of)?|up\s+to|around|about|roughly|exactly|max\s+of)\s+`;
+const COUNT = String.raw`\d{1,3}(?:\s*(?:-|–|—|~|to)\s*\d{1,3})?`;
+// The adjectives an owner reaches for between a number and the noun. Bounded to four
+// words so the pattern cannot wander across a sentence and swallow unrelated text.
+const DESC = String.raw`(?:relevant|related|viral|trending|niche|popular|best|top|engaging|broad|specific|simple|clean|good|seo|reach|keyword|hashtag|tag)`;
+const NOUN = String.raw`(?:hashtags?|tags?)`;
+const COUNT_BEFORE = new RegExp(String.raw`\b(?:${PRE_QUAL})?${COUNT}(?:\s+(?:${DESC})\w*)*\s+${NOUN}\b`, 'gi');
+const COUNT_AFTER = new RegExp(String.raw`\b${NOUN}\s*(?:[:=(]|of)?\s*(?:${PRE_QUAL})?${COUNT}\b`, 'gi');
+const WALL_PHRASE = new RegExp(String.raw`\b(?:as\s+many\s+${NOUN}\s+as\s+(?:possible|you\s+(?:can|could))|${NOUN}\s+for\s+(?:maximum\s+|best\s+|max\s+)?reach|(?:lots|plenty|tons|stacks)\s+of|a\s+lot\s+of|many|infinite|endless|maximum|max)\s+${NOUN}\b`, 'gi');
+
+function neutralizeHashtagDemand(text) {
+  const src = String(text || '');
+  if (!src.trim()) return { text: src, neutralized: [] };
+
+  const spans = [];
+  for (const re of [COUNT_BEFORE, COUNT_AFTER, WALL_PHRASE]) {
+    re.lastIndex = 0;
+    // Every pattern ends on the noun itself, so a match is always a hashtag clause and
+    // never a number that merely wandered near one.
+    for (const m of src.matchAll(re)) {
+      const phrase = m[0];
+      spans.push({ start: m.index, end: m.index + phrase.length, phrase, numbers: (phrase.match(/\d{1,3}/g) || []).map(Number), noun: /hashtag/i.test(phrase) ? 'hashtags' : 'tags' });
+    }
+  }
+  if (!spans.length) return { text: src, neutralized: [] };
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+  // Two patterns can agree on part of a sentence ("hashtags: 20 hashtags"); keep the
+  // first, longest span at each offset instead of replacing the same text twice.
+  const kept = [];
+  let lastEnd = -1;
+  for (const s of spans) {
+    if (s.start < lastEnd) continue;
+    kept.push(s);
+    lastEnd = s.end;
+  }
+
+  const isPhraseDemand = (s) => !s.numbers.length;
+  const isOutOfBounds = (s) => s.numbers.length > 0 && s.numbers.some(n => n > MAX_TAGS || n < MIN_TAGS);
+  // One clause naming a count the app can honour is the owner writing the way they want.
+  // More than one clause, or any count outside the bounds, is the wall - and then every
+  // clause is bounded, because "4-5 broad + 4-5 niche + the rest" adds up to twenty.
+  const keepAsWritten = kept.length === 1 && !isPhraseDemand(kept[0]) && !isOutOfBounds(kept[0]);
+  if (keepAsWritten) return { text: src, neutralized: [] };
+
+  // What gets reported is what the owner asked for that could not be posted: a count
+  // outside the bounds, a range that is not the app's own bound, or a demand with no number
+  // in it at all. The app's own "3 to 5 hashtags" line is not the owner's demand, so a
+  // prompt that carries both is reported as the one clause that actually was a problem.
+  const isTheBoundItself = (s) => s.numbers.length === 2 && Math.min(...s.numbers) === MIN_TAGS && Math.max(...s.numbers) === MAX_TAGS;
+  const isDemandBeyondTheBound = (s) => isPhraseDemand(s) || !isTheBoundItself(s);
+
+  let out = '';
+  let cursor = 0;
+  const neutralized = [];
+  for (const s of kept) {
+    out += src.slice(cursor, s.start);
+    out += `${MIN_TAGS} to ${MAX_TAGS} ${s.noun}`;
+    if (isDemandBeyondTheBound(s)) neutralized.push(s.phrase);
+    cursor = s.end;
+  }
+  out += src.slice(cursor);
+  return { text: out, neutralized };
+}
+
 function buildVisionPrompt({ pageName = '', ownerNote = '', customPrompt = '', frameCount = 3 } = {}) {
   const frames = Math.max(1, Math.min(3, Number(frameCount) || 1));
   const note = clamp(ownerNote);
@@ -217,4 +298,4 @@ function assembleCaption({ caption = '', tags = [] } = {}) {
   return line ? `${body}\n\n${line}` : body;
 }
 
-module.exports = { MIN_TAGS, MAX_TAGS, buildVisionPrompt, normaliseParsed, checkGrounding, assembleCaption };
+module.exports = { MIN_TAGS, MAX_TAGS, neutralizeHashtagDemand, buildVisionPrompt, normaliseParsed, checkGrounding, assembleCaption };
