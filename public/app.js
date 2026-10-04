@@ -9,7 +9,15 @@ async function api(url, opts = {}) {
     headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    // Status is part of the contract: a 409 means the server refused this change
+    // (e.g. auto-pilot without a verified token) and the control must be reverted.
+    const err = new Error(body.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.body = body;
+    throw err;
+  }
+  return body;
   return body;
 }
 
@@ -570,11 +578,15 @@ function daysLeft(iso) {
   return Math.ceil(diff / (1000 * 60 * 60 * 24));
 }
 
+// Mirrors TOKEN_WARN_DAYS in tokenWatch.cjs — the sidebar must not call a token
+// healthy on the same day the app starts nagging about it.
+const TOKEN_WARN_DAYS = 10;
+
 function tokenStatusChip(acc) {
   const days = daysLeft(acc.tokenExpiresAt);
-  if (days === null) return acc.hasToken ? '<span class="chip warn">Token active</span>' : '<span class="chip">No token</span>';
+  if (days === null) return acc.hasToken ? '<span class="chip warn">Token expiry unknown</span>' : '<span class="chip">No token</span>';
   if (days <= 0) return '<span class="chip err">Token expired</span>';
-  if (days <= 7) return `<span class="chip warn">Expires in ${days}d</span>`;
+  if (days <= TOKEN_WARN_DAYS) return `<span class="chip warn">Expires in ${days}d</span>`;
   return `<span class="chip ok">Expires in ${days}d</span>`;
 }
 
@@ -970,10 +982,14 @@ $('saveSettings').onclick = async () => {
     const r = await api('/api/settings', { method: 'POST', body: JSON.stringify(collectSettings()) });
     settingsDirty = false;
     renderScheduleGuard();
-    $('settingsMsg').className = 'chip ok';
+    $('settingsMsg').className = r && r.tokenWarning ? 'chip warn' : 'chip ok';
     const extra = r && r.scheduledDrafts ? ` — ${r.scheduledDrafts} draft${r.scheduledDrafts > 1 ? 's' : ''} scheduled to these times` : '';
     $('settingsMsg').textContent = 'Settings saved ✓' + extra;
     showToast('Settings saved' + extra, 'success');
+    if (r && r.tokenWarning) {
+      $('settingsMsg').textContent += ` — ${r.tokenWarning}`;
+      showToast(r.tokenWarning, 'warning');
+    }
     const times = [...document.querySelectorAll('.pattern-time')].map(x => x.value).filter(Boolean);
     const tz = $('timezone') ? $('timezone').value : 'Europe/London';
     const pkt = times.map(t => `${t} (UK/USA) → ${convertToPkt(t, tz)} PKT`).join('\n');
@@ -983,9 +999,12 @@ $('saveSettings').onclick = async () => {
     refreshPreview();
     refreshQueue();
   } catch (e) {
+    // The server refused to enable auto-pilot, so the tickbox must not stay ticked.
+    if (e.status === 409) $('autoSchedule').checked = false;
     $('settingsMsg').className = 'chip err';
     $('settingsMsg').textContent = e.message;
     showToast(e.message, 'error');
+    if (e.status === 409 && e.body && e.body.unverified) showToast('Could not reach Facebook — check your internet and try again.', 'warning');
   }
   setLoading(btn, false);
 };

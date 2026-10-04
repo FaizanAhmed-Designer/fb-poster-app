@@ -258,9 +258,23 @@ async function resolvePageAcrossAccounts(pageId, userId = LOCAL_USER) {
   return null;
 }
 
+// Ask Facebook, right now, whether this page's stored token can still publish.
+// Auto-pilot hands days of posting to a token nobody is watching, so this is the
+// gate in front of it — and the answer for turning auto-pilot back on later.
+async function checkPageCanPost(pageId, userId = LOCAL_USER) {
+  const { verifyPageForAutopilot } = require('./tokenGate.cjs');
+  const resolved = await resolvePageAcrossAccounts(pageId, userId);
+  if (!resolved) {
+    return { ok: false, reason: 'No account is connected for this page. Add its Facebook token first, then turn on auto-pilot.' };
+  }
+  const account = await getAccount(resolved.accountId, userId);
+  return verifyPageForAutopilot({ account, pageId, deps: { checkTokenScopes: require('./fb.cjs').checkTokenScopes } });
+}
+
 module.exports = {
   LOCAL_USER,
   listAccounts, getAccount, createAccount, renameAccount, deleteAccount,
   connectToken, disconnectToken, resumePages, refreshToken,
   getAppAiKey, setAppAiKey, getPageSettings, savePageSettings, resolvePageAcrossAccounts,
+  checkPageCanPost,
 };

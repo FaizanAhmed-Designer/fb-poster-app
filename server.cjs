@@ -402,7 +402,17 @@ app.post('/api/settings', async (req, res) => {
   if (!pageId) return res.status(400).json({ error: 'pageId required' });
   if (!await validPageId(pageId)) return res.status(400).json({ error: 'Invalid page — connect its account first' });
   try {
-    const beforeSig = scheduleSignature(await getSettings(pageId));
+    const before = await getSettings(pageId);
+    const beforeSig = scheduleSignature(before);
+    // Auto-pilot is the one setting that keeps posting after the app is closed and
+    // nobody is watching, so it may only be switched on with a token Facebook still
+    // accepts. Re-saving an already-running auto-pilot is not re-gated.
+    let tokenWarning = null;
+    if (b.auto_schedule === true && !before.auto_schedule) {
+      const v = await accounts.checkPageCanPost(pageId, LOCAL_USER);
+      if (!v.ok) return res.status(409).json({ error: v.reason, unverified: v.unverified === true });
+      tokenWarning = v.warning || null;
+    }
     await accounts.savePageSettings(pageId, b, LOCAL_USER);
     const rawKey = String(b.ai_api_key || '').trim();
     if (rawKey && !rawKey.startsWith('••••')) await accounts.setAppAiKey(rawKey, LOCAL_USER);
@@ -455,10 +465,19 @@ app.post('/api/settings', async (req, res) => {
       console.error('[settings] draft scheduling skipped:', schedErr.message);
     }
 
-    res.json({ ok: true, scheduledDrafts, replannedAll });
+    res.json({ ok: true, scheduledDrafts, replannedAll, tokenWarning });
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
+});
+
+// Explicit "can this page still post?" check, for the setup guide and the token
+// help block. Answers the question instead of letting auto-pilot discover it later.
+app.post('/api/pages/:pageId/verify-token', async (req, res) => {
+  try {
+    const v = await accounts.checkPageCanPost(req.params.pageId, LOCAL_USER);
+    res.json({ ok: v.ok, daysLeft: v.daysLeft ?? null, warning: v.warning ?? null, reason: v.reason ?? null, unverified: v.unverified === true });
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 // ---------- Folder load (direct filesystem access) ----------

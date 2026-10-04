@@ -3,14 +3,17 @@ const { getPageSettings, resolvePageAcrossAccounts, refreshToken } = require('./
 const { planSchedule } = require('./scheduling.cjs');
 const { notifyChannels } = require('./notify.cjs');
 const { logInfo, logWarn, logError, recordMonitorEvent } = require('./logger.cjs');
+const { TOKEN_WARN_DAYS, daysUntil, dayKey, shouldWarnToday, warningText } = require('./tokenWatch.cjs');
 
 const MONITOR_TICK_MS = 60_000;
 const MISSED_THRESHOLD_MS = 30 * 60_000;
-const TOKEN_WARN_DAYS = 7;
 const TOKEN_CHECK_INTERVAL_MS = 6 * 60 * 60_000;
 
 let monitorHandle = null;
 let lastTokenCheck = 0;
+// accountId -> local day it was last reported. In-memory: a restart may repeat one
+// day's nag, which is cheap next to nagging four times a day while it is unfixable.
+const lastTokenWarning = new Map();
 let lastTickAt = null;
 let lastTickOk = true;
 let tickCount = 0;
@@ -152,18 +155,23 @@ async function checkTokenExpiry() {
     let expired = 0;
     const affected = [];
     for (const a of rows) {
-      const expiresAt = new Date(a.token_expires_at).getTime();
-      const daysLeft = Math.ceil((expiresAt - now) / (1000 * 60 * 60 * 24));
-      if (daysLeft <= TOKEN_WARN_DAYS && daysLeft >= 0) {
-        expiringSoon++;
-        affected.push({ id: a.id, name: a.name, daysLeft, status: 'expiring' });
-        await tryAutoRefreshToken(a.id);
-        notifyChannels('Easy FB Poster', `Token expiring soon: "${a.name}" expires in ${daysLeft} day(s). Auto-refresh attempted.`);
-      } else if (daysLeft < 0) {
+      const daysLeft = daysUntil(a.token_expires_at, now);
+      if (daysLeft === null || daysLeft > TOKEN_WARN_DAYS) continue;
+      if (daysLeft <= 0) {
         expired++;
         affected.push({ id: a.id, name: a.name, daysLeft, status: 'expired' });
-        notifyChannels('Easy FB Poster', `Token expired: "${a.name}". Please reconnect.`);
+      } else {
+        expiringSoon++;
+        affected.push({ id: a.id, name: a.name, daysLeft, status: 'expiring' });
       }
+      // One action set per calendar day: renewal attempts are real Graph calls, and
+      // so the warning does not become four toasts a day for one problem.
+      if (!shouldWarnToday({ expiresAt: a.token_expires_at, lastWarnedOn: lastTokenWarning.get(a.id), now })) continue;
+      lastTokenWarning.set(a.id, dayKey(now));
+      // A dead user token cannot renew itself — reconnecting is the only fix, so
+      // do not spend a Graph call discovering that again every day.
+      if (daysLeft > 0) await tryAutoRefreshToken(a.id);
+      notifyChannels('Easy FB Poster', warningText(a.name, daysLeft));
     }
     if (expiringSoon + expired > 0) {
       await recordMonitorEvent({
