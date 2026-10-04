@@ -354,7 +354,9 @@ const { startMonitor, getMonitorSnapshot, recordEvent } = require('./monitor.cjs
 
 const { DEFAULT_SETTINGS, AI_MODELS, DAY_KEYS, mergeSettings, validatePattern, validateWeeklyPattern, planSchedule, capacityInRange, slotsForDay, formatInZone, zonedDayParts, nextFreeStart } = require('./scheduling.cjs');
 const { getUsage24h, getUsage1h } = require('./limits.cjs');
-const { composeCaptionForRow, runCaptionBatch, DEFAULT_DEPS: DEFAULT_CAPTION_DEPS, GROUND_REASONS } = require('./captionCompose.cjs');
+// The reason set itself is no longer named here: `captionOutcome` validates every reason against
+// GROUND_REASONS inside captionCompose.cjs, next to the statement that stores it.
+const { composeCaptionForRow, runCaptionBatch, writeCaptionOutcome, ownerCaptionResult, DEFAULT_DEPS: DEFAULT_CAPTION_DEPS } = require('./captionCompose.cjs');
 const accounts = require('./accounts.cjs');
 const license = require('./licenseClient.cjs');
 const { notifyChannels } = require('./notify.cjs');
@@ -400,63 +402,49 @@ async function getSettings(pageId) {
 // composeCaptionForRow for the decision and writeCaptionOutcome for the row, so there is one
 // answer to "what does a caption cost this app" and one place that writes it.
 //
-// The five grounding columns go out in ONE statement: a row whose caption says one thing and
-// whose caption_reason says another is a row the owner cannot read. On a refusal the columns
-// keep the values the row already had, because a failed attempt must neither delete a caption
-// the owner typed nor re-label it as machine-made - and `caption` is never set to anything this
-// path did not vouch for.
+// The five grounding columns (`caption`, `seen`, `caption_source`, `caption_grounded`,
+// `caption_reason`) go out in ONE statement, from captionCompose.cjs, where a stub pool can assert
+// the SQL and the values. The precedence that row has to be read with - which Task 6 renders and
+// Task 8 audits:
+//
+//   caption + caption_source + caption_grounded describe the TEXT THAT IS DISPLAYED.
+//   caption_reason describes the LAST ATTEMPT, and is only meaningful when `caption` is empty.
+//
+// So a refused regenerate leaves a non-empty caption next to a non-empty reason ON PURPOSE: this
+// attempt failed, and the caption the row already carried - typed by the owner, or vouched for by
+// an earlier pass - is still displayed and still labelled by whoever wrote it. Nothing in this path
+// deletes a caption it did not write, and nothing stamps `caption_source='vision'` for text the
+// gate did not accept. The owner's two doors - the queue's caption box, PATCH
+// /api/queue/:id/caption below, and POST /api/queue/:id/caption-owner - run through the SAME
+// writer, so a caption the owner typed means the same thing whichever box it was typed into.
 //
 // Nothing here can stop a post. A caption is written or it is not, and the reel goes either
 // way; that is the ruling the design doc records, and it is why the routes answer 200 with a
 // reason instead of 5xx when the model refuses to describe the clip.
-function captionOutcome(row, r) {
-  const ok = r.ok === true;
-  return {
-    caption: String(ok ? (r.caption || '') : ((row && row.caption) || '')).slice(0, 2200),
-    // The observation is kept even on a refusal (that is what the owner reads to explain the
-    // clip themselves), and a row that timed out keeps whatever it saw on an earlier pass.
-    seen: String(r.seen || (row && row.seen) || ''),
-    source: ok ? 'vision' : String((row && row.caption_source) || ''),
-    grounded: ok ? true : (row && row.caption_grounded) === true,
-    // A reason outside the known set is a bug upstream, and 'not-grounded' is the honest
-    // translation of "we cannot vouch for this": the queue never renders a word it has no
-    // sentence for.
-    reason: ok ? '' : (GROUND_REASONS.has(r.reason) ? r.reason : 'not-grounded'),
-  };
-}
-
-async function writeCaptionOutcome(row, r) {
-  const o = captionOutcome(row, r);
-  try {
-    await pool.query(
-      `update queue set caption = $2, seen = $3, caption_source = $4, caption_grounded = $5, caption_reason = $6
-        where id = $1 and user_id = $7 and status in ('queued','failed')`,
-      [row.id, o.caption, o.seen, o.source, o.grounded, o.reason, LOCAL_USER]
-    );
-  } catch (e) {
-    // A row that was deleted mid-import, or a database that is down, is not a reason to throw
-    // in the middle of someone's folder sync. The caption is missing; the reel still posts.
-    logWarn('caption write failed', { row: row.id, error: String(e.message || e).slice(0, 200) });
-  }
-  return o;
-}
+const captionWarn = (msg, detail) => logWarn(msg, detail);
 
 async function runCaption(row, pageId, deps = DEFAULT_CAPTION_DEPS, opts = {}) {
   const s = await getSettings(pageId);
   const page = await validPageId(pageId);
   const r = await composeCaptionForRow(row, { ...s, pageName: (page && page.name) || '' }, deps, opts);
-  await writeCaptionOutcome(row, r);
+  const o = await writeCaptionOutcome(pool, row, r, { userId: LOCAL_USER, warn: captionWarn });
   if (!r.ok) logWarn('caption not grounded', { row: row.id, reason: r.reason, detail: String(r.detail || '').slice(0, 240) });
-  return r;
+  // `rowCount` and `writeError` ride along, so a caller can tell "written" from "the reel left the
+  // queue while this was composing" from "the statement could not run" without a second query. They
+  // change no verdict and block no post: a caption that was not written is still only information
+  // about one column set.
+  return { ...r, rowCount: o.rowCount, writeError: o.writeError };
 }
 
 // The batch body both batch triggers call. Sequential, one per-clip deadline, and a whole-run
 // budget so an import of 25 clips cannot caption until tomorrow - the rows past the budget get
-// `caption-timeout` on the record rather than silence.
+// `caption-timeout` on the record rather than silence. A row whose compose THROWS is answered by
+// runCaptionBatch's own per-row guard: before it, a database that blinked on clip 2 cost clips 3 to
+// 25 their captions and turned this route's per-row outcome list into a 400.
 async function captionRows(rows, pageId) {
   return runCaptionBatch(rows, {
     composeOne: (row, opts) => runCaption(row, pageId, DEFAULT_CAPTION_DEPS, opts),
-    refuseOne: async (row, r) => { await writeCaptionOutcome(row, r); },
+    refuseOne: async (row, r) => { await writeCaptionOutcome(pool, row, r, { userId: LOCAL_USER, warn: captionWarn }); },
   });
 }
 
@@ -1283,16 +1271,25 @@ app.patch('/api/queue/:id/schedule', async (req, res) => {
   } catch (e) { failRoute(req, res, e, 500); }
 });
 
+// The door an owner actually uses: the caption box on a queue row saves here on blur. It used to
+// write `caption` and nothing else, which left a person's own sentence sitting on a row with
+// caption_source='', caption_grounded=false and the caption_reason of some earlier failed attempt -
+// so the invariant "a caption says only what the model saw or the owner typed" could not be checked
+// on the more travelled of the two owner doors. It now runs the same five-column statement as
+// /caption-owner, through the same writer, with the same page scoping it has always had.
 app.patch('/api/queue/:id/caption', async (req, res) => {
   const pageId = String(req.body?.pageId || '');
   const caption = String(req.body?.caption || '').slice(0, 2200);
   try {
-    const { rowCount } = await pool.query(
-      `update queue set caption = $3 where id = $1 and user_id = $2 and page_id = $4 and status in ('queued','failed')`,
-      [req.params.id, LOCAL_USER, caption, pageId]
-    );
-    if (!rowCount) return res.status(404).json({ error: 'Video not found on this page' });
-    res.json({ ok: true });
+    const row = await getRowForPage(req.params.id, pageId);
+    if (!row || !['queued', 'failed'].includes(row.status)) return res.status(404).json({ error: 'Video not found on this page' });
+    const o = await writeCaptionOutcome(pool, row, ownerCaptionResult(caption), { userId: LOCAL_USER, pageId, warn: captionWarn });
+    // A statement that could not run is an outage, not a missing row, and the two answers differ.
+    if (o.writeError) return res.status(500).json({ error: 'Could not save the caption on this reel.' });
+    // The row can still have gone between the read and the write; saying so beats showing a
+    // saved- confirmation for a caption that landed nowhere.
+    if (!o.rowCount) return res.status(404).json({ error: 'Video not found on this page' });
+    res.json({ ok: true, caption: o.caption, caption_source: o.source, caption_grounded: o.grounded, caption_reason: o.reason });
   } catch (e) { failRoute(req, res, e, 500); }
 });
 
@@ -1311,7 +1308,12 @@ app.post('/api/queue/:id/ai-caption', async (req, res) => {
       detail: String(r.detail || ''),
       caption: r.caption || '',
       seen: r.seen || '',
+      // Scrubbed and capped where it is set, in captionCompose.cjs - the route is not the guard, so
+      // a caller that pastes this into a toast cannot be handed a key a settings box swallowed.
       modelNote: String(r.modelNote || ''),
+      // `saved` is the difference between "the gate accepted this caption" and "the row carries it":
+      // a reel that left the queue mid-compose is answered truthfully rather than optimistically.
+      saved: r.ok === true && r.rowCount > 0 && !r.writeError,
     });
   } catch (e) {
     res.status(400).json({ error: e.message });
@@ -1327,15 +1329,14 @@ app.post('/api/queue/:id/caption-owner', async (req, res) => {
   if (!row) return res.status(404).json({ error: 'Video not found on this page' });
   const text = String(req.body?.text || '').trim().slice(0, 2200);
   if (!text) return res.status(400).json({ error: 'Type one line about the clip first.' });
-  const { rowCount } = await pool.query(
-    `update queue set caption = $2, caption_source = 'owner', caption_grounded = true, caption_reason = ''
-      where id = $1 and user_id = $3 and page_id = $4 and status in ('queued','failed')`,
-    [row.id, text, LOCAL_USER, pageId]
-  );
+  // The same writer the caption box uses, so "the owner typed this" is one fact with one shape and
+  // not two statements that can drift apart on the next edit.
+  const o = await writeCaptionOutcome(pool, row, ownerCaptionResult(text), { userId: LOCAL_USER, pageId, warn: captionWarn });
+  if (o.writeError) return res.status(500).json({ error: 'Could not save the caption on this reel.' });
   // A row that moved out of the queue between the read and the write is not captioned, and the
   // owner is told rather than shown a saved- confirmation for a caption that went nowhere.
-  if (!rowCount) return res.status(404).json({ error: 'Video not found on this page' });
-  res.json({ ok: true, caption: text });
+  if (!o.rowCount) return res.status(404).json({ error: 'Video not found on this page' });
+  res.json({ ok: true, caption: o.caption });
 });
 
 // Every caption this page is missing, in order, under one run budget.

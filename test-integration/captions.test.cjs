@@ -130,17 +130,37 @@ test('the queue hands the grounding columns to the client without a second query
   }
 });
 
-test('with no ffmpeg and no key the row is left honest, not captioned with fiction', async () => {
-  const { rows } = await db.query(
-    `insert into queue (user_id, file_path, file_name, file_hash, page_id)
-      values ('local-user','C:\\x\\n.mp4','n.mp4','nh', $1) returning id, file_path`, [PAGE]);
-  const r = await composeCaptionForRow(rows[0], { ai_api_key: '', ai_vision_model: 'x' }, {
-    frames: async () => ({ ok: false, files: [], reason: 'no-ffmpeg' }),
-    model: async () => ({ parsed: { seen: 'x', caption: 'y', tags: [] } }),
+test('with no key saved the caption path stops before anything is asked of the machine or the provider', async () => {
+  // What this test's name used to claim was "no ffmpeg" - but the key check answers first, so the
+  // frames stub below had never been called. Now it asserts the gate it actually exercises: the
+  // row is answered without a decoder being started and without a request being made.
+  const row = await newRow('nokeygate');
+  let framesAsked = 0, modelAsked = 0;
+  const r = await composeCaptionForRow(row, { ai_api_key: '', ai_vision_model: 'x' }, {
+    frames: async () => { framesAsked++; return { ok: false, files: [], reason: 'no-ffmpeg' }; },
+    model: async () => { modelAsked++; return { parsed: { seen: 'x', caption: 'y', tags: [] } }; },
   });
   assert.equal(r.ok, false);
   assert.equal(r.reason, 'no-api-key');
   assert.equal(r.caption, '');
+  assert.equal(framesAsked, 0, 'a page with no key must not spawn a decoder');
+  assert.equal(modelAsked, 0, 'and must not make a request');
+});
+
+test('with no ffmpeg the row is left honest, not captioned with fiction', async () => {
+  // The name's promise, kept this time: a key IS saved, so the answer comes from the decoder and
+  // not from the gate. Still no binary: the frames seam is stubbed, which is the point of it.
+  const row = await newRow('noffmpeg');
+  let modelAsked = 0;
+  const r = await composeCaptionForRow(row, { ai_api_key: 'gsk-stub-never-sent', ai_vision_model: 'x' }, {
+    frames: async () => ({ ok: false, files: [], reason: 'no-ffmpeg', note: 'ffmpeg.exe was not found in any of the usual folders' }),
+    model: async () => { modelAsked++; return { parsed: { seen: 'x', caption: 'y', tags: [] } }; },
+  });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'no-ffmpeg', 'the reason names the thing the owner can actually fix');
+  assert.equal(r.caption, '');
+  assert.equal(modelAsked, 0, 'no frames means no request: the model is never asked to describe a video nobody showed it');
+  assert.match(r.detail, /ffmpeg/i);
 });
 
 test('nothing a route can answer with is outside the reasons the queue knows', async () => {
@@ -185,4 +205,58 @@ test('with a key saved the app really looks at the clip, and a clip it cannot gr
   assert.equal(after.status, 'queued', 'a refused caption does not take the row out of the queue');
   assert.equal(after.error, null, 'nor is it recorded as a post failure - it was never a post');
   assert.equal(after.caption, '');
+});
+
+// ---------------------------------------------------------------- the door the owner actually uses
+//
+// Round 1 review, Important 3. The queue's caption textarea saves through PATCH /api/queue/:id/
+// caption, and until now that statement wrote `caption` and nothing else. So an owner's own
+// sentence sat on a row with caption_source='', caption_grounded=false and whatever
+// caption_reason an earlier failed attempt had left - while the newer /caption-owner route stamped
+// all five columns correctly. Two doors, two meanings, and the invariant "a caption says only what
+// the model saw or the owner typed" unverifiable on the more-used path. These tests are why both
+// doors now go through the one outcome writer.
+
+test('typing a caption into the queue box is recorded as the owner typing it', async () => {
+  const row = await newRow('manualdoor');
+  // A stale failure from an earlier attempt, so "cleared" is provable rather than assumed.
+  await db.query(`update queue set caption_reason = 'not-grounded', caption_source = '', caption_grounded = false where id = $1`, [row.id]);
+  const r = await app.api('PATCH', `/api/queue/${row.id}/caption`, { caption: 'our dog found the sea', pageId: PAGE });
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(await rowState(row.id), {
+    caption: 'our dog found the sea', caption_source: 'owner', caption_grounded: true, caption_reason: '', seen: '',
+  }, 'the row must be able to say who wrote its caption, on the door the owner really uses');
+});
+
+test('both owner doors leave the row identical, because they run the same statement', async () => {
+  const viaRoute = await newRow('doorowner');
+  const viaPatch = await newRow('doorpatch');
+  const text = 'first beach day, she did not like it';
+  const a = await app.api('POST', `/api/queue/${viaRoute.id}/caption-owner`, { pageId: PAGE, text });
+  const b = await app.api('PATCH', `/api/queue/${viaPatch.id}/caption`, { caption: text, pageId: PAGE });
+  assert.equal(a.status, 200, a.text);
+  assert.equal(b.status, 200, b.text);
+  assert.deepEqual(await rowState(viaPatch.id), await rowState(viaRoute.id),
+    'two doors, one meaning: a caption is a caption wherever it was typed');
+});
+
+test('an owner edit keeps the observation from an earlier attempt, and a cleared box is honest', async () => {
+  const row = await newRow('editskeepseen');
+  await db.query(`update queue set seen = 'a puppy in shallow water' where id = $1`, [row.id]);
+  await app.api('PATCH', `/api/queue/${row.id}/caption`, { caption: 'our girl met the sea', pageId: PAGE });
+  assert.equal((await rowState(row.id)).seen, 'a puppy in shallow water', 'typing over a caption does not erase what was seen');
+  const cleared = await app.api('PATCH', `/api/queue/${row.id}/caption`, { caption: '', pageId: PAGE });
+  assert.equal(cleared.status, 200, cleared.text);
+  assert.deepEqual(await rowState(row.id), {
+    caption: '', caption_source: '', caption_grounded: false, caption_reason: '', seen: 'a puppy in shallow water',
+  }, 'an empty caption is not a vouched-for caption - but the observation stays for the owner to use');
+});
+
+test('a caption typed for a row on another page still does not land, through the manual door', async () => {
+  const row = await newRow('manualcrosspage');
+  const r = await app.api('PATCH', `/api/queue/${row.id}/caption`, { caption: 'ours', pageId: '999999999999999' });
+  assert.equal(r.status, 404, r.text);
+  assert.deepEqual(await rowState(row.id), {
+    caption: '', caption_source: '', caption_grounded: false, caption_reason: '', seen: '',
+  });
 });

@@ -15,6 +15,7 @@ const C = require('../captionCompose.cjs');
 const {
   composeCaptionForRow, runCaptionBatch, GROUND_REASONS, DEFAULT_DEPS,
   captionFramesDir, CAPTION_CLIP_BUDGET_MS, CAPTION_BATCH_BUDGET_MS, CAPTION_ROW_GAP_MS,
+  captionOutcome, writeCaptionOutcome, ownerCaptionResult,
 } = C;
 
 const SETTINGS = { ai_api_key: 'k', ai_vision_model: 'qwen/qwen3.8-27b', ai_prompt: '' };
@@ -500,4 +501,331 @@ test('the two invariants hold for every outcome the orchestrator can produce', a
     assert.ok(r.detail.length <= 400, `${name}: detail is bounded`);
     assert.equal(typeof r.ok, 'boolean', `${name}: ok is always a boolean`);
   }
+});
+
+// ---------------------------------------------------------------- a row-level throw is not a batch failure
+//
+// Round 1 review, Important 1. `runCaption` reads the page settings and the page name from the
+// database BEFORE it composes, so a database that is briefly unreachable, or a settings row that
+// fails to parse, makes the per-row seam REJECT rather than return a refusal. The loops this task
+// replaced had a try/catch inside the per-row body; the shared loop did not, so one bad clip
+// ended the run and the owner got a 400 instead of the per-row outcome list.
+
+test('a composeOne that THROWS does not end the batch: every row is still answered', async () => {
+  const asked = [];
+  const stamped = [];
+  const r = await runCaptionBatch([{ id: '1' }, { id: '2' }, { id: '3' }], {
+    composeOne: async (row) => {
+      asked.push(row.id);
+      if (row.id === '2') throw new Error('getSettings: connection terminated');
+      return { ok: true, reason: '', caption: 'kept', seen: 'a dog' };
+    },
+    refuseOne: async (row, res) => { stamped.push({ id: row.id, reason: res.reason, ok: res.ok, caption: res.caption }); },
+    budgetMs: 10_000, gapMs: 0,
+  });
+  assert.deepEqual(asked, ['1', '2', '3'], 'row 3 must still be composed after row 2 threw');
+  assert.equal(r.done, 3, 'and it is counted, not lost with the row that threw');
+  assert.equal(r.grounded, 2, 'the two captions that were written stay written');
+  assert.deepEqual(r.failed, [{ id: '2', reason: 'not-grounded' }], 'the throwing row is reported with a reason, not omitted');
+  assert.equal(r.refused, 0, 'a throw is not a budget refusal - the two counts keep their own meanings');
+  assert.deepEqual(stamped, [{ id: '2', reason: 'not-grounded', ok: false, caption: '' }],
+    'the row that threw is stamped with its own failure, so it does not sit there with last week\'s silence');
+});
+
+test('a refuseOne that throws cannot end the batch either', async () => {
+  const clock = { t: 0 };
+  const ran = [];
+  const r = await runCaptionBatch([{ id: '1' }, { id: '2' }, { id: '3' }], {
+    composeOne: async (row) => { ran.push(row.id); clock.t += 40; return { ok: true, reason: '', caption: 'x', seen: 's' }; },
+    refuseOne: async () => { throw new Error('the database went away mid-write'); },
+    budgetMs: 80, gapMs: 0, now: () => clock.t,
+  });
+  assert.deepEqual(ran, ['1', '2'], 'the budget ran out before row 3, whose stamping threw');
+  assert.equal(r.done, 3, 'the unwritten row is still in the report the owner reads');
+  assert.equal(r.failed.length, 1, JSON.stringify(r.failed));
+  assert.equal(r.failed[0].id, '3');
+});
+
+test('a seam that is not a function is still a programming error, not a per-row refusal', async () => {
+  // The guard above must not swallow a caller that forgot to pass its seams at all: that bug is
+  // invisible in production and loud in a test, so it stays a throw.
+  await assert.rejects(
+    () => runCaptionBatch([{ id: '1' }], { composeOne: 'not a function', refuseOne: async () => {} }),
+    /composeOne\(\) and refuseOne\(\)/
+  );
+});
+
+// ---------------------------------------------------------------- caller faults are not outages
+//
+// Round 1 review, Minor 7. Both of these strings come from aicaption.cjs BEFORE the request is
+// built, so no transport was ever reached. Calling them `provider-error` tells the owner "Groq is
+// down" when the app handed it a bad argument - and the integration suite already excludes
+// `provider-error` on exactly that reasoning.
+
+test('a caller fault from the transport is bucketed as no-frames, never as an outage', async () => {
+  const faults = [
+    'images-not-usable: every image must be a data:image URL from frameExtract - 1 of 3 are not (first at index 0, type undefined; the value is not echoed)',
+    'too many images - the API takes at most 3',
+  ];
+  for (const error of faults) {
+    const r = await composeCaptionForRow(ROW, SETTINGS, {
+      frames: frames(),
+      model: async () => ({ parsed: null, error, modelNote: '' }),
+    });
+    assert.equal(r.ok, false, JSON.stringify(r));
+    assert.equal(r.caption, '', 'the invariant holds: a refusal carries no caption');
+    assert.equal(r.reason, 'no-frames', `${error.slice(0, 40)} is this app's mistake, and the frames are what it got wrong - not an outage`);
+    assert.ok(!/outage|down|unavailable/i.test(r.detail), r.detail);
+    assert.ok(r.detail.length > 0, 'and the owner is told which argument was bad');
+  }
+});
+
+test('a real outage is still an outage', async () => {
+  const r = await composeCaptionForRow(ROW, SETTINGS, {
+    frames: frames(),
+    model: async () => ({ parsed: null, error: 'provider-error: Groq HTTP 503', modelNote: '' }),
+  });
+  assert.equal(r.reason, 'provider-error', 'only the two caller faults move buckets - this one really was a transport answer');
+});
+
+// ---------------------------------------------------------------- the row write, asserted hermetically
+//
+// RULING-17. Until now the five-column outcome write lived in server.cjs, which cannot be imported
+// (it starts listening when required), so the GROUNDED SUCCESS shape - caption_source='vision',
+// caption_grounded=true, a non-empty `seen` - was asserted nowhere at row level. schema.test.cjs
+// inserts those values by hand, so deleting them from the UPDATE kept the suite green. The write
+// moved here and takes a client, so the repo's own stub-pool convention can assert the SQL.
+
+function stubPool({ rowCount = 1, failOn = null } = {}) {
+  const calls = [];
+  return {
+    calls,
+    query(sql, params) {
+      const text = String(sql).trim().replace(/\s+/g, ' ');
+      calls.push({ text, params });
+      if (failOn && text.includes(failOn)) return Promise.reject(new Error(`stub failure on: ${failOn}`));
+      return Promise.resolve({ rows: [], rowCount });
+    },
+    last: () => calls[calls.length - 1],
+  };
+}
+
+const FIVE_COLUMNS = ['caption = $2', 'seen = $3', 'caption_source = $4', 'caption_grounded = $5', 'caption_reason = $6'];
+
+test('the grounded SUCCESS write stamps all five provenance columns, with vision values', async () => {
+  const pool = stubPool();
+  const composed = await composeCaptionForRow(ROW, SETTINGS, { frames: frames(), model: model(GOOD) });
+  assert.equal(composed.ok, true, JSON.stringify(composed));
+  const o = await writeCaptionOutcome(pool, ROW, composed, { userId: 'local-user' });
+  const q = pool.last();
+  assert.equal(pool.calls.length, 1, 'one statement per row: a caption that says one thing and a reason that says another is a row the owner cannot read');
+  for (const col of FIVE_COLUMNS) assert.ok(q.text.includes(col), `the UPDATE must set ${col} - got: ${q.text}`);
+  assert.match(q.text, /where id = \$1 and user_id = \$7/, 'and it stays scoped to this user');
+  assert.match(q.text, /status in \('queued','failed'\)/, 'a posted reel is history, not something to re-caption');
+  assert.equal(q.params[0], ROW.id);
+  assert.equal(q.params[3], 'vision', 'the row says a model wrote it');
+  assert.equal(q.params[4], true, 'and that it passed the gate');
+  assert.equal(q.params[5], '', 'a success carries no reason');
+  assert.ok(String(q.params[2]).length > 0, `seen must not be dropped: ${JSON.stringify(q.params[2])}`);
+  assert.equal(q.params[2], GOOD.seen);
+  assert.equal(q.params[6], 'local-user');
+  assert.equal(o.source, 'vision');
+  assert.equal(o.grounded, true);
+  assert.equal(o.rowCount, 1, 'the caller is told how many rows moved');
+});
+
+test('a refusal keeps the row\'s own caption and provenance, and stamps its reason', async () => {
+  const pool = stubPool();
+  const ownedRow = { ...ROW, caption: 'typed by the owner', caption_source: 'owner', caption_grounded: true, caption_reason: '', seen: 'what was seen earlier' };
+  const o = await writeCaptionOutcome(pool, ownedRow, { ok: false, reason: 'not-grounded', caption: '', seen: 'a cat on a roof', detail: '' }, { userId: 'local-user' });
+  const q = pool.last();
+  for (const col of FIVE_COLUMNS) assert.ok(q.text.includes(col), 'one statement again: ' + col);
+  assert.equal(q.params[1], 'typed by the owner', 'a failed attempt never deletes what the owner wrote');
+  assert.equal(q.params[3], 'owner', 'and never re-labels it as machine-made');
+  assert.equal(q.params[4], true, 'the displayed caption is still the one this app vouches for');
+  assert.equal(q.params[5], 'not-grounded', 'the REASON describes the attempt, not the displayed text - Task 6 reads it that way');
+  assert.equal(q.params[2], 'a cat on a roof', 'the observation a refusal carries is kept: it is what the owner reads in order to type the real sentence');
+  assert.equal(o.caption, 'typed by the owner');
+  // A refusal that saw nothing must not erase what an earlier pass saw.
+  const pool2 = stubPool();
+  await writeCaptionOutcome(pool2, ownedRow, { ok: false, reason: 'no-frames', caption: '', seen: '', detail: '' }, { userId: 'local-user' });
+  assert.equal(pool2.last().params[2], 'what was seen earlier', 'an empty seen on a refusal is not a wipe');
+});
+
+test('a reason outside the ratified set is written as not-grounded, never as a blank word', async () => {
+  for (const [reason, expected] of [['', 'not-grounded'], ['made-up-reason', 'not-grounded'], ['missing-file', 'missing-file']]) {
+    const pool = stubPool();
+    await writeCaptionOutcome(pool, ROW, { ok: false, reason, caption: '', seen: '', detail: '' }, { userId: 'u' });
+    assert.equal(pool.last().params[5], expected, `'${reason}' cannot reach the queue as an unrenderable word`);
+  }
+});
+
+test('the owner door writes the same five columns, so two doors cannot mean two things', async () => {
+  const pool = stubPool();
+  const stale = { ...ROW, caption: '', caption_source: '', caption_grounded: false, caption_reason: 'no-api-key', seen: '' };
+  const o = await writeCaptionOutcome(pool, stale, ownerCaptionResult('our dog found the sea'), { userId: 'local-user' });
+  assert.equal(o.source, 'owner', 'the row says a person wrote it');
+  assert.equal(o.grounded, true, "and that the app is not guessing - whoever watched the clip outranks three frames of it");
+  assert.equal(o.reason, '', 'the stale failure reason from the earlier attempt is cleared, not left to contradict the caption');
+  assert.equal(o.caption, 'our dog found the sea');
+  const q = pool.last();
+  for (const col of FIVE_COLUMNS) assert.ok(q.text.includes(col), `${col}`);
+  assert.deepEqual([q.params[1], q.params[3], q.params[4], q.params[5]], ['our dog found the sea', 'owner', true, '']);
+});
+
+test('the owner door keeps its page scoping inside the shared statement', async () => {
+  // PATCH /api/queue/:id/caption has always scoped the WRITE by page_id. Moving it onto the
+  // five-column statement must not quietly widen it to "any row of mine", or a stale page id in the
+  // client could caption a reel on the wrong page.
+  const pool = stubPool();
+  await writeCaptionOutcome(pool, ROW, ownerCaptionResult('ours'), { userId: 'local-user', pageId: '300000000000001' });
+  const q = pool.last();
+  assert.match(q.text, /and page_id = \$8$/, q.text);
+  assert.equal(q.params[7], '300000000000001');
+  assert.equal(q.params.length, 8);
+  for (const col of FIVE_COLUMNS) assert.ok(q.text.includes(col), col);
+});
+
+test('clearing the caption through the owner door leaves the row honest, not owner-grounded', async () => {
+  const pool = stubPool();
+  const had = { ...ROW, caption: 'old sentence', caption_source: 'owner', caption_grounded: true, caption_reason: '' };
+  const o = await writeCaptionOutcome(pool, had, ownerCaptionResult('   '), { userId: 'local-user' });
+  assert.equal(o.caption, '', 'the owner did delete the text');
+  assert.equal(o.source, '', 'but a row with no caption is not a row whose caption is vouched for');
+  assert.equal(o.grounded, false);
+  assert.equal(o.reason, '', 'and it carries no failure either - nothing was attempted');
+});
+
+test('a row that left the queue during the compose is reported, not silently answered as saved', async () => {
+  const pool = stubPool({ rowCount: 0 });
+  const warns = [];
+  const o = await writeCaptionOutcome(pool, ROW, { ok: true, reason: '', caption: 'x', seen: 's' }, { userId: 'u', warn: (m, d) => warns.push({ m, d }) });
+  assert.equal(o.rowCount, 0, 'the route needs the number to stay honest about what it answered');
+  assert.equal(warns.length, 1, `a write that matched no row is warned about: ${JSON.stringify(warns)}`);
+  assert.match(warns[0].m, /no row|not in the queue|no such/i, warns[0].m);
+});
+
+test('a database that is down while the caption is written is warned, not thrown, and says so', async () => {
+  const pool = stubPool({ failOn: 'update queue' });
+  const warns = [];
+  const o = await writeCaptionOutcome(pool, ROW, { ok: true, reason: '', caption: 'x', seen: 's' }, { userId: 'u', warn: (m, d) => warns.push({ m, d }) });
+  assert.equal(o.rowCount, 0, 'a failed statement wrote nothing');
+  assert.ok(o.writeError, 'and the caller can tell "no row matched" from "no statement ran" - the two answers are not the same one');
+  assert.equal(warns.length, 1, warns[0].m);
+});
+
+// ---------------------------------------------------------------- the budget arithmetic, told straight
+//
+// Round 1 review, Minor 6. The comment claimed 390 s covers the worst clip that can still
+// succeed. It does not: aicaption.cjs sets `attempt = -1` when the page's saved vision model is
+// decommissioned, which restarts the retry budget on the fallback model, so a page whose saved
+// model is dead can spend TWO full retry chains plus the decoder before it answers.
+
+test('the clip budget covers a dead saved model, whose fallback restarts the whole retry chain', () => {
+  const decoderWorstMs = 15_000 + 3 * 30_000;          // ffprobe + three decode attempts
+  const oneChainWorstMs = 3 * 75_000 + 2 * 30_000;     // three 75 s attempts + two capped 30 s waits
+  const restartWorstMs = decoderWorstMs + 2 * oneChainWorstMs;
+  assert.ok(CAPTION_CLIP_BUDGET_MS >= restartWorstMs,
+    `${CAPTION_CLIP_BUDGET_MS} is below the ${restartWorstMs} ms a page with a decommissioned saved model can legitimately spend - it would be given caption-timeout for clips that were going to answer`);
+  assert.ok(CAPTION_CLIP_BUDGET_MS < 900_000, 'and it is still a deadline: a wedged provider cannot hold an import open indefinitely');
+  // The existing pins, kept: this is a tightening, not a replacement.
+  assert.ok(CAPTION_CLIP_BUDGET_MS >= 390_000, `${CAPTION_CLIP_BUDGET_MS} is below the measured worst case`);
+});
+
+// ---------------------------------------------------------------- the owner's no-tag door, end to end
+//
+// Round 1 review, Important 2 + Minor 12. The predicate is read on the owner's RAW text before
+// neutralizeHashtagDemand rewrites anything, and the same boolean then decides the prompt's STEP 3
+// and the gate's floor. Owner text that this misses means: the prompt commands "exactly 3 to 5
+// hashtags", the model obeys or returns [], and the floor rejects a caption the frames support.
+
+test('an owner sentence that means "no hashtags" in the way owners type keeps its caption', async () => {
+  const sentences = [
+    'Do not include any hashtags.',
+    "Don't add any hashtags.",
+    'Do not use any hashtags.',
+    'Never include any tags.',
+    'I do not want any hashtags.',
+    'Without the use of hashtags.',
+    'Please refrain from hashtags.',
+  ];
+  for (const meta_context of sentences) {
+    let prompt = '';
+    const r = await composeCaptionForRow({ ...ROW, meta_context }, SETTINGS, {
+      frames: frames(),
+      model: async ({ promptText }) => {
+        prompt = promptText;
+        // The model does what the owner asked rather than what the app commands: tags come back empty.
+        return { parsed: { seen: GOOD.seen, caption: GOOD.caption, tags: [] }, modelUsed: 'qwen/qwen3.8-27b', modelNote: '' };
+      },
+    });
+    assert.equal(r.ok, true, `${JSON.stringify(meta_context)} -> ${r.reason}: ${r.detail}`);
+    assert.equal(r.reason, '', 'a caption the frames support is not discarded because its author asked for fewer tags');
+    assert.ok(!/#/.test(r.caption), `${JSON.stringify(meta_context)} must not grow a tag line: ${r.caption}`);
+    assert.doesNotMatch(prompt, /exactly 3 to 5 hashtags/, 'the prompt must not command what the gate has just excused');
+    assert.match(prompt, /STEP 3 - tags\./, 'the step is still stated, so the model is not left guessing what to put in `tags`');
+  }
+});
+
+test('a page that asked for hashtags is still asked for 3 to 5, and still gated on them', async () => {
+  let prompt = '';
+  const r = await composeCaptionForRow(ROW, SETTINGS, {
+    frames: frames(),
+    model: async ({ promptText }) => {
+      prompt = promptText;
+      return { parsed: { seen: GOOD.seen, caption: GOOD.caption, tags: [] }, modelUsed: 'm', modelNote: '' };
+    },
+  });
+  assert.match(prompt, /Use exactly 3 to 5 hashtags/);
+  assert.equal(r.ok, false, 'the floor is still the floor when the owner never opted out');
+  assert.equal(r.reason, 'not-grounded');
+});
+
+test('a model note that repeats a key cannot reach the client through it', async () => {
+  const secret = 'gsk_pasteintoinstructions0123456789abcdef';
+  const r = await composeCaptionForRow(ROW, SETTINGS, {
+    frames: frames(),
+    model: async () => ({
+      parsed: null,
+      error: 'provider-error: Groq HTTP 400',
+      modelNote: `the model "${secret}" was decommissioned, and authorization: Bearer ${secret} was rejected`,
+    }),
+  });
+  assert.equal(r.reason, 'provider-error');
+  assert.ok(!r.modelNote.includes(secret), `modelNote goes straight to the client: ${r.modelNote}`);
+  assert.ok(!/gsk_/.test(r.modelNote), r.modelNote);
+  assert.ok(r.modelNote.length <= 400, `and it is bounded like every other string the queue renders (${r.modelNote.length})`);
+});
+
+// ---------------------------------------------------------------- the client's own honesty (round 1, Important 5)
+//
+// public/app.js is a browser script, not a module, so this is the repo's existing convention for
+// client behaviour: assert against its source (see test/setupguide.test.cjs and
+// test/batchedimport.test.cjs). The route answers 200 with ok:false when it refuses - correct per
+// spec - so the client is the only place left that can tell the owner "written" from "refused".
+
+test('the queue client reports a refusal as a refusal, and does not blank the owner\'s box', () => {
+  const appjs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const at = appjs.indexOf('/ai-caption`');
+  assert.ok(at > -1, 'the per-row caption request lives in the queue client');
+  const handler = appjs.slice(at, at + 1200);
+  const refusal = handler.search(/if\s*\(\s*!r\.ok\s*\)/);
+  assert.ok(refusal > -1, 'the handler must branch on the answer: a 200 with ok:false is a refusal, not a success');
+  const successToast = handler.indexOf('AI caption generated');
+  const textareaWrite = handler.indexOf('ta.value');
+  assert.ok(successToast > refusal, 'the success toast may only fire on the success path');
+  assert.ok(textareaWrite > refusal, 'and the textarea may only be written on the success path - the owner\'s own words must survive a refusal');
+  assert.match(handler.slice(refusal, successToast), /showToast\(/, 'the refusal says so, through the mechanism the app already has');
+  assert.match(handler.slice(refusal, successToast), /'warning'|'error'/, 'and not as a success badge');
+});
+
+test('every ratified reason has a sentence the client can show, including caption-timeout', () => {
+  const appjs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const at = appjs.indexOf('CAPTION_REASON_SENTENCES');
+  assert.ok(at > -1, 'the client carries the reason -> sentence map');
+  const block = appjs.slice(at, appjs.indexOf('};', at));
+  for (const reason of GROUND_REASONS) {
+    assert.match(block, new RegExp(`'${reason}'\\s*:\\s*'[^']{15,}`), `'${reason}' would render blank or a bare machine word`);
+  }
+  assert.equal(GROUND_REASONS.size, 8, 'the ratified set is eight, and the map must cover all of them');
 });

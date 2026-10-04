@@ -33,6 +33,29 @@ function debounce(fn, ms) {
   return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
 }
 
+// What the queue says when a caption was refused. The route answers 200 with `ok:false` and a
+// reason - a missing caption is information, not an outage, and a 5xx would read as "the import
+// broke" - so this map is the only thing left that can tell an owner "written" from "refused".
+// Every reason in the ratified set has a sentence, including `caption-timeout`: a row the app can
+// explain is never rendered as a word with no explanation. Task 6 owns the fuller treatment (the
+// row's own caption_reason inline in the queue, plus the saved/vouched-for distinction) and should
+// take this map with it. `detail` arrives already scrubbed and capped by the server.
+const CAPTION_REASON_SENTENCES = {
+  'no-ffmpeg': 'No ffmpeg on this machine, so the clip was never looked at - install it and try again',
+  'missing-file': 'The video file is not where the queue thinks it is - check the folder it came from',
+  'unreadable-video': 'The video file could not be read - it may be corrupt, or still being copied',
+  'no-frames': 'No frame could be decoded from this clip, so there was nothing to describe',
+  'no-api-key': 'No Groq API key is saved - add one in Settings and ask again',
+  'provider-error': 'The AI provider refused or never answered this request - try again shortly',
+  'not-grounded': 'What it saw did not support that caption, so it was not written - type your own line',
+  'caption-timeout': 'This clip used up the caption time for this run - ask for it on its own',
+};
+function captionRefusalMessage(r) {
+  const why = CAPTION_REASON_SENTENCES[r && r.reason] || 'No caption was written for this clip';
+  const detail = String((r && r.detail) || '').slice(0, 200);
+  return detail ? `${why}. ${detail}` : `${why}.`;
+}
+
 function setLoading(btn, loading) { if (btn) { btn.classList.toggle('loading', loading); btn.disabled = loading; } }
 
 // ---------- Modal focus management (accessibility) ----------
@@ -1517,8 +1540,17 @@ function bindQueueEvents() {
       aiBtn.disabled = true; aiBtn.textContent = '⏳...';
       try {
         const r = await api(`/api/queue/${id}/ai-caption`, { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
-        const ta = row.querySelector('[data-field=caption]'); if (ta) ta.value = r.caption;
-        showToast('AI caption generated', 'success');
+        // A refusal arrives as HTTP 200 with ok:false, and that is correct: the reel still posts.
+        // It also means this branch is the last place that can be honest about the difference -
+        // reporting a refusal under a success tick was a lie, and the only other thing it did was
+        // blank the caption box with an empty string, deleting whatever the owner had typed there.
+        // On a refusal the box keeps its text and the toast says why.
+        if (!r.ok) {
+          showToast(captionRefusalMessage(r), 'warning');
+        } else {
+          const ta = row.querySelector('[data-field=caption]'); if (ta) ta.value = r.caption;
+          showToast('AI caption generated', 'success');
+        }
       } catch (e) { showToast(e.message, 'error'); }
       aiBtn.disabled = false; aiBtn.textContent = '🤖 AI';
       refreshQueue();

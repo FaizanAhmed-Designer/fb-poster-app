@@ -582,3 +582,96 @@ test('a non-string, a null and an object never read as a demand for none', () =>
   }
 });
 
+
+// ---------------------------------------------------------------- RULING-15, second pass
+//
+// The shipped matcher required the filler chain BEFORE an optional verb, so every phrasing that
+// puts `any` after the verb - which is where English puts it - missed. Round 1 review, Important 2:
+// the misses are not harmless. An owner who saves "Do not include any hashtags." keeps
+// tagsRequired=true, so the prompt still commands "exactly 3 to 5 hashtags" while the owner's own
+// sentence is appended as authoritative; the model returns tags: [], the floor of 3 rejects it,
+// and the reel goes out with no caption at all. That is the direction of the mistake the comment
+// below used to state backwards.
+
+test('an owner asking for no tags is recognised in every phrasing the review probed', () => {
+  for (const text of [
+    'Do not include any hashtags.',
+    'do not include any hashtags',
+    "don't add any hashtags",
+    'do not use any hashtags',
+    'never include any tags',
+    'i do not want any hashtags',
+    'without the use of hashtags',
+    'please refrain from hashtags',
+    // the shapes that already worked, kept so this is an addition and not a rewrite
+    'no hashtags',
+    'without any tags',
+    'skip the tags',
+    '0 hashtags',
+    'do not use hashtags',
+    "don't add hashtags",
+    'never add hashtags',
+    'no hashtags at all',
+    'hashtags: none',
+    'zero hashtags',
+  ]) {
+    assert.equal(G.ownerAskedForNoTags(text), true, `${JSON.stringify(text)} is a demand for none`);
+  }
+});
+
+test('a limit, a qualifier and a topic word are still not a demand for none', () => {
+  for (const text of [
+    'No more than 5 hashtags.',
+    'not too many hashtags',
+    'no trending tags',
+    'tags should be relevant, not generic',
+    'no emojis',
+    'This page is about rescue dogs.',
+    'add as many hashtags as possible',
+    // a kind of tag refused is not every tag refused: the word between the cue and the noun has
+    // to be a function word, so a content word still blocks the match
+    'no branded hashtags',
+    'do not use location hashtags',
+  ]) {
+    assert.equal(G.ownerAskedForNoTags(text), false, `${JSON.stringify(text)} is not a demand for none`);
+  }
+});
+
+test('the gap between the cue and the noun is bounded and function-word-only, so it cannot wander', () => {
+  // The bound is four words: enough for "without the use of", not enough to reach across a
+  // sentence. Constructed deliberately from legal gap words only, so what is being tested is the
+  // cap and not the vocabulary.
+  assert.equal(G.ownerAskedForNoTags('do not add any hashtags'), true);
+  assert.equal(G.ownerAskedForNoTags('do not just really please add hashtags'), true);
+  assert.equal(G.ownerAskedForNoTags('do not just really please other add hashtags'), false,
+    'five gap words is no longer an owner asking for none, it is a matcher that wandered');
+  // and a content word in the gap still stops it, however short the sentence is
+  assert.equal(G.ownerAskedForNoTags('do not include branded hashtags'), false);
+});
+
+test('an over-match is a page that loses its tag line, and it is pinned here as known behaviour', () => {
+  // These three read as a demand for none and always have: the noun only has to be reachable from
+  // a cue, not to end the clause. The direction of the harm is a caption with NO hashtags on a page
+  // whose owner meant "fewer" - mild, and reversible by the owner typing the caption themselves.
+  // The opposite direction (Important 2's misses) costs the reel its whole caption, which is why
+  // this round widened the matcher rather than narrowing it. Pinned so the next change is a
+  // decision, not an accident.
+  for (const text of ['avoid hashtag spam', 'no hashtag overuse', 'this page performs better without tags']) {
+    assert.equal(G.ownerAskedForNoTags(text), true, `${JSON.stringify(text)} is an accepted over-match`);
+  }
+});
+
+// Minor 12: the instruction the model is given and the rule the caption is judged by are decided
+// from the same boolean, or the model spends its tokens on a tag line the gate then discards.
+test('the prompt asks for tags only when the gate is going to require them', () => {
+  const withTags = G.buildVisionPrompt({ pageName: 'P', frameCount: 3 });
+  const withoutTags = G.buildVisionPrompt({ pageName: 'P', frameCount: 3, tagsRequired: false });
+  assert.match(withTags, /STEP 3 - tags\. Use exactly 3 to 5 hashtags/);
+  assert.match(withoutTags, /STEP 3 - tags\./, 'the step stays stated, so the model knows what to put in `tags`');
+  assert.doesNotMatch(withoutTags, /3 to 5 hashtags/, 'and it is not commanded to produce what the owner refused');
+  assert.match(withoutTags, /no hashtags/i);
+  assert.match(withoutTags, /"tags": \[\]/, 'the shape it must return is named, so it cannot guess that an empty list is wanted');
+  // Everything else about the prompt is untouched by the owner's tag choice.
+  assert.match(withoutTags, /Describe ONLY what you can see in the frames/);
+  assert.match(withoutTags, /Reply with ONLY valid JSON/);
+});

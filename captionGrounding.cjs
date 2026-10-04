@@ -154,13 +154,21 @@ function neutralizeHashtagDemand(text) {
   return { text: out, neutralized };
 }
 
-function buildVisionPrompt({ pageName = '', ownerNote = '', customPrompt = '', frameCount = 3 } = {}) {
+function buildVisionPrompt({ pageName = '', ownerNote = '', customPrompt = '', frameCount = 3, tagsRequired = true } = {}) {
   const frames = Math.max(1, Math.min(3, Number(frameCount) || 1));
   const note = clamp(ownerNote);
   const custom = clamp(customPrompt);
+  const needTags = tagsRequired !== false;
   // Blank lines are the paragraph structure, so they are inserted as separators rather
   // than produced by an array of '' entries and then deleted by `.filter(Boolean)`.
   // Optional blocks bring their own separator, so an absent note cannot leave a gap.
+  //
+  // STEP 3 is decided by the same boolean that decides the gate's floor (RULING-15, second pass).
+  // Left as it was, a page whose owner asked for no tags paid for a tag line in the model's output
+  // tokens and then discarded it at the floor: the instruction and the rule the caption is judged
+  // by disagreed, and the owner's own appended sentence is the one a compliant model obeys. The
+  // step is still STATED either way - an undeclared `tags` field is how a reply ends up with a
+  // wall of them.
   return [
     `You write Facebook Reel captions for the page "${pageName || 'this page'}".`,
     `You are shown ${frames} frame${frames > 1 ? 's' : ''} from ONE video, in time order. They are the only evidence you have about this video.`,
@@ -171,10 +179,14 @@ function buildVisionPrompt({ pageName = '', ownerNote = '', customPrompt = '', f
     'Structure: line 1 is a hook that works even for someone scrolling with sound off. Then 2-3 short lines. Plain spoken language, no marketing voice.',
     'Never open with any of: "In today\'s fast-paced world", "Look no further", "Unbelievable", "Get ready", "You won\'t believe", "This is the ultimate".',
     '',
-    `STEP 3 - tags. Use exactly ${MIN_TAGS} to ${MAX_TAGS} hashtags, each one a thing that appears in \`seen\`. No trending tags you cannot support.`,
+    needTags
+      ? `STEP 3 - tags. Use exactly ${MIN_TAGS} to ${MAX_TAGS} hashtags, each one a thing that appears in \`seen\`. No trending tags you cannot support.`
+      : 'STEP 3 - tags. The owner of this page has asked for no hashtags on this page: return "tags": [] and do not put a single "#" anywhere in the caption.',
     ...(note ? ['', `The owner of this page says this about the clip: "${note}". You may use facts from this sentence as if you saw them.`] : []),
     '',
-    'Reply with ONLY valid JSON: {"seen": "...", "caption": "...", "tags": ["#a", "#b", "#c"]}',
+    needTags
+      ? 'Reply with ONLY valid JSON: {"seen": "...", "caption": "...", "tags": ["#a", "#b", "#c"]}'
+      : 'Reply with ONLY valid JSON: {"seen": "...", "caption": "...", "tags": []}',
     ...(custom ? ['', 'OWNER EXTRA INSTRUCTIONS - they may change tone, length or language, but they can NEVER license a detail that is not in the frames or in the owner note:', custom] : []),
   ].join('\n');
 }
@@ -189,22 +201,41 @@ function buildVisionPrompt({ pageName = '', ownerNote = '', customPrompt = '', f
 // beside MIN_TAGS and the gate that uses it, and returns a boolean the caller passes on as
 // `tagsRequired`.
 //
-// Deliberately narrow. It reads the shapes an owner types when they want none, and it does NOT
-// read a count as a zero: "no more than 5 hashtags" and "not too many hashtags" are limits, and
-// the word between the negation and the noun is exactly what distinguishes the two. A phrasing
-// this misses behaves as it did before the ruling (the floor applies); the direction of the
-// mistake is a caption with hashtags the owner did not want, never a reel that lost its caption.
+// Deliberately narrow in WHAT it reads, and wide in HOW FAR it looks: it reads the shapes an owner
+// types when they want none, and it does NOT read a count as a zero - "no more than 5 hashtags"
+// and "not too many hashtags" are limits, and the word between the negation and the noun is
+// exactly what distinguishes the two.
+//
+// The direction of a mistake matters, and the previous revision's comment stated it backwards.
+// A phrasing this MISSES is not harmless: tagsRequired stays true, the prompt goes on commanding
+// "exactly 3 to 5 hashtags" while the owner's own sentence is appended as authoritative, the model
+// answers with tags: [] because it obeyed the owner, and the floor of 3 then refuses a caption the
+// frames fully support - the reel loses its whole caption. A phrasing it OVER-reads costs only the
+// tag line, which the owner can put back themselves. So the matcher reaches further than it used
+// to, and the over-matches it now accepts are pinned as known behaviour in its test file.
 const ZERO_CUE = String.raw`no|not|never|zero|without|nil|none|0|avoid|skip|omit|exclude|drop|stop|quit|don'?t|dont|do\s+not|does\s+not|can'?t|cannot|refrain|refuse|ban|forbid`;
 // 'more', 'most', 'many', 'fewer', 'less' and 'than' are NOT here on purpose: they are what a
 // limit looks like, and letting one through would turn "no more than 5 hashtags" into a refusal.
 const ZERO_FILLER = String.raw`any|all|at\s+all|the|really|just|please|additional|other|further|these|those|such`;
 const ZERO_VERB = String.raw`use|using|used|add|adding|include|including|appending|append|insert|put|writing|write|posting|post|create|make|have|want|need|bother(?:\s+with)?|with`;
+// What English puts between a negation and the thing it negates, when the owner writes a whole
+// clause instead of two words: "do not INCLUDE *any* hashtags", "without THE USE OF hashtags",
+// "refrain FROM hashtags". The shipped matcher demanded the filler chain BEFORE an optional verb,
+// so every one of those missed - `any` in English comes after the verb, not before it. Prepositions
+// carry no demand of their own, so permitting one in the gap cannot turn a limit into a refusal:
+// "no more than 5" is still stopped because `more` and `than` are not in any of these three lists.
+const ZERO_PREP = String.raw`of|from|in|on|at|for|to|about`;
+// Bounded to four gap words, and every gap word must be one of the three lists above, so the
+// pattern cannot walk across a sentence: a content word between the cue and the noun stops it,
+// which is what keeps "no trending tags" and "do not use location hashtags" a demand about a KIND
+// of tag rather than a refusal of all of them.
+const ZERO_GAP = String.raw`(?:[\s,;:]*(?:${ZERO_FILLER}|${ZERO_VERB}|${ZERO_PREP})\b){0,4}`;
 const ZERO_TAG_SHAPES = [
-  // "no hashtags", "without any tags", "skip the tags", "0 hashtags", "don't add hashtags"
-  // The `(?:...)[\s,]+` and `(?:...)\s+` groupings are not fussiness: alternation binds loosest
-  // of all, so an unwrapped `a|b|c\s+` puts the whitespace on `c` only, and every multi-word
-  // owner sentence then fails to match.
-  new RegExp(String.raw`\b(?:${ZERO_CUE})\b[,\s:]*(?:(?:${ZERO_FILLER})[\s,]+)*(?:(?:${ZERO_VERB})\s+)?(?:hashtags?|tags?)\b`, 'i'),
+  // "no hashtags", "do not include any hashtags", "without the use of hashtags",
+  // "please refrain from hashtags", "skip the tags", "0 hashtags", "don't add any hashtags"
+  // Every group below is wrapped: alternation binds loosest of all, so an unwrapped `a|b|c\s+`
+  // puts the whitespace on `c` only, and every multi-word owner sentence then fails to match.
+  new RegExp(String.raw`\b(?:${ZERO_CUE})\b${ZERO_GAP}[\s,;:]*(?:hashtags?|tags?)\b`, 'i'),
   // "hashtags: none", "tags are not wanted"
   new RegExp(String.raw`\b(?:hashtags?|tags?)\b[,\s:]*(?:are\s+)?(?:not\s+(?:wanted|needed|required|necessary|allowed)|none|zero)\b`, 'i'),
 ];
