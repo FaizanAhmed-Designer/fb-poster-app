@@ -310,6 +310,10 @@ app.get('/api/version', (req, res) => {
     notes: updateAvailable ? (best.notes || '') : '',
     url: updateAvailable ? (best.url || '') : '',
     source: live ? (releaseCache.via === 'feed' ? 'feed' : 'github') : (bundled ? 'bundled' : 'none'),
+    // Before the first background check finishes there is no live answer at all.
+    // Saying "checked never" is worse than saying "checking now", because the user
+    // would read a stale bundled number as a real answer.
+    pending: !releaseCache.at,
     checkedAt: releaseCache.at ? new Date(releaseCache.at).toISOString() : null,
     checking: releaseCache.checking,
     error: releaseCache.error,

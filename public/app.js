@@ -1993,7 +1993,9 @@ function renderUpdateStatus(v) {
   const link = $('updateLink') || $('updateDownload');
   if (!status) return;
   const when = v.checkedAt ? new Date(v.checkedAt).toLocaleString() : 'never';
-  if (v.source === 'none' && v.error) {
+  if (v.pending) {
+    status.textContent = `Checking for a newer version now… Newest known to this build: v${v.latest}. You are on v${v.current}.`;
+  } else if (v.source === 'none' && v.error) {
     status.textContent = `Checked ${when} — could not reach the update feed (${v.error}). Your app still works; this only means we cannot tell if a newer version exists.`;
   } else if (v.source === 'bundled') {
     status.textContent = `Newest version known to this build: v${v.latest}. Checked live ${when}${v.error ? ` — live check failed (${v.error})` : ''}.`;
