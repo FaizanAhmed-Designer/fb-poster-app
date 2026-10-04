@@ -3,13 +3,18 @@
 // tries to write it.
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('fs');
 const H = require('./app.cjs');
 
 let app, db;
 test.before(async () => { app = await H.start(); db = await app.db(); });
 test.after(async () => {
   if (db) await db.end().catch(() => {});
-  if (app) { await app.stop().catch(() => {}); await H.dropScratch(); }
+  if (app) {
+    await app.stop().catch(() => {});
+    await H.dropScratch();
+    fs.rmSync(app.tmp, { recursive: true, force: true });
+  }
 });
 
 const EXPECT = [
