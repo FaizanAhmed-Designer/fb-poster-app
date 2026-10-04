@@ -47,3 +47,15 @@ test('a second instance is stopped by a database lock, before it can post', () =
   assert.match(ldb, /pg_try_advisory_lock\(\$1\)/);
   assert.match(ldb, /const client = await pool\.connect\(\);/, 'the session holding the lock must outlive the call');
 });
+
+test('retention runs daily and its destructive parts are guarded', () => {
+  assert.match(s, /async function runRetention\(\)/);
+  assert.match(s, /startRetention\(\);/, 'must actually be started');
+  assert.match(s, /setTimeout\(\(\) => \{ runRetention\(\)/, 'first pass is delayed, so a crash loop cannot spend its uptime deleting history');
+  assert.match(s, /24 \* 60 \* 60_000/, 'then daily');
+  assert.match(s, /retention\.BACKUP_NAME\.test\(n\)/, 'only the app own backup files are candidates');
+  assert.match(s, /selectBackupsToDelete\(files,/, 'deletion goes through the tested selector, not an ad-hoc loop');
+  assert.match(s, /rotateLog\(limits\.logMaxBytes\)/);
+  const logger = fs.readFileSync(path.join(ROOT, 'logger.cjs'), 'utf8');
+  assert.match(logger, /function rotateLog\(maxBytes/, 'the logger must be able to roll the file it writes');
+});
