@@ -70,7 +70,28 @@ function defaultSourceEnv() {
 }
 
 function toPg(cfg) {
-  if (!cfg.PG_PASSWORD) throw new Error('no PG_PASSWORD in the env file - refusing to guess one');
+  // A hosted URL (Neon, Supabase) arrives as one DATABASE_URL instead of the five PG_
+  // variables, and requires TLS. The URL is parsed here rather than passed whole so the
+  // password is redacted like every other secret this tool touches.
+  if (cfg.DATABASE_URL && !cfg.PG_PASSWORD) {
+    const u = new URL(String(cfg.DATABASE_URL));
+    if (!/^postgres(ql)?:$/.test(u.protocol)) throw new Error('DATABASE_URL must be a postgres:// url');
+    if (!u.password) throw new Error('DATABASE_URL has no password - refusing to guess one');
+    const sslmode = /[?&]sslmode=([^&#]*)/i.exec(u.search)?.[1] || '';
+    const host = u.hostname;
+    const verify = sslmode === 'verify-ca' || sslmode === 'verify-full';
+    const needsTls = sslmode !== 'disable';
+    return {
+      host,
+      port: Number(u.port || 5432),
+      user: decodeURIComponent(u.username || ''),
+      password: decodeURIComponent(u.password),
+      database: decodeURIComponent(u.pathname.replace(/^\//, '')) || 'fb_poster',
+      connectionTimeoutMillis: 8000,
+      ssl: needsTls ? { rejectUnauthorized: verify } : undefined,
+    };
+  }
+  if (!cfg.PG_PASSWORD) throw new Error('no PG_PASSWORD (or DATABASE_URL) in the env file - refusing to guess one');
   return {
     host: cfg.PG_HOST || '127.0.0.1',
     port: Number(cfg.PG_PORT || 5433),
@@ -181,7 +202,7 @@ async function main() {
 
   const srcCfg = { ...sourceEnv };
   const tgtCfg = targetEnv;
-  const secrets = [srcCfg.PG_PASSWORD, tgtCfg.PG_PASSWORD];
+  const secrets = [srcCfg.PG_PASSWORD, tgtCfg.PG_PASSWORD, srcCfg.DATABASE_URL, tgtCfg.DATABASE_URL];
   SECRETS = secrets;
 
   console.log(`source (your dev data): ${M.identityOf(srcCfg)}`);
