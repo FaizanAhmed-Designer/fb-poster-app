@@ -42,12 +42,24 @@ async function verifyPageForAutopilot({ account, pageId, deps, now = Date.now() 
     return fail('This token cannot publish videos — it is missing the pages_manage_posts scope. Regenerate it with pages_manage_posts enabled, then turn on auto-pilot.');
   }
 
-  const daysLeft = daysUntil(scope.expiresAt ?? null, now);
-  if (daysLeft !== null && daysLeft <= 0) {
+  // Page tokens usually carry no expiry of their own (debug_token returns 0), while
+  // the ACCOUNT row holds the user token's real expiry. Looking only at the page
+  // token tells the user "no expiry set" days before posting actually stops, so take
+  // whichever comes first and say so when neither is known.
+  const candidates = [scope.expiresAt, account.token_expires_at].filter(d => daysUntil(d, now) !== null);
+  const expiry = candidates.length
+    ? new Date(Math.min(...candidates.map(d => new Date(d).getTime())))
+    : null;
+  const daysLeft = daysUntil(expiry, now);
+  const expiryKnown = daysLeft !== null;
+  if (expiryKnown && daysLeft <= 0) {
     return fail(warningText(page.name || account.name, daysLeft));
   }
-  const warning = daysLeft !== null && daysLeft <= TOKEN_WARN_DAYS ? warningText(page.name || account.name, daysLeft) : null;
-  return { ok: true, daysLeft, pageName: page.name || '', warning };
+  const label = page.name || account.name;
+  const warning = !expiryKnown
+    ? warningText(label, null)
+    : (daysLeft <= TOKEN_WARN_DAYS ? warningText(label, daysLeft) : null);
+  return { ok: true, daysLeft, expiryKnown, pageName: page.name || '', warning };
 }
 
 module.exports = { pickPage, verifyPageForAutopilot };

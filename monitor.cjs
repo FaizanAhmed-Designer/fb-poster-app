@@ -149,14 +149,26 @@ async function checkTokenExpiry() {
 
   try {
     const { rows } = await pool.query(
-      `select id, name, token_expires_at from accounts where token_expires_at is not null`
+      `select id, name, token_expires_at, jsonb_array_length(coalesce(fb_pages,'[]'::jsonb)) as pages
+         from accounts
+        where fb_user_token is not null and fb_user_token <> ''`
     );
     let expiringSoon = 0;
     let expired = 0;
     const affected = [];
     for (const a of rows) {
       const daysLeft = daysUntil(a.token_expires_at, now);
-      if (daysLeft === null || daysLeft > TOKEN_WARN_DAYS) continue;
+      if (daysLeft === null) {
+        // No recorded expiry is not the same as a token that never expires: it
+        // usually means a connect happened before expiry capture worked. Say so once
+        // a day instead of leaving auto-pilot to discover it when posting fails.
+        if (!(a.pages > 0)) continue;
+        if (lastTokenWarning.get(a.id) === dayKey(now)) continue;
+        lastTokenWarning.set(a.id, dayKey(now));
+        notifyChannels('Easy FB Poster', warningText(a.name, null));
+        continue;
+      }
+      if (daysLeft > TOKEN_WARN_DAYS) continue;
       if (daysLeft <= 0) {
         expired++;
         affected.push({ id: a.id, name: a.name, daysLeft, status: 'expired' });

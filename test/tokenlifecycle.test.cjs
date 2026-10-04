@@ -51,3 +51,22 @@ test('the UI agrees with the server about when a token is old', () => {
   assert.match(appjs, /err\.status = res\.status/, 'api() must surface the status code');
   assert.match(appjs, /r\.tokenWarning/, 'a valid-but-aging token is reported after saving');
 });
+
+test('an account with no recorded expiry nags once a day instead of staying silent', () => {
+  const monitorSrc = fs.readFileSync(path.join(ROOT, 'monitor.cjs'), 'utf8');
+  assert.match(monitorSrc, /where fb_user_token is not null and fb_user_token <> ''/,
+    'accounts without a stored expiry must still be examined');
+  assert.doesNotMatch(monitorSrc, /from accounts where token_expires_at is not null/,
+    'filtering on token_expires_at is what made the blind spot invisible');
+  assert.match(monitorSrc, /if \(lastTokenWarning\.get\(a\.id\) === dayKey\(now\)\) continue;/, 'once per day, not once per check');
+  assert.match(monitorSrc, /warningText\(a\.name, null\)/, 'the unknown-expiry wording is the one tokenWatch owns');
+});
+
+test('the gate looks at the account expiry, not only the page token', () => {
+  const gate = fs.readFileSync(path.join(ROOT, 'tokenGate.cjs'), 'utf8');
+  assert.match(gate, /\[scope\.expiresAt, account\.token_expires_at\]/, 'earliest of the two wins');
+  assert.match(gate, /expiryKnown/, 'unknown must be distinguishable from never-expires');
+  const accountsSrc = fs.readFileSync(path.join(ROOT, 'accounts.cjs'), 'utf8');
+  assert.match(accountsSrc, /const account = await getAccount\(resolved\.accountId, userId\);/,
+    'checkPageCanPost must hand the gate the full account row, not just the page token');
+});

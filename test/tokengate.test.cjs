@@ -126,3 +126,54 @@ test('pickPage matches ids as text so numeric page ids still resolve', () => {
   assert.equal(pickPage(null, PAGE), null);
   assert.equal(pickPage({ fb_pages: null }, PAGE), null);
 });
+
+// A live check against the owner's real account exposed this: page tokens carry no
+// expiry of their own (debug_token returns 0), so the gate reported "no expiry set"
+// while the ACCOUNT row held a token_expires_at only days away. The gate must fall
+// back to it, and must pick whichever expiry comes first.
+test('falls back to the account expiry when the page token reports none', async () => {
+  const r = await verifyPageForAutopilot({
+    account: account([{ id: PAGE, name: 'P', access_token: 'PT' }], { token_expires_at: new Date(NOW + 4 * DAY) }),
+    pageId: PAGE,
+    deps: deps({ isValid: true, hasPost: true, scopes: [], expiresAt: null }),
+    now: NOW,
+  });
+  assert.equal(r.ok, true);
+  assert.equal(r.daysLeft, 4, 'the account expiry is what actually stops posting');
+  assert.match(r.warning, /expires in 4 days/);
+});
+
+test('the earliest of page and account expiry wins', async () => {
+  const r = await verifyPageForAutopilot({
+    account: account([{ id: PAGE, name: 'P', access_token: 'PT' }], { token_expires_at: new Date(NOW + 2 * DAY) }),
+    pageId: PAGE,
+    deps: deps({ isValid: true, hasPost: true, scopes: [], expiresAt: new Date(NOW + 90 * DAY) }),
+    now: NOW,
+  });
+  assert.equal(r.daysLeft, 2);
+  assert.match(r.warning, /expires in 2 days/);
+});
+
+test('an already-expired account expiry is refused even with an immortal page token', async () => {
+  const r = await verifyPageForAutopilot({
+    account: account([{ id: PAGE, name: 'P', access_token: 'PT' }], { token_expires_at: new Date(NOW - 1 * DAY) }),
+    pageId: PAGE,
+    deps: deps({ isValid: true, hasPost: true, scopes: [], expiresAt: null }),
+    now: NOW,
+  });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /expired/);
+});
+
+test('no expiry anywhere is reported as unknown, never as safe', async () => {
+  const r = await verifyPageForAutopilot({
+    account: account([{ id: PAGE, name: 'P', access_token: 'PT' }], { token_expires_at: null }),
+    pageId: PAGE,
+    deps: deps({ isValid: true, hasPost: true, scopes: [], expiresAt: null }),
+    now: NOW,
+  });
+  assert.equal(r.ok, true);
+  assert.equal(r.daysLeft, null);
+  assert.equal(r.expiryKnown, false, 'callers must be able to tell "no expiry" from "unknown"');
+  assert.match(r.warning, /expiry is unknown/i);
+});
