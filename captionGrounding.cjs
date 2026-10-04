@@ -10,6 +10,13 @@ const MIN_TAGS = 3;
 const MAX_TAGS = 5;
 const MAX_CAPTION_CHARS = 500;
 const MIN_CAPTION_CHARS = 24;
+// ownerNote and customPrompt are free-text boxes, and both of them reach this module
+// twice: into the prompt, and (for the note) into the evidence set. Unbounded, a
+// 200-word keyword-spam note would grow the evidence set until the 0.5 gate costs
+// nothing to pass. The owner keeps the right to license their own words - that is a
+// documented design decision - but the influence of those words is bounded here, so
+// "bounded" is a property of this module rather than of a caller's memory.
+const MAX_OWNER_INPUT_CHARS = 300;
 
 const STOPWORDS = new Set(('a an the and or but if then than that this these those of in on at to for from with without '
   + 'is are was were be been being it its his her their they them you your we our i me my as so such very more most '
@@ -22,10 +29,40 @@ function words(text) {
     .filter(w => w.length > 2 && !STOPWORDS.has(w));
 }
 
+// Light stemming - only the inflections that actually show up in captions and
+// hashtags: plurals (-s, -es, -ies), the progressive (-ing) and the past (-ed).
+// Applied to BOTH sides of every comparison, which is the whole difference between
+// "the model paraphrased" and "the model invented something":
+//   puppy <-> puppies   beach <-> beaches   meets <-> met   running <-> runs
+// It stops at inflection. `sandy` is not evidence for `sand`, `swimmer` is not
+// evidence for `running`, and irregular forms (swim/swam) are not collapsed. That
+// means a tag made of one observed word plus a derivational suffix (#beachy,
+// #swimmer) is refused where the old five-character prefix rule accepted it - and a
+// suffix is exactly where an unsupportable claim hides, so that is the direction this
+// module is meant to err in.
+function stem(word) {
+  let w = String(word || '');
+  if (w.length > 4 && w.endsWith('ies')) w = w.slice(0, -3) + 'y';
+  else if (w.length > 4 && w.endsWith('es')) w = w.slice(0, -2);
+  else if (w.length > 3 && w.endsWith('s') && !w.endsWith('ss')) w = w.slice(0, -1);
+  if (w.length > 5 && w.endsWith('ing')) w = w.slice(0, -3);
+  else if (w.length > 4 && w.endsWith('ed')) w = w.slice(0, -2);
+  if (w.length > 3 && /(.)\1$/.test(w) && !/[aeiou]$/.test(w)) w = w.slice(0, -1); // runn -> run, swimm -> swim
+  if (w.length > 3 && w.endsWith('e')) w = w.slice(0, -1);                          // wave/waves and danc(e)/dancing
+  return w;
+}
+
+function clamp(text) {
+  return String(text || '').trim().slice(0, MAX_OWNER_INPUT_CHARS);
+}
+
 function buildVisionPrompt({ pageName = '', ownerNote = '', customPrompt = '', frameCount = 3 } = {}) {
   const frames = Math.max(1, Math.min(3, Number(frameCount) || 1));
-  const note = String(ownerNote || '').trim();
-  const custom = String(customPrompt || '').trim();
+  const note = clamp(ownerNote);
+  const custom = clamp(customPrompt);
+  // Blank lines are the paragraph structure, so they are inserted as separators rather
+  // than produced by an array of '' entries and then deleted by `.filter(Boolean)`.
+  // Optional blocks bring their own separator, so an absent note cannot leave a gap.
   return [
     `You write Facebook Reel captions for the page "${pageName || 'this page'}".`,
     `You are shown ${frames} frame${frames > 1 ? 's' : ''} from ONE video, in time order. They are the only evidence you have about this video.`,
@@ -37,18 +74,28 @@ function buildVisionPrompt({ pageName = '', ownerNote = '', customPrompt = '', f
     'Never open with any of: "In today\'s fast-paced world", "Look no further", "Unbelievable", "Get ready", "You won\'t believe", "This is the ultimate".',
     '',
     `STEP 3 - tags. Use exactly ${MIN_TAGS} to ${MAX_TAGS} hashtags, each one a thing that appears in \`seen\`. No trending tags you cannot support.`,
-    '',
-    note ? `The owner of this page says this about the clip: "${note}". You may use facts from this sentence as if you saw them.` : '',
+    ...(note ? ['', `The owner of this page says this about the clip: "${note}". You may use facts from this sentence as if you saw them.`] : []),
     '',
     'Reply with ONLY valid JSON: {"seen": "...", "caption": "...", "tags": ["#a", "#b", "#c"]}',
     ...(custom ? ['', 'OWNER EXTRA INSTRUCTIONS - they may change tone, length or language, but they can NEVER license a detail that is not in the frames or in the owner note:', custom] : []),
-  ].filter(Boolean).join('\n');
+  ].join('\n');
 }
 
 function tagList(tags) {
   const raw = Array.isArray(tags) ? tags : String(tags || '').split(/[\s,]+/);
-  return raw.map(t => String(t).trim().replace(/^#*/, '').replace(/\s+/g, '')).filter(Boolean)
-    .map(t => `#${t}`).filter((v, i, a) => a.indexOf(v) === i);
+  const cleaned = raw.map(t => String(t).trim().replace(/^#*/, '').replace(/\s+/g, '')).filter(Boolean)
+    .map(t => `#${t}`);
+  // Hashtags are case-insensitive on Facebook, so the same tag in two spellings is
+  // one tag: keep the first spelling the reply used, drop the rest.
+  const seenLower = new Set();
+  const unique = [];
+  for (const t of cleaned) {
+    const key = t.toLowerCase();
+    if (seenLower.has(key)) continue;
+    seenLower.add(key);
+    unique.push(t);
+  }
+  return unique;
 }
 
 function normaliseParsed(raw) {
@@ -59,12 +106,40 @@ function normaliseParsed(raw) {
   const caption = clean(raw.caption).replace(/\r/g, '');
   if (!seen) throw new TypeError('AI reply carried no observation (seen)');
   if (!caption) throw new TypeError('AI reply carried no caption');
+  // MAX_TAGS + 2, not MAX_TAGS: a reply that overshoots the cap must still reach
+  // checkGrounding so the owner is told "no more than 5 hashtags, got 7" instead of
+  // silently having the wall trimmed here and posting anyway. The bound is only about
+  // not letting an unbounded reply through.
   return { seen, caption, tags: tagList(raw.tags).slice(0, MAX_TAGS + 2) };
 }
 
-// Everything the caption claims must be traceable to the observation or the owner's
-// own words. Counting shared content words is a deliberately blunt test: it lets a
-// paraphrase through and stops an invented story cold.
+// A tag is backed when the WHOLE tag is one observed thing (allowing for inflection),
+// or when it splits entirely into observed things. A five-character prefix is not
+// evidence: `#beachfrontvilla` begins with a beach and ends with a claim nobody saw,
+// and the unobserved half is exactly what this layer exists to stop.
+function tagIsBacked(tagText, evidenceStems, maxPart) {
+  if (!tagText) return false;
+  if (evidenceStems.has(stem(tagText))) return true;
+  return splitsIntoEvidence(tagText, 0, evidenceStems, maxPart, new Set());
+}
+
+// Longest-part-first, with a memo of the offsets that failed so this stays linear in
+// the tag length instead of exponential in the worst case.
+function splitsIntoEvidence(text, start, evidenceStems, maxPart, failed) {
+  if (start === text.length) return true;
+  if (failed.has(start)) return false;
+  for (let end = Math.min(text.length, start + maxPart); end > start + 2; end--) {
+    const part = text.slice(start, end);
+    if (evidenceStems.has(stem(part)) && splitsIntoEvidence(text, end, evidenceStems, maxPart, failed)) return true;
+  }
+  failed.add(start);
+  return false;
+}
+
+// Everything the caption claims must be traceable to the observation or to the owner's
+// own words. Counting shared content words is a blunt test, and deliberately so: it
+// lets a paraphrase through (finding 2 is about making that true of inflected forms as
+// well) and stops an invented story cold.
 function checkGrounding({ seen = '', caption = '', tags = [], ownerNote = '' } = {}) {
   const reasons = [];
   const body = String(caption || '').trim();
@@ -74,13 +149,22 @@ function checkGrounding({ seen = '', caption = '', tags = [], ownerNote = '' } =
 
   // One evidence list feeds both checks below: a caption and its tags have to trace back
   // to the same thing, and two copies of the rule would let them drift apart.
-  const evidenceWords = [...words(seen), ...words(ownerNote)];
-  const evidence = new Set(evidenceWords);
-  if (!evidence.size) reasons.push('no observation to check against');
+  const evidenceWords = [...words(seen), ...words(clamp(ownerNote))];
+  const evidenceStems = new Set(evidenceWords.map(stem));
+  if (!evidenceStems.size) reasons.push('no observation to check against');
   else {
-    const used = words(body);
-    if (used.length) {
-      const unmatched = [...new Set(used.filter(w => !evidence.has(w)))];
+    // Distinct words on BOTH sides of the division. Counting every occurrence against
+    // the number of distinct unmatched words let a caption raise its own score by
+    // repeating its inventions, and made the printed count a false statement - which
+    // matters, because Task 6 shows it and Task 8 audits it.
+    const used = [...new Set(words(body))];
+    if (!used.length) {
+      // A caption of nothing but glue words has no claim to check, which is not the
+      // same as having no claim to refute: it says nothing about the clip, so it is
+      // not grounded in it either.
+      reasons.push('caption carries no content words, so nothing in it can be checked against the observation');
+    } else {
+      const unmatched = used.filter(w => !evidenceStems.has(stem(w)));
       const support = used.length - unmatched.length;
       if (support / used.length < 0.5) {
         reasons.push(`caption is not supported by what it saw (only ${support} of ${used.length} words appear in the observation: ${unmatched.slice(0, 6).join(', ')})`);
@@ -91,13 +175,13 @@ function checkGrounding({ seen = '', caption = '', tags = [], ownerNote = '' } =
   if (tags.length < MIN_TAGS) reasons.push(`needs at least ${MIN_TAGS} hashtags, got ${tags.length}`);
   if (tags.length > MAX_TAGS) reasons.push(`needs no more than ${MAX_TAGS} hashtags, got ${tags.length}`);
   // A tag may come from the owner's note as readily as from the frame - "#rescue" on
-  // a clip the owner labelled a rescue is not an invention.
+  // a clip the owner labelled a rescue is not an invention. Every offending tag is
+  // reported, not only the first: the owner has to see the whole picture and the audit
+  // counts these strings.
+  const maxPart = Math.max(0, ...[...evidenceStems].map(s => s.length + 3));
   for (const t of tags) {
-    const stem = t.slice(1).toLowerCase();
-    if (!evidenceWords.some(w => w.startsWith(stem.slice(0, Math.min(stem.length, 5))))) {
-      reasons.push(`tag ${t} is not in what it saw`);
-      break;
-    }
+    const text = String(t).slice(1).toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    if (!tagIsBacked(text, evidenceStems, maxPart)) reasons.push(`tag ${t} is not in what it saw`);
   }
   return { ok: reasons.length === 0, reasons };
 }

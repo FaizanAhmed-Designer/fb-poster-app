@@ -170,3 +170,164 @@ test('assembleCaption bounds the hashtag wall itself, not only checkGrounding', 
   assert.equal(out, 'A golden retriever puppy at sunset.\n\n#puppy #beach #sunset #sea #sand');
   assert.equal(out.split('\n\n')[1].split(' ').length, G.MAX_TAGS);
 });
+
+// ---------------------------------------------------------------------------
+// Review findings. Each test below was written against the committed module and
+// fails until the finding it names is fixed.
+// ---------------------------------------------------------------------------
+
+test('repeating an invented word does not buy support', () => {
+  // Important 1. `support` counted every *occurrence* of a caption word against the
+  // number of *distinct* unmatched words, so saying "Yacht" three times raised the
+  // score without adding evidence. The same eleven words, unrepeated, were already
+  // rejected - which is the proof the gate was being defeated by repetition alone.
+  const invented = ['Yacht', 'Amalfi', 'luxury', 'captain', 'Mario', 'dusk', 'travel', 'ocean', 'golden', 'retriever', 'puppy'];
+  const repeated = [...invented.slice(0, 8), ...invented.slice(0, 8), ...invented.slice(0, 8), ...invented.slice(8)].join(' ');
+  const r = G.checkGrounding({ seen: SEEN, caption: repeated, tags: ['#puppy', '#beach', '#sunset'] });
+  assert.equal(r.ok, false, 'a fiction caption must not pass just because its words repeat');
+  // and the reason printed to the owner has to state a true count: Task 6 surfaces it
+  // and Task 8 audits it. 19 of 27 is a lie; 3 of 11 is the real support.
+  const reason = r.reasons.find(x => /supported by what it saw/i.test(x));
+  assert.ok(reason, JSON.stringify(r.reasons));
+  assert.match(reason, /only 3 of 11\b/, reason);
+});
+
+test('plural and inflected tags are the observed thing, not an invention', () => {
+  // Important 2. `evidenceWord.startsWith(stemPrefix)` only ever matched one way, so
+  // the most common model output in the world - a pluralised hashtag - was refused,
+  // and a refused caption means the row posts with NO caption.
+  const seen = 'a golden retriever puppy running through shallow sea water on a sunny, wide beach at sunset';
+  const r = G.checkGrounding({
+    seen,
+    caption: 'A golden retriever puppy at sunset on the wide beach',
+    tags: ['#puppies', '#beaches', '#sunnies'],
+  });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+});
+
+test('the caption gate reads inflected forms too, which is what its comment promises', () => {
+  // Important 2, second half. The module's own comment claims the count "lets a
+  // paraphrase through", but the caption side used exact Set membership, so `runs`
+  // never matched an observed `running`. This caption scores 0.43 under exact
+  // matching and 0.71 once inflection is normalised on both sides.
+  const r = G.checkGrounding({
+    seen: SEEN,
+    caption: 'Puppies run on the sandy beach beside the water at sunset.',
+    tags: ['#puppy', '#beach', '#sunset'],
+  });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+});
+
+test('a compound tag has to be made entirely of observed things', () => {
+  // Important 3. The five-character prefix rule was the mirror image of finding 2:
+  // any tag that *begins* with an observed word survived, and then `assembleCaption`
+  // put it verbatim into the posted tag line. The unobserved half is the claim.
+  const villa = G.checkGrounding({
+    seen: SEEN,
+    caption: 'a golden retriever puppy at sunset on the beach',
+    tags: ['#beachfrontvilla', '#sunsetvibes', '#puppy'],
+  });
+  assert.equal(villa.ok, false);
+  assert.ok(villa.reasons.some(x => /beachfrontvilla/.test(x)), JSON.stringify(villa.reasons));
+  assert.ok(villa.reasons.some(x => /sunsetvibes/.test(x)), JSON.stringify(villa.reasons));
+
+  // Both halves observed is not a claim about anything nobody saw.
+  const compound = G.checkGrounding({
+    seen: SEEN,
+    caption: 'a golden retriever puppy at sunset on the beach',
+    tags: ['#sunsetbeach', '#goldenretriever', '#puppy'],
+  });
+  assert.equal(compound.ok, true, JSON.stringify(compound.reasons));
+});
+
+test('the owner note cannot be padded into a licence for anything', () => {
+  // Important 4. `ownerNote` reached the prompt verbatim and every one of its words
+  // became evidence, so a keyword-spam note could inflate the evidence set until the
+  // 0.5 gate was free. The owner may license their own words; they may not license an
+  // endless wall of them.
+  const filler = Array.from({ length: 120 }, (_, i) => `beach${i}`).join(' ');
+  const spam = `${filler} yacht amalfi luxury captain mario dusk`;
+  const clean = G.checkGrounding({
+    seen: SEEN,
+    caption: 'Yacht Amalfi luxury captain Mario shares the swimming spots at dusk.',
+    tags: ['#yacht', '#amalfi', '#luxury'],
+    ownerNote: spam,
+  });
+  assert.equal(clean.ok, false, 'words past the cap must not become evidence');
+  assert.ok(clean.reasons.some(x => /supported by what it saw/i.test(x)), JSON.stringify(clean.reasons));
+
+  // same for the custom prompt box: it is bounded here, not trusted downstream
+  const p = G.buildVisionPrompt({ pageName: 'P', frameCount: 1, ownerNote: spam, customPrompt: `${filler} never invent a location` });
+  assert.doesNotMatch(p, /yacht amalfi luxury captain mario dusk/, 'the note is cut before it reaches the model');
+  assert.doesNotMatch(p, /never invent a location/, 'and so is the custom prompt');
+  assert.ok(p.length < 2000, `the prompt must stay bounded, got ${p.length}`);
+});
+
+test('the prompt keeps its paragraphs instead of collapsing into one wall', () => {
+  // Minor 6. `.filter(Boolean)` deleted every '' separator the array inserted, so
+  // five lines of carefully staged intent reached the model as an undifferentiated
+  // block - and the optional blocks had to stay optional, not blank.
+  const p = G.buildVisionPrompt({ pageName: 'P', frameCount: 2, ownerNote: 'rescue dog', customPrompt: 'Warm and short.' });
+  assert.match(p, /only evidence you have about this video\.\n\nSTEP 1 - seen\./);
+  assert.match(p, /defend from the picture\.\n\nSTEP 2 - caption\./);
+  assert.match(p, /no marketing voice\.\n/);
+  assert.match(p, /is the ultimate"\.\n\nSTEP 3 - tags\./);
+  assert.match(p, /cannot support\.\n\nThe owner of this page says/);
+  assert.match(p, /if you saw them\.\n\nReply with ONLY valid JSON/);
+  assert.match(p, /\["#a", "#b", "#c"\]\}\n\nOWNER EXTRA INSTRUCTIONS/);
+  const bare = G.buildVisionPrompt({ pageName: 'P', frameCount: 1 });
+  assert.doesNotMatch(bare, /\n\n\n/, 'dropping an optional block must not leave a double blank');
+  assert.doesNotMatch(bare, /^\n|\n$/, 'nor a blank first or last line');
+});
+
+test('a caption of nothing but filler words is not a grounded caption', () => {
+  // Minor 7. `if (used.length)` skipped the whole gate when the caption had no
+  // checkable content words, so 24 characters of stopwords plus three real tags
+  // returned ok: true - the one shape of caption that says nothing at all.
+  const r = G.checkGrounding({
+    seen: SEEN,
+    caption: 'over under into about with without really these those more most such',
+    tags: ['#puppy', '#beach', '#sunset'],
+  });
+  assert.equal(r.ok, false);
+  assert.ok(r.reasons.some(x => /content words|nothing to check|no describable/i.test(x)), JSON.stringify(r.reasons));
+
+  const short = G.checkGrounding({ seen: SEEN, caption: 'ab cd ef gh ij kl mn op qr st uv wx yz ab cd', tags: ['#puppy', '#beach', '#sunset'] });
+  assert.equal(short.ok, false, 'same for a caption of two-letter tokens');
+});
+
+test('every invented tag is named, not just the first', () => {
+  // Minor 8. `break` stopped at the first offender, so the reason Task 6 shows and
+  // Task 8 audits described one of three inventions and implied the others were fine.
+  const r = G.checkGrounding({
+    seen: SEEN,
+    caption: 'a golden retriever puppy at sunset on the beach',
+    tags: ['#italy', '#yacht', '#amalfi'],
+  });
+  assert.equal(r.ok, false);
+  const named = r.reasons.filter(x => /not in what it saw/.test(x)).join(' ');
+  for (const t of ['#italy', '#yacht', '#amalfi']) assert.ok(named.includes(t), `missing ${t}: ${named}`);
+});
+
+test('the same hashtag twice is one hashtag, whatever case the model used', () => {
+  // Minor 9. Dedupe was case-sensitive, so ['#puppy','#Puppy'] ate two of the five
+  // slots and posted both.
+  // the first spelling a reply used is the one that gets posted
+  const tags = G.normaliseParsed({ seen: SEEN, caption: 'x', tags: ['#puppy', '#Puppy', '#beach', '#sunset', '#SEA', '#sea'] }).tags;
+  assert.deepEqual(tags, ['#puppy', '#beach', '#sunset', '#SEA']);
+  const r = G.checkGrounding({ seen: SEEN, caption: 'a golden retriever puppy at sunset', tags });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.equal(G.assembleCaption({ caption: 'A golden retriever puppy at sunset.', tags: ['#puppy', '#Puppy', '#beach', '#sunset'] }),
+    'A golden retriever puppy at sunset.\n\n#puppy #beach #sunset');
+});
+
+test('the arriving-tag cap is a bound with a reason, and it still rejects a wall', () => {
+  // Minor 10. `slice(0, MAX_TAGS + 2)` was an untested magic +2. The +2 is there so a
+  // reply that overshoots a little still trips the "no more than 5" rule with the real
+  // number in the message, while nothing unbounded reaches checkGrounding.
+  const flooded = G.normaliseParsed({ seen: SEEN, caption: 'x', tags: Array.from({ length: 40 }, (_, i) => `#tag${i}`) });
+  assert.equal(flooded.tags.length, G.MAX_TAGS + 2, 'the bound exists to stop an unbounded reply being echoed');
+  const r = G.checkGrounding({ seen: SEEN, caption: 'a golden retriever puppy at sunset', tags: flooded.tags });
+  assert.equal(r.ok, false);
+  assert.ok(r.reasons.some(x => /no more than 5 hashtags, got 7/.test(x)), JSON.stringify(r.reasons));
+});
