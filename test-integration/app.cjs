@@ -17,9 +17,9 @@
 //   6. every other fb_poster* database is fingerprinted by start() - per-table row
 //      counts, the max migration version and the column lists of the two tables this
 //      plan changes - and compared again by verifyNoRealDamage(), which every test file
-//      calls in its teardown. Counts alone could not see DDL: the owner's fb_poster has
-//      had columns added by an app restart, and no row count would have flagged a test
-//      doing the same thing;
+//      calls in its teardown through runTeardown(). Counts alone could not see DDL: the
+//      owner's fb_poster has had columns added by an app restart, and no row count would
+//      have flagged a test doing the same thing;
 //   7. `npm run test:integration` runs the files one at a time (--test-concurrency=1).
 //      Every file owns the same scratch database name and the same port, so two files
 //      booting in parallel would drop each other's database mid-run - which is worse
@@ -194,6 +194,49 @@ async function stop(child) {
   if (child.exitCode === null) { try { child.kill('SIGKILL'); } catch { /* gone */ } }
 }
 
+// The teardown order every integration file uses, kept in one place with one rule:
+// a teardown failure may never REPLACE the damage diagnosis. `verifyNoRealDamage()`
+// throwing means the suite wrote to the owner's real data - the single thing this
+// harness exists to catch - while a scratch drop or temp-dir removal that throws
+// afterwards is a leak: louder, far less important. So the damage error is always the
+// error that is raised, with any teardown failures appended behind its message instead
+// of standing in front of it. With no damage, a teardown failure still goes red,
+// because the run did leave the cleartext database password in %TEMP% or a scratch
+// database behind, and reporting that as a clean run would be a false green.
+// Steps are injectable so this ordering is testable without a database
+// (test-integration/teardown.test.cjs).
+async function runTeardown(app, steps = {}) {
+  const verify = steps.verify || verifyNoRealDamage;
+  const drop = steps.drop || dropScratch;
+  const clean = steps.clean || cleanup;
+
+  let damageError = null;
+  try {
+    await verify();
+  } catch (err) {
+    damageError = err;
+  }
+
+  const teardownErrors = [];
+  try { await drop(); } catch (err) { teardownErrors.push(err); }
+  // awaited, not called: `cleanup` is synchronous today, and a step that rejects must
+  // still be recorded here rather than escaping as an unhandled rejection.
+  try { await clean(app); } catch (err) { teardownErrors.push(err); }
+
+  const describe = (errs) => errs.map(e => (e && e.message) || String(e)).join(' | ');
+  if (damageError) {
+    if (teardownErrors.length) {
+      damageError.message = `${damageError.message}\n(and the teardown itself failed too, which is a leak rather than damage: ${describe(teardownErrors)})`;
+    }
+    throw damageError;
+  }
+  if (teardownErrors.length) {
+    const [first, ...rest] = teardownErrors;
+    if (rest.length) first.message = `${first.message} (and: ${describe(rest)})`;
+    throw first;
+  }
+}
+
 async function start() {
   if (!PG.password) throw new Error('integration suite: no database password could be resolved');
   if (PORT === 8081) throw new Error('integration suite must not use the app default port 8081');
@@ -314,4 +357,4 @@ async function spawnSecondInstance(env) {
   });
 }
 
-module.exports = { start, fingerprint, verifyNoRealDamage, spawnSecondInstance, stop, dropScratch, cleanup, SCRATCH_DB, PORT, TABLES };
+module.exports = { start, fingerprint, verifyNoRealDamage, spawnSecondInstance, stop, dropScratch, cleanup, runTeardown, SCRATCH_DB, PORT, TABLES };

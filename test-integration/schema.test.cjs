@@ -11,10 +11,10 @@ test.after(async () => {
   if (db) await db.end().catch(() => {});
   if (app) {
     await app.stop().catch(() => {});
-    // Before the scratch teardown: damage to a real database must never be hidden
-    // behind a drop that threw.
-    try { await H.verifyNoRealDamage(); }
-    finally { try { await H.dropScratch(); } finally { H.cleanup(app); } }
+    // Damage to a real database is checked first and, if it throws, is the error this
+    // run reports: runTeardown appends a leak rather than letting it overwrite the
+    // diagnosis. See test-integration/teardown.test.cjs.
+    await H.runTeardown(app);
   }
 });
 

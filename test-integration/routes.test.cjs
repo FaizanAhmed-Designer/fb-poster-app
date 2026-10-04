@@ -56,10 +56,11 @@ after(async () => {
   if (db) await db.end().catch(() => {});
   if (app) {
     await app.stop().catch(() => {});
-    // The real databases are compared before anything else in teardown can throw, so
-    // evidence of damage is never hidden behind a failed scratch drop or removal.
-    try { await H.verifyNoRealDamage(); }
-    finally { try { await H.dropScratch(); } finally { H.cleanup(app); } }
+    // The real databases are compared before anything else in teardown can throw, and
+    // runTeardown keeps it that way: a scratch drop or temp-dir failure is reported
+    // behind the damage message instead of replacing it, so a red run still says which
+    // of the two it was. See test-integration/teardown.test.cjs.
+    await H.runTeardown(app);
   }
 });
 
