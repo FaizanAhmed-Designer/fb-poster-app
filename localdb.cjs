@@ -291,6 +291,12 @@ const MIGRATIONS = [
     await p.query(`alter table queue add column if not exists fb_permalink text`);
     await p.query(`alter table posted_log add column if not exists fb_permalink text`);
   },
+  async (p) => {
+    // Rolling import window (queue rows per page) + the retry budget the scheduler
+    // uses to move a transiently failed video to the end of the schedule.
+    await p.query(`alter table page_settings add column if not exists import_batch_size int not null default 25`);
+    await p.query(`alter table queue add column if not exists attempts int not null default 0`);
+  },
 ];
 
 async function runMigrations(pool) {

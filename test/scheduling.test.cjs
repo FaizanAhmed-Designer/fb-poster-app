@@ -44,15 +44,18 @@ test('mergeSettings: null columns fall back to defaults', () => {
 test('mergeSettings: valid values pass through, bad pattern falls back', () => {
   const s = mergeSettings({
     reels_per_day: 2, min_gap_minutes: 90, jitter_min: 5, jitter_max: 20,
-    pattern: ['99:99', '10:00'], auto_schedule: false, updated_at: '2026-01-01',
+    pattern: ['99:99', '10:00'], auto_schedule: false, import_batch_size: 12, updated_at: '2026-01-01',
   });
   assert.deepStrictEqual(s, {
     reels_per_day: 2, min_gap_minutes: 90, jitter_min: 5, jitter_max: 20,
     pattern: ['10:00'], auto_schedule: false,
     ai_enabled: false, ai_model: 'llama-3.3-70b-versatile', ai_api_key: '', delete_after_post: true,
     weekly_enabled: false, weekly_pattern: null, sync_folder: '',
-    timezone: 'Europe/London', ai_prompt: '',
+    timezone: 'Europe/London', ai_prompt: '', import_batch_size: 12,
   });
+  // A missing/garbage window size falls back to the 25-video default.
+  assert.strictEqual(mergeSettings({}).import_batch_size, 25);
+  assert.strictEqual(mergeSettings({ import_batch_size: 'nonsense' }).import_batch_size, 25);
 });
 
 test('mergeSettings: clamps out-of-range numbers', () => {

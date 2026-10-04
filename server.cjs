@@ -268,6 +268,7 @@ const accounts = require('./accounts.cjs');
 const license = require('./licenseClient.cjs');
 const { notifyChannels } = require('./notify.cjs');
 const { resolveFileExistence, classifyQueueHealth } = require('./queueHealth.cjs');
+const { planAdmission } = require('./importWindow.cjs');
 const { deleteQueuedVideo, clearPostedVideos } = require('./queueCleanup.cjs');
 
 // Per-page settings resolver (each page keeps its own schedule/pattern).
@@ -606,14 +607,33 @@ app.post('/api/folder/verify', async (req, res) => {
     return { videos, unmatchedMeta: Object.keys(metaMap).filter(k => !usedKeys.has(k)) };
   };
 
+  // The preview must show the same rolling window the import will apply, otherwise
+  // "100 videos found" promises a queue the app will never build.
+  const applyWindow = async (videos) => {
+    const s = await getSettings(pageId);
+    const { rows } = await pool.query(
+      `select count(*)::int as n from queue where user_id = $1 and page_id = $2 and status in ('queued','processing')`,
+      [LOCAL_USER, pageId]
+    );
+    const candidates = videos.filter(v => !v.duplicateOnPage && !v.alreadyPosted && !v.previouslyDeleted);
+    const plan = planAdmission({ batch: s.import_batch_size, active: rows[0].n, items: candidates.map(v => ({ name: v.file })) });
+    const admit = new Set(plan.admit);
+    for (const v of videos) {
+      const isNew = !v.duplicateOnPage && !v.alreadyPosted && !v.previouslyDeleted;
+      v.willImport = isNew && admit.has(v.file);
+      v.willWait = isNew && !v.willImport;
+    }
+    return { videos, window: { batch: s.import_batch_size, active: rows[0].n, importing: plan.admit.length, waiting: plan.waiting.length } };
+  };
+
   if (!metaEntry) {
     const { videos } = await buildVideos({});
-    return res.json({ hasMeta: false, videos, unmatchedMeta: [] });
+    return res.json({ hasMeta: false, ...(await applyWindow(videos)), unmatchedMeta: [] });
   }
   let metaMap = {};
   try { metaMap = parseMetaMap(fs.readFileSync(path.join(folder, metaEntry.name), 'utf8')); } catch { /* ignore */ }
   const { videos, unmatchedMeta } = await buildVideos(metaMap);
-  res.json({ hasMeta: true, videos, unmatchedMeta });
+  res.json({ hasMeta: true, ...(await applyWindow(videos)), unmatchedMeta });
 });
 
 app.post('/api/folder/load', async (req, res) => {
@@ -632,8 +652,21 @@ app.post('/api/folder/load', async (req, res) => {
 
 // Core folder import: safe-rename all mp4s to video-N.mp4, dedup against the
 // queue AND the permanent posted_log (so renamed/already-posted content is
-// skipped), insert into queue, auto-schedule and AI-caption per page settings.
-async function importFolder(folder, pageId, page) {
+// skipped), admit only enough to refill the page's rolling window, then
+// auto-schedule and AI-caption per page settings.
+//
+// A pass renames files in place, so two overlapping passes would fight over the
+// same video. Passes queue behind each other rather than being rejected — a
+// manual "Load folder" during a background sync should wait its turn, not fail.
+let importChain = Promise.resolve();
+function importFolder(folder, pageId, page) {
+  const run = () => runImportFolder(folder, pageId, page);
+  const next = importChain.then(run, run);
+  importChain = next.then(() => {}, () => {});
+  return next;
+}
+
+async function runImportFolder(folder, pageId, page) {
   let entries;
   try { entries = fs.readdirSync(folder, { withFileTypes: true }); }
   catch { const err = new Error('Folder not found or not accessible'); err.httpStatus = 400; throw err; }
@@ -694,7 +727,8 @@ async function importFolder(folder, pageId, page) {
     const err = new Error(`Could not rename videos in folder: ${e.message}`); err.httpStatus = 500; throw err;
   }
 
-  const queued = [], duplicates = [], tooBig = [], alreadyPosted = [], previouslyDeleted = [];
+  const duplicates = [], tooBig = [], alreadyPosted = [], previouslyDeleted = [];
+  const s = await getSettings(pageId);
   const { rows: postedRows } = await pool.query('select file_hash from posted_log where user_id = $1 and page_id = $2', [LOCAL_USER, pageId]);
   const postedHashes = new Set(postedRows.map(r => r.file_hash));
   const { rows: deletedRows } = await pool.query('select file_hash from deleted_log where user_id = $1 and page_id = $2', [LOCAL_USER, pageId]);
@@ -707,6 +741,17 @@ async function importFolder(folder, pageId, page) {
     [LOCAL_USER, pageId]
   );
   const postedNames = new Set(postedQueueRows.map(r => r.file_name));
+  // Only live work occupies the rolling window. A 'failed' row is parked, so it
+  // must not permanently shrink how many videos the page will accept.
+  const { rows: activeRows } = await pool.query(
+    `select count(*)::int as n from queue where user_id = $1 and page_id = $2 and status in ('queued','processing')`,
+    [LOCAL_USER, pageId]
+  );
+
+  // Pass 1 — classify every file without inserting. Content that already owns a
+  // queue row is re-linked here (the folder rename may have moved it underneath
+  // us), so it never competes for a window slot.
+  const candidates = [];
   let readErrors = 0;
   for (const { old, new: name } of rename) {
     const fp = path.join(folder, name);
@@ -732,22 +777,31 @@ async function importFolder(folder, pageId, page) {
       [fp, name, LOCAL_USER, pageId, hash]
     );
     if (refreshed.rowCount) { duplicates.push(`${old} → ${name}`); continue; }
-    const m = metaMap[name] || { context: '', caption: '' };
-    const caption = m.caption.slice(0, 2200);
+    candidates.push({ name, old, fp, hash, size: stat.size, meta: metaMap[name] });
+  }
+
+  // Pass 2 — admit only enough new content to refill the window. Whatever does not
+  // fit stays in the folder and is picked up by a later sync as posts clear slots.
+  const plan = planAdmission({ batch: s.import_batch_size, active: activeRows[0].n, items: candidates });
+  const byName = new Map(candidates.map(c => [c.name, c]));
+  const queued = [];
+  for (const name of plan.admit) {
+    const c = byName.get(name);
+    const m = c.meta || { context: '', caption: '' };
     try {
       const { rows } = await pool.query(
         `insert into queue (user_id, file_path, file_name, file_hash, caption, file_size, meta_context, source_folder, page_id)
          values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id, created_at`,
-        [LOCAL_USER, fp, name, hash, caption, stat.size, m.context.slice(0, 2000), folder, pageId]
+        [LOCAL_USER, c.fp, c.name, c.hash, String(m.caption || '').slice(0, 2200), c.size, String(m.context || '').slice(0, 2000), folder, pageId]
       );
       queued.push(rows[0].id);
     } catch (e) {
-      if (e.code === '23505') duplicates.push(`${old} → ${name}`);
+      if (e.code === '23505') duplicates.push(`${c.old} → ${c.name}`);
       else { const err = new Error(e.message); err.httpStatus = 500; throw err; }
     }
   }
+  const waiting = plan.waiting.length;
   let scheduled = 0;
-  const s = await getSettings(pageId);
   if (s.auto_schedule && queued.length) {
     const times = planSchedule(s, queued.length, new Date());
     for (let i = 0; i < queued.length; i++) {
@@ -762,7 +816,7 @@ async function importFolder(folder, pageId, page) {
   if (s.ai_enabled && s.ai_api_key && noCap.length) {
     autoGenerateCaptions(noCap.map(r => r.id), pageId).catch(e => console.error('[AI] batch failed', e.message));
   }
-  return { queued: queued.length, duplicates: duplicates.length, alreadyPosted: alreadyPosted.length, previouslyDeleted: previouslyDeleted.length, scheduled, skipped: nonMp4, tooBig: tooBig.length, errors: readErrors, renamed: rename.length, aiCaptions: s.ai_enabled ? noCap.length : 0, page: page.name };
+  return { queued: queued.length, duplicates: duplicates.length, alreadyPosted: alreadyPosted.length, previouslyDeleted: previouslyDeleted.length, scheduled, skipped: nonMp4, tooBig: tooBig.length, errors: readErrors, renamed: rename.length, waiting, batch: s.import_batch_size, aiCaptions: s.ai_enabled ? noCap.length : 0, page: page.name };
 }
 
 // Manual sync trigger: import from the folder linked to this page in settings.
@@ -971,6 +1025,14 @@ async function getRowForPage(rowId, pageId) {
   return rows[0] || null;
 }
 
+// A retry the user asked for is a new lease of life: the automatic budget restarts,
+// otherwise a row that already burned its three attempts would park again on the
+// very first manual try.
+async function grantFreshAttempts(ids) {
+  if (!ids.length) return;
+  await pool.query(`update queue set attempts = 0, error = null where id = ANY($1::uuid[]) and user_id = $2`, [ids, LOCAL_USER]);
+}
+
 app.post('/api/queue/:id/now', async (req, res) => {
   const pageId = String(req.body?.pageId || '');
   const row = await getRowForPage(req.params.id, pageId);
@@ -978,6 +1040,7 @@ app.post('/api/queue/:id/now', async (req, res) => {
   const b = await budgetBlock(pageId);
   if (b.blocked) return res.status(429).json({ error: b.message, limits: b.limits });
   try {
+    await grantFreshAttempts([req.params.id]);
     await postNow(req.params.id);
     res.json({ ok: true });
   } catch (e) {
@@ -993,6 +1056,7 @@ app.post('/api/queue/:id/retry', async (req, res) => {
   const b = await budgetBlock(pageId);
   if (b.blocked) return res.status(429).json({ error: b.message, limits: b.limits });
   try {
+    await grantFreshAttempts([req.params.id]);
     await postNow(req.params.id);
     res.json({ ok: true });
   } catch (e) {
@@ -1178,7 +1242,7 @@ app.post('/api/queue/bulk-action', async (req, res) => {
     if (action === 'retry') {
       const eligible = await pool.query(`select id from queue where id = ANY($1::uuid[]) and user_id = $2 and page_id = $3 and status in ('failed','queued')`, [ids, LOCAL_USER, pageId]);
       for (const r of eligible.rows) {
-        await pool.query(`update queue set status = 'queued', error = null, started_at = null where id = $1`, [r.id]);
+        await pool.query(`update queue set status = 'queued', error = null, attempts = 0, started_at = null where id = $1`, [r.id]);
       }
       return res.json({ ok: true, retried: eligible.rowCount });
     }
@@ -1189,7 +1253,7 @@ app.post('/api/queue/bulk-action', async (req, res) => {
     if (action === 'reschedule') {
       const when = req.body?.when ? new Date(req.body.when) : null;
       if (!when || isNaN(when.getTime())) return res.status(400).json({ error: 'Invalid date/time' });
-      const { rowCount } = await pool.query(`update queue set scheduled_for = $1, status = 'queued', error = null where id = ANY($2::uuid[]) and user_id = $3 and page_id = $4 and status in ('queued','failed')`, [when.toISOString(), ids, LOCAL_USER, pageId]);
+      const { rowCount } = await pool.query(`update queue set scheduled_for = $1, status = 'queued', error = null, attempts = 0 where id = ANY($2::uuid[]) and user_id = $3 and page_id = $4 and status in ('queued','failed')`, [when.toISOString(), ids, LOCAL_USER, pageId]);
       return res.json({ ok: true, rescheduled: rowCount });
     }
     res.status(400).json({ error: 'Unsupported bulk action' });

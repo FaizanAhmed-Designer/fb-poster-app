@@ -817,6 +817,7 @@ async function loadSettings() {
     if ($('aiPrompt')) $('aiPrompt').value = s.ai_prompt || '';
     $('deleteAfterPost').checked = s.delete_after_post;
     if ($('syncFolder')) $('syncFolder').value = s.sync_folder || '';
+    if ($('importBatchSize')) $('importBatchSize').value = s.import_batch_size || 25;
     $('aiApiKey').value = '';
     $('aiApiKey').placeholder = s.ai_api_key_set ? `Saved: ${s.ai_api_key}` : 'gsk_... (get free at console.groq.com)';
     const st = $('aiKeyStatus');
@@ -844,6 +845,7 @@ function collectSettings() {
     weekly_enabled: $('weeklyEnabled').checked,
     weekly_pattern: collectWeeklyPattern(),
     sync_folder: $('syncFolder') ? $('syncFolder').value.trim() : '',
+    import_batch_size: $('importBatchSize') ? Number($('importBatchSize').value) : undefined,
   };
 }
 
@@ -1028,6 +1030,7 @@ $('loadFolder').onclick = async () => {
     if (r.skipped) parts.push(`${r.skipped} non-mp4`);
     if (r.tooBig) parts.push(`${r.tooBig} too large`);
     if (r.errors) parts.push(`${r.errors} unreadable (see logs)`);
+    if (r.waiting) parts.push(`${r.waiting} still in the folder — they join automatically as videos post`);
     $('uploadMsg').textContent = parts.join(' · ') || 'Nothing found.';
     $('uploadMsg').className = r.errors ? 'chip warn' : 'chip ok';
     // Auto-schedule already timed these rows, so only untimed drafts need spreading.
@@ -1055,10 +1058,12 @@ $('verifyFolder').onclick = async () => {
     const posted = r.videos.filter(v => v.alreadyPosted).length;
     const deleted = r.videos.filter(v => v.previouslyDeleted).length;
     const total = r.videos.length;
+    const win = r.window || null;
     const summary = `
       <div class="verify-summary">
         <span class="chip ${r.hasMeta ? 'ok' : 'warn'}">${r.hasMeta ? 'metadata.json ✓' : 'No metadata.json'}</span>
         <span class="chip ${matched === total ? 'ok' : 'warn'}">${matched}/${total} matched</span>
+        ${win ? `<span class="chip ${win.waiting ? 'warn' : 'ok'}">${win.importing} will queue now · ${win.waiting} wait their turn (${win.batch} at a time)</span>` : ''}
         ${dups ? `<span class="chip err">${dups} already on this page</span>` : ''}
         ${posted ? `<span class="chip err">${posted} already posted</span>` : ''}
         ${deleted ? `<span class="chip warn">${deleted} previously deleted</span>` : ''}
@@ -1069,7 +1074,8 @@ $('verifyFolder').onclick = async () => {
       if (v.alreadyPosted) status = '<span class="chip err">Already posted</span>';
       else if (v.previouslyDeleted) status = '<span class="chip warn">Previously deleted — will be skipped</span>';
       else if (v.matched && v.duplicateOnPage) status = `<span class="chip err">Duplicate of ${esc(v.duplicateOnPage)}</span>`;
-      else if (v.matched) status = '<span class="chip ok">Matched ✓</span>';
+      else if (v.willWait) status = '<span class="chip warn">Waits in the folder for a free slot</span>';
+      else if (v.matched) status = '<span class="chip ok">Matched ✓ — queues now</span>';
       return `<tr>
         <td><div class="verify-file">${esc(v.file)}</div><div class="verify-rename">→ ${esc(v.willBeRenamedTo)}</div></td>
         <td>${status}</td>
@@ -1505,7 +1511,11 @@ $('syncNow').onclick = async () => {
     if (r.aiCaptions) parts.push(`${r.aiCaptions} AI captions`);
     if (r.duplicates) parts.push(`${r.duplicates} duplicate`);
     if (r.alreadyPosted) parts.push(`${r.alreadyPosted} already posted`);
-    $('syncMsg').className = 'chip ok';
+    if (r.previouslyDeleted) parts.push(`${r.previouslyDeleted} previously deleted (skipped)`);
+    if (r.tooBig) parts.push(`${r.tooBig} too large`);
+    if (r.errors) parts.push(`${r.errors} unreadable (see logs)`);
+    if (r.waiting) parts.push(`${r.waiting} still in the folder — they join automatically as videos post`);
+    $('syncMsg').className = r.errors ? 'chip warn' : 'chip ok';
     $('syncMsg').textContent = parts.join(' · ') || 'Nothing new.';
     showToast(parts.join(' · ') || 'Nothing new', r.queued ? 'success' : 'info');
     refreshQueue(); refreshPreview(); refreshPageCounts();

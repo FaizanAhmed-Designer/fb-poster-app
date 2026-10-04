@@ -218,10 +218,11 @@ async function savePageSettings(pageId, body, userId = LOCAL_USER) {
     sync_folder: typeof body.sync_folder === 'string' ? body.sync_folder.trim().slice(0, 1000) : '',
     timezone: validTimezone(body.timezone) ? body.timezone : DEFAULT_SETTINGS.timezone,
     ai_prompt: typeof body.ai_prompt === 'string' ? body.ai_prompt.slice(0, 2000) : '',
+    import_batch_size: require('./importWindow.cjs').normalizeBatchSize(body.import_batch_size),
   };
   await pool.query(
-    `insert into page_settings (user_id, page_id, reels_per_day, min_gap_minutes, jitter_min, jitter_max, pattern, auto_schedule, ai_enabled, ai_model, delete_after_post, weekly_enabled, weekly_pattern, sync_folder, timezone, ai_prompt, updated_at)
-     values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16, now())
+    `insert into page_settings (user_id, page_id, reels_per_day, min_gap_minutes, jitter_min, jitter_max, pattern, auto_schedule, ai_enabled, ai_model, delete_after_post, weekly_enabled, weekly_pattern, sync_folder, timezone, ai_prompt, import_batch_size, updated_at)
+     values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17, now())
      on conflict (user_id, page_id) do update set
        reels_per_day = excluded.reels_per_day,
        min_gap_minutes = excluded.min_gap_minutes,
@@ -237,10 +238,12 @@ async function savePageSettings(pageId, body, userId = LOCAL_USER) {
        sync_folder = excluded.sync_folder,
        timezone = excluded.timezone,
        ai_prompt = excluded.ai_prompt,
+       import_batch_size = excluded.import_batch_size,
        updated_at = now()`,
     [userId, pageId, s.reels_per_day, s.min_gap_minutes, s.jitter_min, s.jitter_max, JSON.stringify(s.pattern),
      s.auto_schedule, s.ai_enabled, s.ai_model, s.delete_after_post, s.weekly_enabled,
-     s.weekly_pattern ? JSON.stringify(s.weekly_pattern) : null, s.sync_folder, s.timezone, s.ai_prompt]
+     s.weekly_pattern ? JSON.stringify(s.weekly_pattern) : null, s.sync_folder, s.timezone, s.ai_prompt,
+     s.import_batch_size]
   );
   return s;
 }

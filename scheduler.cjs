@@ -3,7 +3,8 @@ const { pool } = require('./localdb.cjs');
 const { postWithRetry, isRateLimit } = require('./publisher.cjs');
 const { notifyChannels } = require('./notify.cjs');
 const { getUsage24h, getUsage1h, getLastPostAt, antiBurstWaitMs, ANTI_BURST_MIN_MS, postDecision } = require('./limits.cjs');
-const { planSchedule } = require('./scheduling.cjs');
+const { planSchedule, nextFreeStart } = require('./scheduling.cjs');
+const { recordFailure } = require('./postOutcome.cjs');
 const { validateVideo } = require('./validateVideo.cjs');
 const { createSingleFlight } = require('./singleflight.cjs');
 const { getUploadStatus, getVideoPermalink } = require('./fb.cjs');
@@ -64,6 +65,51 @@ async function nextDaySlot(userId, pageId, now = new Date()) {
     logError('[SCHED] nextDaySlot planSchedule failed, using fallback slot', { error: e.message, userId, pageId });
   }
   return new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 12, 0, 0);
+}
+
+// Where a retried video goes: behind everything this page has already planned, so
+// one bad upload cannot jump the queue and burst the account. Overdue slots (a
+// missed night because the PC was off) are in the past and do not push the retry
+// out — it lands on the next real slot instead, still behind that backlog.
+async function tailSlot(userId, pageId, now = new Date()) {
+  try {
+    const s = await getPageSettings(pageId, userId);
+    const { rows } = await pool.query(
+      `select scheduled_for from queue
+        where user_id = $1 and page_id = $2 and status in ('queued','processing') and scheduled_for is not null`,
+      [userId, pageId]
+    );
+    const start = nextFreeStart(s, rows.map(r => r.scheduled_for), now) || now;
+    const times = planSchedule(s, 1, start);
+    if (times && times[0]) return times[0];
+  } catch (e) {
+    logError('[SCHED] tailSlot planning failed, using next day slot', { error: e.message, userId, pageId });
+  }
+  return nextDaySlot(userId, pageId, now);
+}
+
+// One place decides what a failed attempt means, so the queue row always tells the
+// truth: 'failed' + why it will never post, or 'queued' + when it will be retried.
+// Only a real retry pays for planning a slot. `session` keeps a resumable upload
+// alive when there is one.
+async function handleFailure(row, err, session) {
+  let out;
+  try {
+    out = await recordFailure({
+      pool, row, err, session,
+      slotFor: () => tailSlot(row.user_id, row.page_id),
+    });
+  } catch (e) {
+    logError('[SCHED] failure record failed', { error: e.message, rowId: row.id });
+    return;
+  }
+  if (out.retry) {
+    logInfo('[SCHED] video moved to end of queue for retry', { file: row.file_name, attempt: out.attempts, when: out.when.toISOString() });
+    notifyChannels('Easy FB Poster', `Not posted yet: ${row.file_name} — attempt ${out.attempts} failed (${out.reason}). Retrying at ${out.when.toLocaleString()}.`);
+  } else {
+    logInfo('[SCHED] video parked, will not post automatically', { file: row.file_name, reason: out.reason });
+    notifyChannels('Easy FB Poster', `Will not post: ${row.file_name} — ${out.note}`);
+  }
 }
 
 // Global single-flight lock: only ONE video may be uploading/posting at any moment
@@ -186,15 +232,15 @@ async function doProcessRow(row, opts = {}) {
   if (!serverMode) {
     const resolved = await resolvePageAcrossAccounts(row.page_id, row.user_id);
     if (!resolved) {
-      await pool.query(`update queue set status = 'failed', error = 'Page not connected — reconnect its account token' where id = $1`, [row.id]);
-      notifyChannels('Easy FB Poster', `Failed: ${row.file_name} - page not connected`);
+      const err = new Error('page not connected'); err.pageDisconnected = true;
+      await handleFailure(row, err);
       return true;
     }
     pageToken = resolved.pageToken;
   }
   if (!fs.existsSync(row.file_path)) {
-    await pool.query(`update queue set status = 'failed', error = 'Video file not found - check folder path' where id = $1`, [row.id]);
-    notifyChannels('Easy FB Poster', `Failed: ${row.file_name} - video file not found`);
+    const err = new Error('video file not found'); err.missingFile = true;
+    await handleFailure(row, err);
     return true;
   }
 
@@ -203,8 +249,8 @@ async function doProcessRow(row, opts = {}) {
     const probe = await validateVideo(row.file_path);
     if (probe?.landscape) videoWarn = ' (landscape video — crops to 9:16)';
   } catch (err) {
-    await pool.query(`update queue set status = 'failed', error = $2 where id = $1`, [row.id, String(err.message || err).slice(0, 500)]);
-    notifyChannels('Easy FB Poster', `Failed: ${row.file_name} - ${String(err.message || err).slice(0, 120)}`);
+    const e = new Error(String(err.message || err)); e.invalidVideo = true;
+    await handleFailure(row, e);
     return true;
   }
 
@@ -283,17 +329,7 @@ async function doProcessRow(row, opts = {}) {
       return true;
     }
     const resume = lastSession || (err?.videoId ? { videoId: err.videoId, offset: err.offset || 0, sessionAt: err.sessionAt || Date.now() } : null);
-    if (resume) {
-      await pool.query(
-        `update queue set status = 'failed', error = $2,
-         upload_video_id = $3, upload_offset = $4, upload_session_at = $5
-         where id = $1`,
-        [row.id, String(err.message || err).slice(0, 500), resume.videoId, resume.offset, new Date(resume.sessionAt).toISOString()]
-      );
-    } else {
-      await pool.query(`update queue set status = 'failed', error = $2 where id = $1`, [row.id, String(err.message || err).slice(0, 500)]);
-    }
-    notifyChannels('Easy FB Poster', `Failed: ${row.file_name} - ${String(err.message || err).slice(0, 120)}`);
+    await handleFailure(row, err, resume);
   }
   return true;
 }
@@ -323,25 +359,8 @@ async function postViaServer(row, pageId, videoWarn) {
     await logPosted(row, viewUrl);
     await cleanupAfterPost(row);
   } catch (err) {
-    const msg = String(err.message || err);
-    if (err.insufficientCredits || err.status === 402) {
-      await pool.query(
-        `update queue set status = 'failed', error = 'Insufficient credits — buy more to keep posting' where id = $1`,
-        [row.id]
-      );
-      notifyChannels('Easy FB Poster', `Out of credits — ${row.file_name} not posted. Buy more credits.`);
-      return true;
-    }
-    if (err.status === 401) {
-      await pool.query(
-        `update queue set status = 'failed', error = 'Not logged in to license server — log in and retry' where id = $1`,
-        [row.id]
-      );
-      notifyChannels('Easy FB Poster', `Login required — ${row.file_name} not posted.`);
-      return true;
-    }
-    await pool.query(`update queue set status = 'failed', error = $2 where id = $1`, [row.id, msg.slice(0, 500)]);
-    notifyChannels('Easy FB Poster', `Failed: ${row.file_name} - ${msg.slice(0, 120)}`);
+    // classifyFailure already understands 401/402 from the license server.
+    await handleFailure(row, err);
   }
   return true;
 }
@@ -349,12 +368,21 @@ async function postViaServer(row, pageId, videoWarn) {
 async function runDue() {
   // Don't start a new cycle while one post is still uploading.
   if (isPosting()) return;
-  // Cleanup stuck 'processing' posts. 30 min is safe for large (2GB) resumable uploads;
-  // a shorter window could mark a still-uploading video as failed and cause a re-post.
-  await pool.query(
-    `update queue set status = 'failed', error = 'Timeout - retry manually'
-     where status = 'processing' and started_at < now() - interval '30 minutes'`
+  // A crash or a closed app mid-upload leaves the row in 'processing'. 30 minutes is
+  // generous for a 2GB resumable upload and also stops a second running instance
+  // having its live row taken away. Anything older is a dead attempt: it goes
+  // through the same outcome path as any other failure, so it is retried at the end
+  // of the schedule instead of being silently parked with "retry manually".
+  const { rows: stuck } = await pool.query(
+    `select * from queue where status = 'processing' and started_at < now() - interval '30 minutes'`
   );
+  for (const row of stuck) {
+    const err = new Error('The upload stopped responding — the app may have been closed while posting');
+    const session = row.upload_video_id
+      ? { videoId: row.upload_video_id, offset: Number(row.upload_offset || 0), sessionAt: row.upload_session_at }
+      : null;
+    await handleFailure(row, err, session);
+  }
   // Find (user, page) pairs that currently have due videos. Limits and anti-burst
   // spacing are enforced PER PAGE so a busy page never starves or bursts another.
   const { rows: groups } = await pool.query(
@@ -445,4 +473,4 @@ async function postNow(rowId) {
   if (!took) throw new Error('Row is already being processed');
 }
 
-module.exports = { startScheduler, runDue, postNow, processRow, isPosting };
+module.exports = { startScheduler, stopScheduler, runDue, postNow, processRow, isPosting };

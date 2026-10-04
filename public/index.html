@@ -373,8 +373,11 @@
           <div id="progressWrap" class="hidden"><div id="progressBar"></div></div>
 
           <div class="row-between" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border,#2a2a2a);">
-            <label style="flex:1;">🔗 Sync folder for this page (auto-imports new videos every 5 min)
+            <label style="flex:1;">🔗 Sync folder for this page (new videos join automatically as old ones post)
               <input type="text" id="syncFolder" placeholder="D:\videos\auto-sync" autocomplete="off">
+            </label>
+            <label style="margin-left:12px;white-space:nowrap;">Videos in the queue at a time
+              <input type="number" id="importBatchSize" min="1" max="200" step="1" value="25" style="width:80px;">
             </label>
           </div>
           <div class="row-between" style="margin-top:8px;">

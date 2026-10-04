@@ -14,6 +14,7 @@ const DEFAULT_SETTINGS = {
   sync_folder: '',
   timezone: 'Europe/London',
   ai_prompt: '',
+  import_batch_size: require('./importWindow.cjs').DEFAULT_IMPORT_BATCH,
 };
 
 const AI_MODELS = ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b'];
@@ -103,6 +104,7 @@ function mergeSettings(row) {
     sync_folder: typeof r.sync_folder === 'string' ? r.sync_folder : DEFAULT_SETTINGS.sync_folder,
     timezone: validTimezone(r.timezone) ? r.timezone : DEFAULT_SETTINGS.timezone,
     ai_prompt: typeof r.ai_prompt === 'string' ? r.ai_prompt.slice(0, 2000) : DEFAULT_SETTINGS.ai_prompt,
+    import_batch_size: require('./importWindow.cjs').normalizeBatchSize(r.import_batch_size),
   };
 }
 
