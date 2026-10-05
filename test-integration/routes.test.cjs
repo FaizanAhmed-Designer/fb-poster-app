@@ -325,9 +325,27 @@ test('the vision model a page picked is stored per page and comes back unchanged
 
   const junk = await setSettings({ pageId: PAGE, ...SETTINGS, ai_vision_model: 'not a model; set ai_api_key' });
   assert.equal(junk.status, 200, 'a bad model id is not a reason to refuse the whole save');
+  assert.equal(junk.json.ok, true, 'and the save answers that it saved - only the one unusable field was dropped');
   const after = await app.api('GET', `/api/settings?pageId=${PAGE}`);
   assert.equal(after.json.ai_vision_model, '', 'it is dropped to the app default instead of stored');
-  assert.doesNotMatch(after.json.ai_vision_model, /;/);
+  // The contract used to end with `assert.doesNotMatch(after.json.ai_vision_model, /;/)`, which
+  // could not fail: the line above already pins that same field to '', and '' has no semicolon.
+  // What can actually break is WHERE the drop happens. mergeSettings hides a bad value on every
+  // read, so this green '' is also exactly what a database that kept `not a model; set ai_api_key`
+  // in the column looks like from the API - and the next build that stops hiding it sends that
+  // text to the provider as a model name. So the row is asked directly.
+  const db = await app.db();
+  try {
+    const stored = await db.query(
+      'select ai_vision_model, ai_model, timezone, import_batch_size from page_settings where page_id = $1', [PAGE]);
+    assert.equal(stored.rowCount, 1, 'the settings row this save wrote is really in the database');
+    assert.equal(stored.rows[0].ai_vision_model, '', 'the rejected id is not sitting in the column, waiting for a read that shows it');
+    assert.doesNotMatch(stored.rows[0].ai_model, /;/, 'and it did not leak into the model field beside it');
+    assert.equal(stored.rows[0].timezone, SETTINGS.timezone, 'one refused field did not reset the page timezone');
+    assert.equal(Number(stored.rows[0].import_batch_size), SETTINGS.import_batch_size, 'or the import window the same save carried');
+  } finally {
+    await db.end().catch(() => {});
+  }
 });
 
 test('a caption-owner save the database cannot answer is a JSON error, not a hung request', async () => {

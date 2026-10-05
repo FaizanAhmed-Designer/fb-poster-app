@@ -9,6 +9,23 @@ const html = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
 const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
 const server = fs.readFileSync(path.join(ROOT, 'server.cjs'), 'utf8');
 
+// The client's reason -> sentence map, read out of the source it lives in. public/app.js is a
+// browser script, not a module, so this is the only way to ask the map what it holds - and the
+// alternative (a hand-typed copy of the eight reasons in this file) is exactly the drift these
+// tests exist to catch. Entries are one per line:
+//   'reason': { why: 'the fact', action: 'the door', needs: 'box' },
+function captionMapEntries() {
+  const at = appjs.indexOf('const CAPTION_REASON_SENTENCES');
+  if (at < 0) return [];
+  const block = appjs.slice(at, appjs.indexOf('\n};', at));
+  return [...block.matchAll(/'([a-z-]+)':\s*\{(.*)\},?/g)].map((m) => ({
+    reason: m[1],
+    why: (m[2].match(/why:\s*'([^']*)'/) || [])[1] || '',
+    action: (m[2].match(/action:\s*'([^']*)'/) || [])[1] || '',
+    needs: (m[2].match(/needs:\s*'([^']*)'/) || [])[1] || '',
+  }));
+}
+
 test('the guide asks for the five stages in the order the owner described', () => {
   const order = ['Pick your timezone', 'Choose the folder', 'videos in the queue', 'Check the token', 'Start auto-pilot'];
   const at = order.map(s => appjs.indexOf(s));
@@ -88,7 +105,7 @@ test('the row-level note takes the ratified reason map with it instead of re-der
   assert.doesNotMatch(helper, /\$\{reason\}/, 'the machine word must not become the message');
 
   const row = appjs.slice(appjs.indexOf('function captionWarnHtml'), appjs.indexOf('function renderQueueList'));
-  assert.match(row, /captionSentence\(r\.caption_reason\)/, 'the row shows the map sentence for this row reason');
+  assert.match(row, /captionSentence\(r\.caption_reason,\s*doors\)/, 'the row shows the map sentence for this row reason, with the doors this row renders');
   assert.doesNotMatch(row, /\$\{r\.caption_reason\}/, 'and never the raw column');
   assert.match(row, /esc\(seen\)/, 'seen is model-supplied text and goes through esc()');
   assert.match(row, /if \(r\.caption\)/, 'a row that already carries a caption gets no lecture');
@@ -96,6 +113,50 @@ test('the row-level note takes the ratified reason map with it instead of re-der
   assert.match(row, /data-act="capfix"/, 'with its own save button, not a hidden second door');
   assert.match(appjs.slice(appjs.indexOf('function rowHtml'), appjs.indexOf('function renderQueueList')), /captionWarnHtml\(r\)/,
     'the note is rendered inside the existing row, from the columns select * already returns');
+});
+
+test('a refusal line never promises a door the row does not draw', () => {
+  // The flagship state of this feature: a row that carries a visible caption AND a failed last
+  // attempt. The note says what the attempt was and, by construction, draws NO input ("leave the
+  // box alone"). A sentence ending "- type one line below instead" there - or on a posted row,
+  // where neither the input nor the 🤖 AI button exists - instructs the owner to type into a box
+  // that is not on the screen, which is the one contradiction this UI must not produce.
+  const entries = captionMapEntries();
+  assert.equal(entries.length, 8, 'the map holds one entry per ratified reason, with its door named');
+  for (const { reason, why, action, needs } of entries) {
+    // The gated half is `action`. An instruction smuggled into `why` would be printed whatever
+    // the row renders, which is how the bug came back while every sentence still looked correct.
+    assert.doesNotMatch(why, /type one line|ask for it|ask again|try again|below instead/i,
+      `${reason} hides an instruction in the half of the sentence that is never gated`);
+    if (action) {
+      assert.ok(['box', 'ask', 'settings'].includes(needs),
+        `${reason} names an action without naming the door it needs, so it can never be dropped`);
+    }
+  }
+
+  const row = appjs.slice(appjs.indexOf('function captionWarnHtml'), appjs.indexOf('function renderQueueList'));
+  const doors = row.match(/const doors = \{([^}]*)\}/);
+  assert.ok(doors, 'the row decides which doors it renders before it writes any sentence');
+  assert.match(doors[1], /ask:\s*editable/, 'ask is the AI button, which rowHtml gives only to queued and failed rows');
+  assert.match(doors[1], /box:\s*editable && !r\.caption/, 'box is the one-line input, drawn only under a row with no caption');
+  assert.ok(row.indexOf('const doors') < row.indexOf('if (r.caption)'), 'decided once, so the stale branch cannot forget it');
+  assert.match(row, /captionSentence\(r\.caption_reason,\s*doors\)/, 'both branches write the sentence from those doors');
+  // The toast is the map's other reader and calls it with no doors on purpose: that line fires
+  // from the AI button the owner has just pressed, on a row that carries its own caption box.
+  assert.match(row, /captionOwnerLine\(r\.caption_source\)/, 'the stale line still attributes the caption it is showing');
+});
+
+test('the client sentence map is derived from the server reason set, in both directions', () => {
+  // Nothing else connects the eight reasons captionCompose will answer with to the sentences the
+  // owner reads. A ninth reason added server-side would still render - as the generic fallback,
+  // which is never blank but is not actionable either, and actionability is the entire point.
+  const { GROUND_REASONS } = require(path.join(ROOT, 'captionCompose.cjs'));
+  const keys = captionMapEntries().map(e => e.reason);
+  assert.equal(keys.length, GROUND_REASONS.size, 'one client sentence per server reason, no more');
+  assert.deepEqual([...keys].sort(), [...GROUND_REASONS].sort(),
+    'the client map and the ratified reason set are the same eight names');
+  // the fallback exists, and it is a sentence rather than the machine word
+  assert.match(appjs, /CAPTION_NO_SENTENCE\s*=\s*\{[^}]*why:\s*'[^']{15,}/, 'an unknown reason still gets words');
 });
 
 test('a caption and a failed attempt are two facts about two different things', () => {
@@ -114,15 +175,36 @@ test('a caption and a failed attempt are two facts about two different things', 
 
 test('the model dropdowns list what the account offers, and say so when they cannot', () => {
   const fill = appjs.slice(appjs.indexOf('function fillModelSelect'), appjs.indexOf('function renderAiModels'));
-  assert.ok(fill.length > 100, 'one helper fills a model select');
+  assert.ok(fill.includes('sel.innerHTML') && fill.length > 300, 'one helper builds the option list');
   assert.match(fill, /esc\(m\)/, 'a model id arrives from the provider: it is escaped like every other foreign string');
-  assert.match(fill, /not on this account|sees the video/, 'a saved model the account no longer offers is shown AS wrong, not quietly swapped');
   const render = appjs.slice(appjs.indexOf('function renderAiModels'), appjs.indexOf('async function loadAiModels'));
   assert.match(render, /\$\('aiModel'\)/, 'the text-model select is populated too, not only the new one');
   assert.match(render, /\$\('aiVisionModel'\)/);
   assert.match(render, /no-api-key/, 'with no key the note says so instead of showing a list that lies');
   assert.match(appjs, /ai_vision_model: \$\('aiVisionModel'\)/, 'the chosen vision model is part of what is saved');
   assert.match(appjs, /loadAiModels\(/, 'and the list is asked wherever settings are fetched');
+});
+
+test('the wrong-saved-model marker is a claim about the account, and only the account may make it', () => {
+  const fill = appjs.slice(appjs.indexOf('function fillModelSelect'), appjs.indexOf('function renderAiModels'));
+  // Asserted one at a time. The contract used to be `not on this account|sees the video`, and
+  // " (sees the video)" is emitted by the very same line for the vision model, so the alternation
+  // was unfalsifiable: deleting the marker - the whole reason a stale saved model is shown instead
+  // of swapped - left the suite green.
+  assert.match(fill, /not on this account/, 'a saved model the account no longer offers is shown AS wrong, not quietly swapped');
+  assert.match(fill, /\(sees the video\)/, 'and the model that reads the clip is labelled as the one that reads it');
+
+  const lines = fill.split('\n').filter(l => l.includes('not on this account'));
+  assert.equal(lines.length, 1, 'exactly one expression prints the marker, so exactly one gate covers it');
+  assert.match(lines[0], /listed\s*&&/, 'and it prints only while the named gate is open');
+  const gate = fill.match(/const listed = ([^;]+);/);
+  assert.ok(gate, 'the gate is one flag, decided where both lists are in hand');
+  // models.length is what the ACCOUNT returned; list.length counts the options about to be drawn,
+  // which the saved-but-unofferable name has already made non-zero. A gate on the rendered list
+  // would mark a single saved name "not on this account" from an account that said nothing at all.
+  assert.match(gate[1], /models\.length\s*>\s*0/, 'the gate asks the account list, never the rendered option list');
+  assert.match(gate[1], /&&/, 'as a conjunct with the rest, not on its own');
+  assert.match(fill, /!models\.includes\(m\)/, 'and it fires only for a name the account did not return');
 });
 
 test('the settings markup no longer hardcodes a model this account may not have', () => {
@@ -171,19 +253,9 @@ test('nothing in the caption UI can hold a reel back', () => {
   assert.match(qrow, /data-act="now"/, 'Post Now is still there beside it');
 });
 
-test('the frames the captions write are pruned by the pass that already runs', () => {
-  // RULING-19: frameExtract puts JPEGs under <data dir>/frames/ and nothing deleted them, so a
-  // busy page grows forever. The fix hooks the existing daily retention pass - it must not add a
-  // second scheduler and must not add a setting nobody asked for.
-  const pass = server.slice(server.indexOf('async function runRetention()'), server.indexOf('function startRetention'));
-  assert.ok(pass.length > 200, 'the retention pass was found');
-  assert.match(pass, /retention\.pruneFramesDir\(/, 'deletion goes through the tested pruner, not an ad-hoc loop');
-  assert.match(pass, /captionFramesDir\(\)/, 'and it prunes the directory the caption writer actually writes to');
-  assert.match(pass, /retentionDays: limits\.retentionDays/, 'with the window the pass already normalised - no new setting');
-  assert.doesNotMatch(pass, /setInterval|setTimeout/, 'the prune adds no timer of its own');
-  assert.equal((server.match(/startFramesPrune|framesPruneTimer|pruneFrames\(\)/g) || []).length, 0,
-    'no second scheduler for frames');
-});
+// The frames-prune contract lives in test/retention.test.cjs, next to the module it prunes with:
+// it is the daily retention pass's subject, not the setup guide's, and asserting the same
+// runRetention slice in two files is how one edit ends up needing two green tests to agree.
 
 // ---------- The retired default (Task 8) ----------
 // Measured against the owner's Groq account on 2026-10-04: `llama-3.3-70b-versatile` was the
@@ -215,11 +287,17 @@ test('the dead-default repair is an appended v11, not an edit inside a migration
   // Only executable statements are compared: the retired name appears in explanatory comments,
   // and a comment is not what runs against the owner's database.
   const sqlOf = (chunk) => chunk.split(/\r?\n/).filter((l) => /^\s*await p\.query\(/.test(l)).join('\n');
-  const before = sqlOf(entries.slice(0, entries.length - 1).join('\n'));
+  // The repair is version 11, index 10; everything already applied to the owner's database is
+  // the ten entries before it. That index must stay a literal: `entries.length - 1` looks
+  // equivalent, but the day someone appends v12 it starts INCLUDING v11 - whose own WHERE
+  // clause names the retired model - so this guard would fail on correct code and get deleted
+  // by whoever tripped it. A guard that fires on legitimate work is not a guard.
+  const REPAIR_INDEX = 10;
+  const before = sqlOf(entries.slice(0, REPAIR_INDEX).join('\n'));
   assert.ok(!before.includes('llama-3.3-70b-versatile'),
     'no already-applied migration may be edited to write the retired model - append a version instead');
 
-  const repair = sqlOf(entries[10]);
+  const repair = sqlOf(entries[REPAIR_INDEX]);
   assert.match(repair, /update settings set ai_model = 'openai\/gpt-oss-120b' where ai_model = 'llama-3\.3-70b-versatile'/,
     'v11 must move the rows the changed defaults cannot reach');
   assert.match(repair, /update page_settings set ai_model = 'openai\/gpt-oss-120b' where ai_model = 'llama-3\.3-70b-versatile'/);

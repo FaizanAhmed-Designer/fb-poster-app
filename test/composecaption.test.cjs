@@ -812,7 +812,12 @@ test('the queue client reports a refusal as a refusal, and does not blank the ow
   // both - so the window is measured from the end of the handler rather than guessed. The
   // assertions are ordering assertions; a wider window cannot make one of them pass by accident,
   // because both searched strings occur only inside this handler.
-  const handler = appjs.slice(at, appjs.indexOf("data-act=capfix", at));
+  // The end must be *found after* the start: an unguarded `indexOf` returning -1 turns
+  // `slice(at, -1)` into "the rest of the file", and every ordering claim below would still pass
+  // while testing nothing about this handler.
+  const capfixAt = appjs.indexOf('data-act=capfix', at);
+  assert.ok(capfixAt > at, 'the capfix binding follows the AI request, so the handler has a real end');
+  const handler = appjs.slice(at, capfixAt);
   const refusal = handler.search(/if\s*\(\s*!r\.ok\s*\)/);
   assert.ok(refusal > -1, 'the handler must branch on the answer: a 200 with ok:false is a refusal, not a success');
   const successToast = handler.indexOf('AI caption generated');
@@ -829,7 +834,10 @@ test('every ratified reason has a sentence the client can show, including captio
   assert.ok(at > -1, 'the client carries the reason -> sentence map');
   const block = appjs.slice(at, appjs.indexOf('};', at));
   for (const reason of GROUND_REASONS) {
-    assert.match(block, new RegExp(`'${reason}'\\s*:\\s*'[^']{15,}`), `'${reason}' would render blank or a bare machine word`);
+    // `why` is the half that is printed whatever the row renders, so it is the half that must
+    // never be empty - the entry shape is `{ why, action?, needs? }` (see the doors contract in
+    // test/setupguide.test.cjs for why the action is separable at all).
+    assert.match(block, new RegExp(`'${reason}'\\s*:\\s*\\{\\s*why:\\s*'[^']{15,}`), `'${reason}' would render blank or a bare machine word`);
   }
   assert.equal(GROUND_REASONS.size, 8, 'the ratified set is eight, and the map must cover all of them');
 });

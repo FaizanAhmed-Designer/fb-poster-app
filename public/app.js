@@ -41,22 +41,36 @@ function debounce(fn, ms) {
 // AI button and the note on the row both read it through captionSentence(), because a second map
 // is how a reason arrives at an owner as a bare machine word. `detail` is already scrubbed and
 // capped by the server, and `seen` is model text - neither is ever trusted into HTML unescaped.
+//
+// Each entry is split in two on purpose. `why` is the fact and is always printed. `action` is a
+// door the owner can still use - the one-line box, the 🤖 AI button, the Settings card - and it is
+// printed only by a surface that draws that door, because a sentence telling someone to "type one
+// line below instead" under a note that deliberately draws no box is two facts on the same row
+// contradicting each other. `needs` names which door the action is, so the gate is data and not a
+// guess made after the string was built.
 const CAPTION_REASON_SENTENCES = {
-  'no-ffmpeg': 'No video reader was found on this machine, so nothing could be looked at - install ffmpeg and ask again',
-  'missing-file': 'The video file is gone from the folder, so there was nothing to look at',
-  'unreadable-video': 'That video file could not be read - it may be corrupt, or still being copied',
-  'no-frames': 'No picture could be taken from that video, so there was nothing to describe',
-  'no-api-key': 'No AI key is saved, so no caption was attempted - add your Groq key in Settings',
-  'provider-error': 'The AI service did not answer, so no caption was written - try again shortly',
-  'not-grounded': 'What it wrote did not match what it saw, so it was thrown away - type one line below instead',
-  'caption-timeout': 'This clip used up the caption time for this run - ask for it on its own',
+  'no-ffmpeg': { why: 'No video reader was found on this machine, so nothing could be looked at', action: 'install ffmpeg and ask again', needs: 'ask' },
+  'missing-file': { why: 'The video file is gone from the folder, so there was nothing to look at' },
+  'unreadable-video': { why: 'That video file could not be read - it may be corrupt, or still being copied' },
+  'no-frames': { why: 'No picture could be taken from that video, so there was nothing to describe' },
+  'no-api-key': { why: 'No AI key is saved, so no caption was attempted', action: 'add your Groq key in Settings', needs: 'settings' },
+  'provider-error': { why: 'The AI service did not answer, so no caption was written', action: 'try again shortly', needs: 'ask' },
+  'not-grounded': { why: 'What it wrote did not match what it saw, so it was thrown away', action: 'type one line below instead', needs: 'box' },
+  'caption-timeout': { why: 'This clip used up the caption time for this run', action: 'ask for it on its own', needs: 'ask' },
 };
-const CAPTION_NO_SENTENCE = 'No caption was written for this clip';
+const CAPTION_NO_SENTENCE = { why: 'No caption was written for this clip' };
+// Every door open: what a surface gets when it does not say which doors it draws.
+const CAPTION_ALL_DOORS = { box: true, ask: true, settings: true };
 
 // The one reader of the map. An unrecognised reason - one a newer build invented - still gets a
 // sentence, because the alternative is printing `not-grounded` at a person who cannot read it.
-function captionSentence(reason) {
-  return CAPTION_REASON_SENTENCES[reason] || CAPTION_NO_SENTENCE;
+// `can` is the calling surface's doors; the row passes them, and the toast calls this with none
+// because it fires from the button the owner has just pressed, on a row that carries its own
+// caption box.
+function captionSentence(reason, can) {
+  const line = CAPTION_REASON_SENTENCES[reason] || CAPTION_NO_SENTENCE;
+  const doors = can || CAPTION_ALL_DOORS;
+  return line.action && doors[line.needs] ? `${line.why} - ${line.action}` : line.why;
 }
 
 function captionRefusalMessage(r) {
@@ -1542,16 +1556,23 @@ function captionWarnHtml(r) {
   const saw = seen
     ? `<details class="saw"><summary>What the app saw</summary><p>${esc(seen)}</p></details>`
     : '';
+  // Which doors this row actually renders, decided before a single word is written. `ask` is the
+  // 🤖 AI button and `box` is the one-line input, and rowHtml gives both only to a queued or
+  // failed row - the input not even to a row that already carries a caption. The sentence is then
+  // written against them, so this note can never tell the owner to type into a box that this same
+  // function decided not to draw.
+  const editable = r.status === 'queued' || r.status === 'failed';
+  const doors = { ask: editable, settings: true, box: editable && !r.caption };
   if (r.caption) {
     // The caption is not missing, so there is nothing to fix and no lecture to give: say what the
-    // failed attempt was, and leave the box alone.
+    // failed attempt was, and leave the box alone - which is also why no sentence here may
+    // advertise one.
     return `<div class="caption-warn stale">
-      <p class="why">${captionOwnerLine(r.caption_source)} The last attempt did not produce a caption: ${captionSentence(r.caption_reason)}.</p>${saw}
+      <p class="why">${captionOwnerLine(r.caption_source)} The last attempt did not produce a caption: ${captionSentence(r.caption_reason, doors)}.</p>${saw}
     </div>`;
   }
-  const editable = r.status === 'queued' || r.status === 'failed';
   return `<div class="caption-warn">
-    <p class="why">${captionSentence(r.caption_reason)}.</p>${saw}${editable ? `
+    <p class="why">${captionSentence(r.caption_reason, doors)}.</p>${saw}${editable ? `
     <div class="caption-fix">
       <input type="text" maxlength="300" data-field="owner-caption" placeholder="What is this clip about? One line." aria-label="Caption for this clip">
       <button type="button" class="ghost" data-act="capfix">Save caption</button>

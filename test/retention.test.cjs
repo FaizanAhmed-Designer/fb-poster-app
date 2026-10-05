@@ -192,10 +192,19 @@ test('frames: the window the backups already use is the window frames use', () =
 });
 
 test('frames: runRetention is the only thing that prunes them, and it reports how many went', () => {
+  // RULING-19: frameExtract puts JPEGs under <data dir>/frames/ and nothing deleted them, so a
+  // busy page grows forever. The fix hooks the existing daily retention pass - it must not add a
+  // second scheduler and must not add a setting nobody asked for. This is the only copy of that
+  // contract: it used to be asserted on the same runRetention slice in test/setupguide.test.cjs
+  // too, and one prune claim in two files is one prune claim that can drift.
   const pass = server.slice(server.indexOf('async function runRetention()'), server.indexOf('function startRetention'));
-  assert.match(pass, /const frames = retention\.pruneFramesDir\(/);
+  assert.ok(pass.length > 200, 'the retention pass was found');
+  assert.match(pass, /const frames = retention\.pruneFramesDir\(/, 'deletion goes through the tested pruner, not an ad-hoc loop');
   assert.match(pass, /dir: captionFramesDir\(\)/, 'the same directory captionCompose hands the decoder');
-  assert.match(pass, /retentionDays: limits\.retentionDays/);
+  assert.match(pass, /retentionDays: limits\.retentionDays/, 'with the window the pass already normalised - no new setting');
   assert.match(pass, /framesDeleted/, 'the daily summary counts them, so an owner can see the prune happened');
   assert.doesNotMatch(pass, /catch\s*\{\s*\}/, 'a prune that fails is not swallowed silently');
+  assert.doesNotMatch(pass, /setInterval|setTimeout/, 'the prune adds no timer of its own');
+  assert.equal((server.match(/startFramesPrune|framesPruneTimer|pruneFrames\(\)/g) || []).length, 0,
+    'no second scheduler for frames, anywhere in the file');
 });
