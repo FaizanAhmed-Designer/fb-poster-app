@@ -1,0 +1,37 @@
+# The point of this file is the first three entries. A container image is pushed to a
+# registry and pulled by a machine the owner does not control; anything in it outlives
+# the deploy.
+.env
+.env.local
+*.pem
+*.key
+
+# Local state. uploads/ and backups/ hold the owner's videos and database dumps, and
+# logs/ can hold tokens that were in a request line.
+node_modules/
+uploads/
+backups/
+logs/
+frames/
+hash-cache.json
+*.log
+
+# Operator backend, desktop packaging, and the binaries neither belongs in a public
+# image. tools/bin holds a 100 MB ffmpeg.exe for Windows.
+license-server/
+installer/
+tools/
+superpowers/
+.superpowers/
+
+# The hermetic suite must stay out of anything that gets published; a copy of the
+# desktop app's staged payload also sitting here invites a stale build to ship.
+test/
+test-integration/
+installer/build/
+docs/
+_archive/
+.git/
+.gitignore
+*.md
+!README.md

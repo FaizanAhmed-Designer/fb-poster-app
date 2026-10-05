@@ -9,16 +9,56 @@ const { spawnSync } = require('child_process');
 // own DOTENV_CONFIG_PATH names - which is how a "scratch" harness once wiped a real dev
 // database. override:false keeps an explicitly set process.env in charge.
 try {
-  require('dotenv').config({ path: process.env.DOTENV_CONFIG_PATH, override: false });
+  // quiet: dotenv 17 prints an advisory line to stdout on every load. This module is
+  // required by tools and harnesses that parse stdout, and an installed app's log has
+  // no business carrying a vendor's rotating tagline.
+  require('dotenv').config({ path: process.env.DOTENV_CONFIG_PATH, override: false, quiet: true });
 } catch { /* dotenv is a runtime dependency; if it is missing the env vars must be set */ }
 
-const PG = {
-  host: process.env.PG_HOST || '127.0.0.1',
-  port: Number(process.env.PG_PORT || 5433),
-  user: process.env.PG_USER || 'outreachpro',
-  password: process.env.PG_PASSWORD || 'outreachpro',
-  database: process.env.PG_DATABASE || 'fb_poster',
-};
+// A hosted PostgreSQL (Kooyeb, Neon, Supabase, Railway) hands the app one
+// DATABASE_URL rather than five separate PG_* variables. Parse it when present,
+// but let explicit PG_* still win, because the local installer writes those and a
+// half-set URL must never silently redirect a desktop install at someone else's
+// database.
+function pgConfigFromEnv() {
+  const url = String(process.env.DATABASE_URL || '').trim();
+  const fromUrl = url ? parseDatabaseUrl(url) : null;
+  const base = {
+    host: '127.0.0.1',
+    port: 5433,
+    user: 'outreachpro',
+    password: 'outreachpro',
+    database: 'fb_poster',
+  };
+  const picked = (key) => process.env[`PG_${key.toUpperCase()}`]
+    || (fromUrl && fromUrl[key])
+    || base[key];
+  return {
+    host: picked('host'),
+    port: Number(picked('port')),
+    user: picked('user'),
+    password: picked('password'),
+    database: picked('database'),
+  };
+}
+
+// postgres://user:pass@host:port/db?sslmode=require  (and postgresql://)
+function parseDatabaseUrl(url) {
+  const m = /^postgres(?:ql)?:\/\/([^@/]*@)?.+$/i.exec(url);
+  if (!m) throw new Error('DATABASE_URL is not a postgres:// connection string');
+  let parsed;
+  try { parsed = new URL(url); } catch { throw new Error('DATABASE_URL could not be parsed'); }
+  const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+  return {
+    host: decode(parsed.hostname) || undefined,
+    port: parsed.port ? Number(parsed.port) : undefined,
+    user: parsed.username ? decode(parsed.username) : undefined,
+    password: parsed.password ? decode(parsed.password) : undefined,
+    database: decode(parsed.pathname.replace(/^\//, '')) || undefined,
+  };
+}
+
+const PG = pgConfigFromEnv();
 
 const pool = new Pool({ ...PG, max: 10, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000, keepAlive: true });
 pool.on('error', (err) => {
@@ -392,4 +432,4 @@ async function releaseInstanceLock(handle) {
   try { handle.client.release(); } catch { /* already gone */ }
 }
 
-module.exports = { pool, init, advisoryLockKey, acquireInstanceLock, releaseInstanceLock };
+module.exports = { pool, init, advisoryLockKey, acquireInstanceLock, releaseInstanceLock, parseDatabaseUrl };

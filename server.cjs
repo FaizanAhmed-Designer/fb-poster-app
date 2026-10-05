@@ -3,7 +3,10 @@ const fs = require('fs');
 const crypto = require('crypto');
 const express = require('express');
 const multer = require('multer');
-require('dotenv').config({ path: process.env.DOTENV_CONFIG_PATH, override: true });
+// quiet: dotenv 17 prints a promotional one-liner to stdout on every load. This process
+// is supervised, its stdout goes into app.log, and a helper script that reads a child's
+// stdout as data would read that line as data.
+require('dotenv').config({ path: process.env.DOTENV_CONFIG_PATH, override: true, quiet: true });
 
 // An installed bundle keeps uploads/backups/logs in %LOCALAPPDATA%\FBPoster via
 // the provisioned .env, which the Start Menu shortcut passes as DOTENV_CONFIG_PATH.
@@ -56,6 +59,52 @@ process.on('SIGHUP', () => gracefulShutdown('SIGHUP'));
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
+
+// ---------------------------------------------------------------------------
+// Public-binding guard.
+//
+// This app has no login, deliberately: on a desktop it binds 127.0.0.1, so the
+// only thing on the other side of the socket is the owner's own browser. On a
+// hosted service that assumption is false - /api/queue, "Post Now", delete and
+// settings are all unauthenticated, so anyone who finds the URL can post to the
+// owner's Facebook pages or empty the queue. Bound to anything but loopback, the
+// app therefore requires a username and password, and refuses to start without
+// them rather than coming up open for the few seconds someone spends noticing.
+//
+// Three paths stay open on purpose: /health and /ready, which the platform's probe
+// needs and which reveal nothing, and /privacy and /terms, which Facebook's app
+// review fetches anonymously and rejects the app for not serving.
+const PUBLIC_BIND = (() => {
+  const h = String(process.env.HOST || '127.0.0.1').trim().toLowerCase();
+  return !(h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]');
+})();
+const PUBLIC_USER = String(process.env.PUBLIC_USER || 'admin');
+const PUBLIC_PASSWORD = String(process.env.PUBLIC_PASSWORD || '');
+const PUBLIC_OPEN = PUBLIC_BIND && !PUBLIC_PASSWORD;
+const PUBLIC_EXEMPT = new Set(['/health', '/ready', '/privacy', '/terms']);
+
+function sameSecret(a, b) {
+  const ba = Buffer.from(String(a), 'utf8');
+  const bb = Buffer.from(String(b), 'utf8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+app.use((req, res, next) => {
+  if (!PUBLIC_BIND || PUBLIC_EXEMPT.has(req.path)) return next();
+  const header = String(req.headers.authorization || '');
+  const m = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(header);
+  if (m) {
+    let decoded = '';
+    try { decoded = Buffer.from(m[1], 'base64').toString('utf8'); } catch { decoded = ''; }
+    const split = decoded.indexOf(':');
+    const user = split < 0 ? '' : decoded.slice(0, split);
+    const pass = split < 0 ? '' : decoded.slice(split + 1);
+    if (sameSecret(user, PUBLIC_USER) && sameSecret(pass, PUBLIC_PASSWORD)) return next();
+  }
+  res.set('WWW-Authenticate', 'Basic realm="FB Poster", charset="UTF-8"');
+  return res.status(401).json({ error: 'This FB Poster is hosted, so it needs the password set in the app settings.' });
+});
 
 // Express 4 never forwards a rejected async handler to next(err): an await that
 // throws outside a try/catch leaves the response unsent until server.timeout
@@ -1908,10 +1957,20 @@ init().then(async () => {
     process.exit(3);
   }
   console.log('[FB-POSTER] DB init OK, starting HTTP server...');
+  // Refuse before listening, not after: an instance that comes up open for the few
+  // seconds it takes someone to notice is still an instance that was open.
+  if (PUBLIC_OPEN) {
+    console.error('[FB-POSTER] REFUSING TO START: bound to ' + HOST + ' with no PUBLIC_PASSWORD set.');
+    console.error('[FB-POSTER] Every route here posts to Facebook, deletes and edits settings, and none of them');
+    console.error('[FB-POSTER] has a login - that is safe on 127.0.0.1 and not safe anywhere else.');
+    console.error('[FB-POSTER] Set PUBLIC_PASSWORD (and PUBLIC_USER, default "admin") to run this hosted.');
+    await pool.end().catch(() => {});
+    process.exit(4);
+  }
   httpServer = app.listen(PORT, HOST, () => {
     console.log(`[FB-POSTER] listening on http://127.0.0.1:${PORT}  (bound to ${HOST})`);
-    if (HOST === '0.0.0.0') {
-      console.warn('[FB-POSTER] WARNING: bound to all interfaces with no authentication — any device on this network can read, delete and post as your pages.');
+    if (PUBLIC_BIND) {
+      console.warn(`[FB-POSTER] hosted mode: every route except /health, /ready, /privacy and /terms needs basic auth as "${PUBLIC_USER}".`);
     }
     console.log('[FB-POSTER] Starting scheduler...');
     if (AUTOMATION_OFF) {

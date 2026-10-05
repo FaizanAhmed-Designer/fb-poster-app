@@ -25,7 +25,8 @@ test('/ready reports monitor health (not just the raw snapshot)', () => {
   assert.match(ready, /healthy/, '/ready must compute healthy');
 });
 test('dotenv uses override:true so the provisioned .env wins', () => {
-  assert.match(s, /config\(\{\s*path:\s*process\.env\.DOTENV_CONFIG_PATH,\s*override:\s*true\s*\}\)/);
+  // The contract is override:true; other keys (quiet, see test/hosted.test.cjs) may follow.
+  assert.match(s, /config\(\{\s*path:\s*process\.env\.DOTENV_CONFIG_PATH,\s*override:\s*true[^}]*\}\)/);
 });
 test('installed bundle refuses to start without DOTENV_CONFIG_PATH', () => {
   assert.match(s, /!process\.env\.DOTENV_CONFIG_PATH[\s\S]{0,80}runtime[\s\S]{0,320}process\.exit\(2\)/);
