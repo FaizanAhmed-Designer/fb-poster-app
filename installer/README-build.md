@@ -15,6 +15,13 @@ maintainer produces that `setup.exe`.
   git-ignored, so the binaries are never committed; where they come from and their
   digests are recorded in `tools\bin\SOURCES.md`. If any check fails the build stops
   rather than shipping an installer without frame decoding.
+- **When a pin stops matching** — `ffmpeg-release-essentials.zip` is a moving alias, so
+  an abort with "archive sha256 … is not the digest pinned in this repo" means the publisher
+  pointed that alias at a new build: fetch
+  `https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256` by hand, confirm it
+  against the publisher's own build page, decide whether that is the build you intend to ship,
+  and only then update all three pins in `installer\fetch-ffmpeg.cmd` **and** the digests in
+  `tools\bin\SOURCES.md` together — never change a pin just to make a build go green.
 - **Inno Setup 6** — auto-detected; if missing the build tries a per-user
   download. Installing it once from https://jrsoftware.org/isdl.php is the most
   reliable path.

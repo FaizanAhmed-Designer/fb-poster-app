@@ -125,6 +125,22 @@ if not "!CPFF!"=="0" ( echo [build] ERROR: ffmpeg.exe was verified but never rea
 if not "!CPFP!"=="0" ( echo [build] ERROR: ffprobe.exe was verified but never reached the payload & exit /b 1 )
 if not exist "%APP%\tools\bin\ffmpeg.exe" ( echo [build] ERROR: the staged payload has no ffmpeg.exe - no frame decoding & exit /b 1 )
 if not exist "%APP%\tools\bin\ffprobe.exe" ( echo [build] ERROR: the staged payload has no ffprobe.exe - no duration probing & exit /b 1 )
+REM Existence is not identity. `copy /y` leaves an exit code, and the two gates above only ask that
+REM A FILE IS THERE, which is the one hop in this chain that still trusted a status: a copy that was
+REM cut short (disk full, a reader holding the source, a robocopy-style partial) lands a smaller file
+REM at the destination and reports success. fetch-ffmpeg.cmd proved the SOURCE bytes against a pinned
+REM digest, so what is left to prove is that the staged file is that file - same byte length. Sizes
+REM recorded in tools\bin\SOURCES.md: ffmpeg.exe 105423872, ffprobe.exe 105221120. Compared here
+REM against the source rather than against a hardcoded number, so re-pinning a build cannot silently
+REM out-date this check. `x` prefixes so an unset size compares unequal instead of breaking the parse.
+for %%F in ("%REPO%\tools\bin\ffmpeg.exe") do set "SRC_FF_BYTES=%%~zF"
+for %%F in ("%APP%\tools\bin\ffmpeg.exe") do set "STG_FF_BYTES=%%~zF"
+if not "x!SRC_FF_BYTES!"=="x!STG_FF_BYTES!" ( echo [build] ERROR: staged ffmpeg.exe is !STG_FF_BYTES! bytes but the verified source holds !SRC_FF_BYTES! - the payload is not the binary we verified, refusing to build & exit /b 1 )
+echo [build] staged ffmpeg.exe: !STG_FF_BYTES! bytes, identical in length to the verified source
+for %%F in ("%REPO%\tools\bin\ffprobe.exe") do set "SRC_PB_BYTES=%%~zF"
+for %%F in ("%APP%\tools\bin\ffprobe.exe") do set "STG_PB_BYTES=%%~zF"
+if not "x!SRC_PB_BYTES!"=="x!STG_PB_BYTES!" ( echo [build] ERROR: staged ffprobe.exe is !STG_PB_BYTES! bytes but the verified source holds !SRC_PB_BYTES! - the payload is not the binary we verified, refusing to build & exit /b 1 )
+echo [build] staged ffprobe.exe: !STG_PB_BYTES! bytes, identical in length to the verified source
 REM Launchers
 xcopy "%HERE%\launcher" "%APP%\launcher\" /e /i /q /y >nul
 node "%HERE%\crlf.cjs" "%APP%\launcher"

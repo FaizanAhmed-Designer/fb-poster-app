@@ -216,6 +216,11 @@ test('README-build.md documents prerequisites and RELEASE_URL', () => {
   assert.match(s, /Inno Setup/i, 'must mention Inno Setup');
   assert.match(s, /RELEASE_URL/, 'must document RELEASE_URL');
   assert.match(s, /PGHOME/, 'must document PGHOME');
+  // A pin abort is the failure this build produces most often once ffmpeg is gated, and the
+  // operator standing at it reads THIS file, not the script's comment block or SOURCES.md.
+  assert.match(s, /pin stops matching/i, 'must say what to do when a pinned digest stops matching');
+  assert.match(s, /sha256[^\n]*by hand|by hand[^\n]*sha256/i, 're-verifying against the publisher is the step');
+  assert.match(s, /SOURCES\.md[^.]*together|together[^.]*SOURCES\.md/, 'pins and provenance are updated as one change');
 });
 
 test('resolve-node.cjs honors NODE_VERSION and falls back to latest LTS', () => {
@@ -459,7 +464,24 @@ test('the fetched pair is verified as one matched build', () => {
   assert.match(fetch, /mixed publishers/, 'the two binaries may not come from two toolchains');
   assert.match(fetch, /for %%F in \("%BIN%\\ffmpeg\.exe" "%BIN%\\ffprobe\.exe"\) do if %%~zF LSS 10000000/,
     'both binaries get the same undersized-executable floor');
-  assert.match(fetch, /exit \/b 1/, 'every failure above leaves the script non-zero');
+  // The failure this guard exists to prevent, named: a machine whose tools\bin holds a gyan.dev
+  // ffmpeg next to a BtbN ffprobe - the pair this repo really shipped before Task 7 - must leave
+  // fetch-ffmpeg.cmd NON-ZERO, because build-installer.cmd reads nothing but that status.
+  // `assert.match(fetch, /exit \/b 1/)` was near-vacuous: the string appears 25 times, so it also
+  // passed if the mixed-pair branch had been written as a bare `echo`. Each gate below is matched
+  // on its own line, and that line has to carry the abort.
+  const gates = [
+    ['a mixed ffmpeg/ffprobe pair', /if not "!FTAG!"=="!PTAG!"[^\r\n]*/],
+    ['a build that does not name its publisher', /findstr \/i \/c:"gyan\.dev"[^\r\n]*/],
+    ['an undersized executable', /if %%~zF LSS 10000000[^\r\n]*/],
+    ['ffmpeg.exe that will not run', /echo \[ffmpeg\] ERROR: ffmpeg\.exe would not run[^\r\n]*/],
+    ['ffprobe.exe that will not run', /echo \[ffmpeg\] ERROR: ffprobe\.exe would not run[^\r\n]*/],
+  ];
+  for (const [what, re] of gates) {
+    const line = (fetch.match(re) || [''])[0];
+    assert.ok(line, `the fetcher no longer has the "${what}" gate at all`);
+    assert.match(line, /& exit \/b 1 \)/, `the "${what}" gate must abort the script, not warn and continue`);
+  }
 });
 
 test('the fetch runs before anything is staged, and the payload copy fails loudly', () => {
@@ -477,6 +499,65 @@ test('the fetch runs before anything is staged, and the payload copy fails loudl
   assert.ok(compile > stageFfmpeg, 'and everything happens before ISCC packs the payload');
   assert.ok(!/if exist "%REPO%\\tools\\bin\\ffmpeg\.exe" copy/.test(lines.join('\n')),
     'the copy is not guarded by an existence test that would skip silently');
+});
+
+test('SOURCES.md and the fetcher pins name the same three digests', () => {
+  // The provenance file and the build gate are two documents about one fact. If they drift,
+  // SOURCES.md becomes a lie that still reads like evidence: it records a digest the build never
+  // checks, or the build ships a binary this file does not describe. Nothing else cross-reads
+  // them, so this is that cross-check.
+  const src = read('tools/bin/SOURCES.md');
+  const fetch = read('installer/fetch-ffmpeg.cmd');
+  const pins = {};
+  for (const m of fetch.matchAll(/set "(ARCHIVE_SHA256_PIN|FFMPEG_SHA256_PIN|FFPROBE_SHA256_PIN)=([0-9a-f]{64})"/g)) {
+    pins[m[1]] = m[2].toLowerCase();
+  }
+  assert.deepEqual(Object.keys(pins).sort(), ['ARCHIVE_SHA256_PIN', 'FFMPEG_SHA256_PIN', 'FFPROBE_SHA256_PIN'],
+    'fetch-ffmpeg.cmd must carry exactly the three pinned digests');
+  const recorded = (src.match(/^[0-9a-f]{64}$/gm) || []).map((s) => s.toLowerCase());
+  assert.equal(recorded.length, 3, `SOURCES.md must record archive + ffmpeg + ffprobe as whole-line digests, saw ${recorded.length}`);
+  for (const [name, pin] of Object.entries(pins)) {
+    assert.ok(recorded.includes(pin), `${name} (${pin.slice(0, 12)}...) is enforced by the build but recorded nowhere in SOURCES.md`);
+  }
+  for (const digest of recorded) {
+    assert.ok(Object.values(pins).includes(digest),
+      `SOURCES.md documents ${digest.slice(0, 12)}... but no pin in fetch-ffmpeg.cmd enforces it - provenance describing a binary the build does not check`);
+  }
+  // Sizes are the second half of the same claim, and the payload gate compares them. A git-ignored
+  // tools/bin on a fresh clone simply has nothing to measure, so the size half is skipped there -
+  // the digest half above is the part that can always be checked.
+  for (const [file, pinName] of [['ffmpeg.exe', 'FFMPEG_SHA256_PIN'], ['ffprobe.exe', 'FFPROBE_SHA256_PIN']]) {
+    if (!exists(`tools/bin/${file}`)) continue;
+    const onDisk = fs.statSync(path.join(ROOT, 'tools/bin', file)).size;
+    const expected = (src.match(new RegExp(`\`${file}\`[\\s\\S]{0,400}?- Size: (\\d+) bytes`)) || [])[1];
+    assert.ok(expected, `SOURCES.md states a byte size under the ${file} heading`);
+    assert.equal(onDisk, Number(expected),
+      `tools/bin/${file} is ${onDisk} bytes but SOURCES.md says ${expected} under its own heading - ${pinName} describes a different file than the one on disk`);
+  }
+});
+
+test('the staged ffmpeg pair is compared by byte size, not by existence alone', () => {
+  // `copy /y` reports success for a truncated write, and the old gate only asked whether a file
+  // sat at the destination. That was the one hop that trusted an exit status: the payload could
+  // carry a half-copied ffmpeg.exe, pass every check, and ship an installer whose frame decoder
+  // died on every clip. The build now compares the staged length against the verified source.
+  const build = read('installer/build-installer.cmd');
+  const lines = build.split(/\r?\n/);
+  const pairs = [['ffmpeg.exe', 'SRC_FF_BYTES', 'STG_FF_BYTES'], ['ffprobe.exe', 'SRC_PB_BYTES', 'STG_PB_BYTES']];
+  for (const [file, src, stg] of pairs) {
+    const copyAt = lines.findIndex((l) => l.includes(`tools\\bin\\${file}" "%APP%\\tools\\bin\\${file}`));
+    const srcAt = lines.findIndex((l) => l.includes(`set "${src}=%%~zF"`));
+    const stgAt = lines.findIndex((l) => l.includes(`set "${stg}=%%~zF"`));
+    const gateAt = lines.findIndex((l) => l.includes(`if not "x!${src}!"=="x!${stg}!"`));
+    const isccAt = lines.findIndex((l) => /FBPoster\.iss/.test(l));
+    assert.ok(copyAt >= 0, `${file} is copied into the payload`);
+    assert.ok(srcAt > copyAt && stgAt > copyAt, `${file}: both byte sizes are read after the copy`);
+    assert.ok(gateAt > stgAt, `${file}: the comparison happens after both sizes are read`);
+    const gate = lines[gateAt] || '';
+    assert.match(gate, /exit \/b 1/, `${file}: a staged/source size mismatch must abort the build`);
+    assert.match(gate, /ERROR/, `${file}: and the abort has to be loud, not a warning`);
+    assert.ok(gateAt < isccAt, `${file} is verified before ISCC packs the payload`);
+  }
 });
 
 test('SOURCES.md pins where the shipped binaries came from', () => {
