@@ -1,13 +1,18 @@
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
 const {
   DEFAULTS, normalizeLimits, cutoffFor, selectBackupsToDelete, shouldRotateLog,
   pruneSql, rotatedName, retentionSql, BACKUP_NAME,
+  FRAME_NAME, selectFramesToDelete,
 } = require('../retention.cjs');
+const server = fs.readFileSync(path.join(__dirname, '..', 'server.cjs'), 'utf8');
 
 const NOW = Date.parse('2026-10-04T12:00:00.000Z');
 const DAY = 86_400_000;
 const file = (name, ageDays) => ({ name, mtimeMs: NOW - ageDays * DAY, size: 100 });
+const frame = (name, ageDays) => ({ name, mtimeMs: NOW - ageDays * DAY, size: 24_000 });
 
 test('the defaults keep enough history to undo a bad week', () => {
   assert.equal(DEFAULTS.retentionDays, 30);
@@ -106,8 +111,6 @@ test('prune SQL is parameterised and bounded, never an interpolated age', () => 
 test('the columns retention prunes on really exist in the schema', () => {
   // A wrong column name never throws at startup: the daily prune just fails quietly,
   // forever. This is the check that catches it.
-  const fs = require('fs');
-  const path = require('path');
   const ldb = fs.readFileSync(path.join(__dirname, '..', 'localdb.cjs'), 'utf8');
   for (const { text, values } of retentionSql(NOW, 30)) {
     const [, table, column] = text.match(/^delete from (\w+) where (\w+) < \$1$/) || [];
@@ -124,4 +127,75 @@ test('the columns retention prunes on really exist in the schema', () => {
     assert.equal(values.length, 1);
     assert.ok(!Number.isNaN(Date.parse(values[0])));
   }
+});
+
+// ---------- RULING-19: the frames a caption was written from ----------
+// frameExtract.cjs decodes up to three JPEGs per clip into <data dir>/frames/ and nothing has
+// ever deleted them, so one clip costs ~20-30 KB per frame per caption pass, forever. These are
+// the decisions; the real deleting is proved against the real filesystem in
+// test-integration/frames.test.cjs.
+
+test('frames: past the window they go, inside it they stay', () => {
+  const files = [
+    frame('frame-9f2c1a7b3d0e-0.jpg', 2),
+    frame('frame-9f2c1a7b3d0e-1.jpg', 29),
+    frame('frame-44ab9900cdef-0.jpg', 30.5),
+    frame('frame-44ab9900cdef-2.jpg', 400),
+  ];
+  assert.deepEqual(selectFramesToDelete(files, { now: NOW, retentionDays: 30 }),
+    ['frame-44ab9900cdef-0.jpg', 'frame-44ab9900cdef-2.jpg']);
+});
+
+test('frames: only frames are ever eligible', () => {
+  // The frames folder sits under the data dir, which also holds the app's own files. One
+  // careless pattern here deletes something the owner never asked to lose.
+  const doomed = selectFramesToDelete([
+    frame('notes.txt', 90),
+    frame('hash-cache.json', 90),
+    frame('frame-abc.jpg.png', 90),
+    frame('frames-1.jpg', 90),
+    frame('frame--0.jpg', 90),
+    frame('sub/dir/frame-x-0.jpg', 90),
+    frame('../escape-0.jpg', 90),
+    frame('frame-abc-0.JPG', 90),
+    { name: 'frame-abc-0.jpg', mtimeMs: NaN, size: 1 },
+    frame('frame-a1b2c3d4e5f6-2.jpg', 90),
+  ], { now: NOW, retentionDays: 30 });
+  assert.deepEqual(doomed, ['frame-a1b2c3d4e5f6-2.jpg'], 'exactly the frame shape, nothing that could reach outside the folder');
+  assert.ok(doomed.every(n => FRAME_NAME.test(n)));
+});
+
+test('frames: a decode that died mid-write is pruned on the same age rule', () => {
+  // frameExtract writes to `<name>.jpg.part` and renames, so a killed ffmpeg can leave a .part
+  // behind forever. It is not a picture and nothing reads it, so it goes with the frames.
+  const doomed = selectFramesToDelete([
+    frame('frame-abc123-0.jpg.part', 45),
+    frame('frame-abc123-1.jpg.part', 1),
+  ], { now: NOW, retentionDays: 30 });
+  assert.deepEqual(doomed, ['frame-abc123-0.jpg.part']);
+});
+
+test('frames: nothing is spared as "the newest", because a frame can always be decoded again', () => {
+  // Deliberately unlike backups, where a run that deletes every copy would leave the owner with
+  // no way back. A stale frame costs one ffmpeg run for a clip that asks for a caption again.
+  const allStale = [frame('frame-aaa-0.jpg', 60), frame('frame-aaa-1.jpg', 61), frame('frame-bbb-0.jpg', 900)];
+  assert.equal(selectFramesToDelete(allStale, { now: NOW, retentionDays: 30 }).length, 3);
+});
+
+test('frames: the window the backups already use is the window frames use', () => {
+  // No new setting and no second scheduler: one age, decided by the same normalised limits.
+  const files = [frame('frame-aaa-0.jpg', 8), frame('frame-bbb-0.jpg', 12)];
+  assert.deepEqual(selectFramesToDelete(files, { now: NOW, retentionDays: normalizeLimits({}).retentionDays }), [],
+    'the 30-day default spares a two-week-old frame');
+  assert.deepEqual(selectFramesToDelete(files, { now: NOW, retentionDays: normalizeLimits({ retentionDays: 7 }).retentionDays }),
+    ['frame-aaa-0.jpg', 'frame-bbb-0.jpg']);
+});
+
+test('frames: runRetention is the only thing that prunes them, and it reports how many went', () => {
+  const pass = server.slice(server.indexOf('async function runRetention()'), server.indexOf('function startRetention'));
+  assert.match(pass, /const frames = retention\.pruneFramesDir\(/);
+  assert.match(pass, /dir: captionFramesDir\(\)/, 'the same directory captionCompose hands the decoder');
+  assert.match(pass, /retentionDays: limits\.retentionDays/);
+  assert.match(pass, /framesDeleted/, 'the daily summary counts them, so an owner can see the prune happened');
+  assert.doesNotMatch(pass, /catch\s*\{\s*\}/, 'a prune that fails is not swallowed silently');
 });

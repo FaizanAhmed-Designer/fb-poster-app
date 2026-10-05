@@ -349,14 +349,34 @@ app.get('/api/version', (req, res) => {
   });
 });
 
+// Which models may the caption use? The Settings dropdown used to answer that from two
+// hardcoded names, and on this machine's account one of them does not exist and the other is not
+// a vision model - which is how the wrong default went unnoticed for as long as it did. The
+// account is the only thing that knows, so ask it. `GET /v1/models` is free and unmetered, and
+// the key never leaves the process: it is used for one outbound header and is not echoed into
+// this response, which is why the error text is scrubbed before it is capped.
+app.get('/api/ai/models', async (req, res) => {
+  const aicaption = require('./aicaption.cjs');
+  const s = await getSettings(String(req.query?.pageId || ''));
+  if (!s.ai_api_key) {
+    return res.json({ ok: false, models: [], vision: aicaption.VISION_MODEL, error: 'no-api-key' });
+  }
+  try {
+    const models = await aicaption.listModels({ apiKey: s.ai_api_key });
+    res.json({ ok: true, models, vision: aicaption.VISION_MODEL, text: aicaption.TEXT_MODEL });
+  } catch (e) {
+    res.json({ ok: false, models: [], vision: aicaption.VISION_MODEL, error: scrubSecret(String(e.message || e)).slice(0, 200) });
+  }
+});
+
 const { startScheduler, postNow, isPosting, isKeepingAwake } = require('./scheduler.cjs');
 const { startMonitor, getMonitorSnapshot, recordEvent } = require('./monitor.cjs');
 
-const { DEFAULT_SETTINGS, AI_MODELS, DAY_KEYS, mergeSettings, validatePattern, validateWeeklyPattern, planSchedule, capacityInRange, slotsForDay, formatInZone, zonedDayParts, nextFreeStart } = require('./scheduling.cjs');
+const { DEFAULT_SETTINGS, DAY_KEYS, mergeSettings, validatePattern, validateWeeklyPattern, planSchedule, capacityInRange, slotsForDay, formatInZone, zonedDayParts, nextFreeStart } = require('./scheduling.cjs');
 const { getUsage24h, getUsage1h } = require('./limits.cjs');
 // The reason set itself is no longer named here: `captionOutcome` validates every reason against
 // GROUND_REASONS inside captionCompose.cjs, next to the statement that stores it.
-const { composeCaptionForRow, runCaptionBatch, writeCaptionOutcome, ownerCaptionResult, DEFAULT_DEPS: DEFAULT_CAPTION_DEPS } = require('./captionCompose.cjs');
+const { composeCaptionForRow, runCaptionBatch, writeCaptionOutcome, ownerCaptionResult, captionFramesDir, scrubSecret, DEFAULT_DEPS: DEFAULT_CAPTION_DEPS } = require('./captionCompose.cjs');
 const accounts = require('./accounts.cjs');
 const license = require('./licenseClient.cjs');
 const { notifyChannels } = require('./notify.cjs');
@@ -1323,20 +1343,32 @@ app.post('/api/queue/:id/ai-caption', async (req, res) => {
 // The owner's own words are always trusted - that is the point of asking instead of guessing.
 // No gate, no provider, no ffmpeg: whoever watched the clip outranks whatever a model inferred
 // from three frames of it. Marked 'owner' and grounded so the queue never shows it as a guess.
+//
+// The whole handler is inside the try, including the row read. It used to sit outside, which left
+// this route's failure shape up to whatever the framework decided to do with a rejected read: a
+// database that blinked answered the owner with its own message ("invalid input syntax for type
+// uuid", "connection timed out") instead of one about their caption. Same answer as the sibling
+// PATCH /caption route gets: 404 for a row that is not here, 500 with a sentence for a row the
+// database could not be asked about.
 app.post('/api/queue/:id/caption-owner', async (req, res) => {
   const pageId = String(req.body?.pageId || '');
-  const row = await getRowForPage(req.params.id, pageId);
-  if (!row) return res.status(404).json({ error: 'Video not found on this page' });
-  const text = String(req.body?.text || '').trim().slice(0, 2200);
-  if (!text) return res.status(400).json({ error: 'Type one line about the clip first.' });
-  // The same writer the caption box uses, so "the owner typed this" is one fact with one shape and
-  // not two statements that can drift apart on the next edit.
-  const o = await writeCaptionOutcome(pool, row, ownerCaptionResult(text), { userId: LOCAL_USER, pageId, warn: captionWarn });
-  if (o.writeError) return res.status(500).json({ error: 'Could not save the caption on this reel.' });
-  // A row that moved out of the queue between the read and the write is not captioned, and the
-  // owner is told rather than shown a saved- confirmation for a caption that went nowhere.
-  if (!o.rowCount) return res.status(404).json({ error: 'Video not found on this page' });
-  res.json({ ok: true, caption: o.caption });
+  try {
+    const row = await getRowForPage(req.params.id, pageId);
+    if (!row) return res.status(404).json({ error: 'Video not found on this page' });
+    const text = String(req.body?.text || '').trim().slice(0, 2200);
+    if (!text) return res.status(400).json({ error: 'Type one line about the clip first.' });
+    // The same writer the caption box uses, so "the owner typed this" is one fact with one shape and
+    // not two statements that can drift apart on the next edit.
+    const o = await writeCaptionOutcome(pool, row, ownerCaptionResult(text), { userId: LOCAL_USER, pageId, warn: captionWarn });
+    if (o.writeError) return res.status(500).json({ error: 'Could not save the caption on this reel.' });
+    // A row that moved out of the queue between the read and the write is not captioned, and the
+    // owner is told rather than shown a saved- confirmation for a caption that went nowhere.
+    if (!o.rowCount) return res.status(404).json({ error: 'Video not found on this page' });
+    res.json({ ok: true, caption: o.caption });
+  } catch (e) {
+    logError('caption-owner failed', { row: req.params.id, error: e.message });
+    if (!res.headersSent) res.status(500).json({ error: 'Could not save the caption on this reel.' });
+  }
 });
 
 // Every caption this page is missing, in order, under one run budget.
@@ -1962,7 +1994,9 @@ async function reportMissedWhileOffline() {
 
 // Daily housekeeping. Nothing here is urgent, which is why it runs on its own
 // schedule rather than on every tick: monitor_events and webhook_log grow without
-// bound, app.log grows with it, and every auto-backup leaves a .sql behind forever.
+// bound, app.log grows with it, every auto-backup leaves a .sql behind forever, and
+// since captions read the clips every pass leaves up to three JPEGs per video in the
+// frames folder. One pass, one window, one place to look when something is missing.
 const retention = require('./retention.cjs');
 const { rotateLog } = require('./logger.cjs');
 let retentionTimer = null;
@@ -2002,11 +2036,29 @@ async function runRetention() {
     if (e.code !== 'ENOENT') logWarn('[RETENTION] backup dir unreadable', { error: e.message });
   }
 
+  // RULING-19: the JPEGs a caption was written from. frameExtract decodes up to three per clip
+  // into <data dir>/frames/ and, until this line, nothing anywhere deleted them - so a page that
+  // re-runs captions on a busy folder grew by ~20-30 KB per frame per clip forever. This is the
+  // app's only daily housekeeping pass, so it is where the prune belongs; a second scheduler
+  // would be a second thing that can silently stop running. The window is the same
+  // RETENTION_DAYS the rest of the pass already normalised, and unlike backups nothing is
+  // spared: a stale frame is a cache, not history, because the clip it came from can always be
+  // decoded again. pruneFramesDir never throws, and it says when the folder simply is not there.
+  const frames = retention.pruneFramesDir({
+    dir: captionFramesDir(),
+    now,
+    retentionDays: limits.retentionDays,
+  });
+  if (frames.errors.length) logWarn('[RETENTION] frame prune incomplete', { dir: frames.dir, errors: frames.errors.slice(0, 3) });
+
   const log = rotateLog(limits.logMaxBytes);
-  if (pruned || backupsDeleted || log.rotated) {
-    logInfo('[RETENTION] housekeeping done', { pruned, backupsDeleted, logRotated: !!log.rotated, retentionDays: limits.retentionDays, keepBackups: limits.keepBackups });
+  if (pruned || backupsDeleted || frames.deleted || log.rotated) {
+    logInfo('[RETENTION] housekeeping done', {
+      pruned, backupsDeleted, framesDeleted: frames.deleted, framesKept: frames.kept,
+      logRotated: !!log.rotated, retentionDays: limits.retentionDays, keepBackups: limits.keepBackups,
+    });
   }
-  return { pruned, backupsDeleted, logRotated: !!log.rotated, limits };
+  return { pruned, backupsDeleted, framesDeleted: frames.deleted, logRotated: !!log.rotated, limits };
 }
 
 function startRetention() {

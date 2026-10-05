@@ -49,7 +49,7 @@ test('mergeSettings: valid values pass through, bad pattern falls back', () => {
   assert.deepStrictEqual(s, {
     reels_per_day: 2, min_gap_minutes: 90, jitter_min: 5, jitter_max: 20,
     pattern: ['10:00'], auto_schedule: false,
-    ai_enabled: false, ai_model: 'llama-3.3-70b-versatile', ai_api_key: '', delete_after_post: true,
+    ai_enabled: false, ai_model: 'llama-3.3-70b-versatile', ai_vision_model: '', ai_api_key: '', delete_after_post: true,
     weekly_enabled: false, weekly_pattern: null, sync_folder: '',
     timezone: 'Europe/London', ai_prompt: '', import_batch_size: 12,
   });

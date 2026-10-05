@@ -808,7 +808,11 @@ test('the queue client reports a refusal as a refusal, and does not blank the ow
   const appjs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
   const at = appjs.indexOf('/ai-caption`');
   assert.ok(at > -1, 'the per-row caption request lives in the queue client');
-  const handler = appjs.slice(at, at + 1200);
+  // Task 6 made this handler longer - the `saved` branch below the refusal, and the reasons for
+  // both - so the window is measured from the end of the handler rather than guessed. The
+  // assertions are ordering assertions; a wider window cannot make one of them pass by accident,
+  // because both searched strings occur only inside this handler.
+  const handler = appjs.slice(at, appjs.indexOf("data-act=capfix", at));
   const refusal = handler.search(/if\s*\(\s*!r\.ok\s*\)/);
   assert.ok(refusal > -1, 'the handler must branch on the answer: a 200 with ok:false is a refusal, not a success');
   const successToast = handler.indexOf('AI caption generated');

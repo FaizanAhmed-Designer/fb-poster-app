@@ -88,3 +88,58 @@ test('a landscape clip is capped on its long edge, not its height', { skip: bins
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+// RULING-19. Decoding three frames per clip costs ~20-30 KB each and nothing has ever deleted
+// them, so a page that re-runs captions grows the folder forever. The prune lives in the daily
+// retention pass (server.cjs runRetention), which no route test can reach - FBPOSTER_AUTOMATION=0
+// keeps every timer off, by design, so a test can never be raced by a background delete. What is
+// proven here is the destructive half on a real filesystem: real files, real mtimes, a real
+// unlink - and the directory the caption writer actually writes into.
+test('the frames a caption was written from are pruned on the retention window, and only those', () => {
+  const R = require('../retention.cjs');
+  const { captionFramesDir } = require('../captionCompose.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fprobe-'));
+  const DAY_MS = 86_400_000;
+  try {
+    // The same helper captionCompose's DEFAULT_DEPS hands to the decoder, so the prune cannot
+    // drift into deleting a folder nobody writes to.
+    const frames = captionFramesDir({ FBPOSTER_DATA_DIR: dir });
+    fs.mkdirSync(frames, { recursive: true });
+
+    const make = (name, ageDays) => {
+      const p = path.join(frames, name);
+      fs.writeFileSync(p, Buffer.alloc(600, 7));            // big enough to be a real frame
+      const when = new Date(Date.now() - ageDays * DAY_MS);
+      fs.utimesSync(p, when, when);
+      return p;
+    };
+    const stale = make('frame-9f2c1a7b3d0e-0.jpg', 45);
+    const stale2 = make('frame-9f2c1a7b3d0e-1.jpg', 46);
+    const stalePart = make('frame-44ab9900cdef-2.jpg.part', 45);   // a decode that died mid-write
+    const fresh = make('frame-44ab9900cdef-0.jpg', 3);
+    const justInside = make('frame-aabbccddeeff-1.jpg', 29);
+    const foreign = path.join(frames, 'do-not-touch.txt');
+    fs.writeFileSync(foreign, 'something the owner put in this folder');
+
+    const out = R.pruneFramesDir({ dir: frames, retentionDays: 30 });
+
+    assert.equal(out.deleted, 3, JSON.stringify(out));
+    for (const gone of [stale, stale2, stalePart]) {
+      assert.ok(!fs.existsSync(gone), `${path.basename(gone)} was past the window and should be gone`);
+    }
+    for (const kept of [fresh, justInside]) {
+      assert.ok(fs.existsSync(kept), `${path.basename(kept)} is inside the window and must survive`);
+    }
+    assert.ok(fs.existsSync(foreign), 'a file that is not a frame is never a candidate');
+    assert.equal(out.kept, 2, JSON.stringify(out));
+    assert.deepEqual(out.errors, [], 'a clean pass reports no failures, so the count means something');
+
+    // A page that never asked for a caption has no frames folder at all. The daily pass must
+    // not throw over that - it would take the log rotation and the backup prune down with it.
+    const absent = R.pruneFramesDir({ dir: path.join(dir, 'no-such-place', 'frames'), retentionDays: 30 });
+    assert.equal(absent.deleted, 0);
+    assert.equal(absent.absent, true, 'and it says which of the two zeros it was');
+    assert.ok(fs.existsSync(dir), 'nothing outside the frames folder was touched');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+

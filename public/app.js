@@ -37,21 +37,30 @@ function debounce(fn, ms) {
 // reason - a missing caption is information, not an outage, and a 5xx would read as "the import
 // broke" - so this map is the only thing left that can tell an owner "written" from "refused".
 // Every reason in the ratified set has a sentence, including `caption-timeout`: a row the app can
-// explain is never rendered as a word with no explanation. Task 6 owns the fuller treatment (the
-// row's own caption_reason inline in the queue, plus the saved/vouched-for distinction) and should
-// take this map with it. `detail` arrives already scrubbed and capped by the server.
+// explain is never rendered as a word with no explanation. This is the ONE map: the toast on the
+// AI button and the note on the row both read it through captionSentence(), because a second map
+// is how a reason arrives at an owner as a bare machine word. `detail` is already scrubbed and
+// capped by the server, and `seen` is model text - neither is ever trusted into HTML unescaped.
 const CAPTION_REASON_SENTENCES = {
-  'no-ffmpeg': 'No ffmpeg on this machine, so the clip was never looked at - install it and try again',
-  'missing-file': 'The video file is not where the queue thinks it is - check the folder it came from',
-  'unreadable-video': 'The video file could not be read - it may be corrupt, or still being copied',
-  'no-frames': 'No frame could be decoded from this clip, so there was nothing to describe',
-  'no-api-key': 'No Groq API key is saved - add one in Settings and ask again',
-  'provider-error': 'The AI provider refused or never answered this request - try again shortly',
-  'not-grounded': 'What it saw did not support that caption, so it was not written - type your own line',
+  'no-ffmpeg': 'No video reader was found on this machine, so nothing could be looked at - install ffmpeg and ask again',
+  'missing-file': 'The video file is gone from the folder, so there was nothing to look at',
+  'unreadable-video': 'That video file could not be read - it may be corrupt, or still being copied',
+  'no-frames': 'No picture could be taken from that video, so there was nothing to describe',
+  'no-api-key': 'No AI key is saved, so no caption was attempted - add your Groq key in Settings',
+  'provider-error': 'The AI service did not answer, so no caption was written - try again shortly',
+  'not-grounded': 'What it wrote did not match what it saw, so it was thrown away - type one line below instead',
   'caption-timeout': 'This clip used up the caption time for this run - ask for it on its own',
 };
+const CAPTION_NO_SENTENCE = 'No caption was written for this clip';
+
+// The one reader of the map. An unrecognised reason - one a newer build invented - still gets a
+// sentence, because the alternative is printing `not-grounded` at a person who cannot read it.
+function captionSentence(reason) {
+  return CAPTION_REASON_SENTENCES[reason] || CAPTION_NO_SENTENCE;
+}
+
 function captionRefusalMessage(r) {
-  const why = CAPTION_REASON_SENTENCES[r && r.reason] || 'No caption was written for this clip';
+  const why = captionSentence(r && r.reason);
   const detail = String((r && r.detail) || '').slice(0, 200);
   return detail ? `${why}. ${detail}` : `${why}.`;
 }
@@ -1005,6 +1014,76 @@ function runScheduleAutoCheck() {
   return warnings;
 }
 
+// ---------- The model lists ----------
+// Which models exist is not this file's decision, and never was: it is the account's. The two
+// names that used to be typed into the markup were wrong on this machine's account (one the
+// account does not have, one that cannot see a video), which is how the wrong default survived -
+// nobody could tell from a dropdown that the answer had already been chosen for it.
+// NO_MODEL_OPTION is what an empty list shows: a stated absence and nothing more. It deliberately
+// does not name a cause - the select cannot know whether the key is missing, the account was slow
+// or the app could not be reached, and this machine's Settings page proves the point: a key IS
+// saved while the list is empty. The note under the selects is the one that states the cause,
+// because only it has the answer from /api/ai/models.
+const NO_MODEL_OPTION = 'No model to show';
+
+function fillModelSelect(sel, chosen, models, visionModel) {
+  if (!sel) return;
+  const list = models.slice();
+  // A saved model the account no longer offers is put in the list and MARKED. Silently selecting
+  // something else instead is the exact failure this whole change exists to stop: the row, the
+  // setting and the dropdown agreeing on a lie.
+  if (chosen && !list.includes(chosen)) list.unshift(chosen);
+  const listed = list.length > 0 && models.length > 0;
+  sel.innerHTML = list.length
+    ? list.map(m => `<option value="${esc(m)}">${esc(m)}${m === visionModel ? ' (sees the video)' : ''}${listed && !models.includes(m) ? ' - not on this account' : ''}</option>`).join('')
+    : `<option value="">${esc(NO_MODEL_OPTION)}</option>`;
+  sel.value = chosen || (list[0] || '');
+}
+
+// One renderer for both selects, because "which model reads the clip" and "which one writes text"
+// come from the same answer and must not be able to disagree about what the account said.
+// `saved` is the settings the page already has; `r.ok === undefined` means the account has not
+// been asked yet, which is a state with its own honest copy.
+function renderAiModels(r, saved = {}) {
+  const vision = $('aiVisionModel');
+  const text = $('aiModel');
+  const note = $('aiModelNote');
+  const res = r || {};
+  const models = Array.isArray(res.models) ? res.models.filter(m => typeof m === 'string' && m) : [];
+  const visionModel = String(res.vision || '');
+  // An empty saved vision model means "the app default", and the app default is what the endpoint
+  // just named - so the select shows the thing that will actually be asked, not a blank.
+  fillModelSelect(vision, String(saved.ai_vision_model || '') || visionModel, models, visionModel);
+  fillModelSelect(text, String(saved.ai_model || ''), models, visionModel);
+  if (!note) return;
+  if (res.ok === false && res.error === 'no-api-key') {
+    note.textContent = 'No AI key is saved, so the app cannot ask your account which models it has. Add your Groq key below.';
+  } else if (res.ok === false) {
+    note.textContent = 'Your account could not be asked just now, so this list may be incomplete. Captions still use the model saved here.';
+  } else if (res.ok === true && !models.length) {
+    note.textContent = 'Your account reported no models.';
+  } else if (models.length) {
+    note.textContent = 'These are the models your account offers right now. Captions are written from frames pulled out of each video, so the vision model is the one that reads the clip.';
+  }
+}
+
+// Asked wherever settings are fetched. The saved values are painted first and the account answer
+// replaces them when it arrives: a settings open should never sit on an empty dropdown because a
+// free HTTP call is slow.
+async function loadAiModels(pageId, saved) {
+  const s = saved || state.settings || {};
+  renderAiModels({ models: [] }, s);
+  let res;
+  try {
+    res = await api(`/api/ai/models?pageId=${encodeURIComponent(pageId || '')}`);
+  } catch (e) {
+    // The endpoint answers 200 for a refusal and a throw here means the app itself could not be
+    // reached - never a verdict about the key or the account, and it is not described as one.
+    res = { ok: false, models: [], error: 'unreachable' };
+  }
+  renderAiModels(res, s);
+}
+
 async function loadSettings() {
   if (!state.currentPageId) return;
   try {
@@ -1024,8 +1103,11 @@ async function loadSettings() {
     renderWeeklyInputs(s.weekly_pattern);
     toggleWeeklyBox();
     $('aiEnabled').checked = s.ai_enabled;
-    $('aiModel').value = s.ai_model;
+    // Neither model select has its value set here. The list is the account's, so renderAiModels
+    // owns both the options and which one is selected - loadAiModels paints what is saved first,
+    // then what the account answers, so the box is never empty while that is in flight.
     if ($('aiPrompt')) $('aiPrompt').value = s.ai_prompt || '';
+    loadAiModels(state.currentPageId, s);
     $('deleteAfterPost').checked = s.delete_after_post;
     if ($('syncFolder')) $('syncFolder').value = s.sync_folder || '';
     if ($('importBatchSize')) $('importBatchSize').value = s.import_batch_size || 25;
@@ -1051,6 +1133,7 @@ function collectSettings() {
     auto_schedule: $('autoSchedule').checked,
     ai_enabled: $('aiEnabled').checked,
     ai_model: $('aiModel').value,
+    ai_vision_model: $('aiVisionModel') ? $('aiVisionModel').value : undefined,
     ai_api_key: $('aiApiKey').value.trim(),
     ai_prompt: $('aiPrompt') ? $('aiPrompt').value.trim() : '',
     delete_after_post: $('deleteAfterPost').checked,
@@ -1146,7 +1229,7 @@ $('reelsPerDay').onchange = () => {
 if ($('timezone')) $('timezone').onchange = () => { updatePktHint(); markSettingsDirty(); };
 if ($('minGap')) $('minGap').onchange = markSettingsDirty;
 if ($('autoSchedule')) $('autoSchedule').onchange = markSettingsDirty;
-['aiEnabled', 'aiModel', 'aiPrompt', 'deleteAfterPost', 'syncFolder'].forEach(id => {
+['aiEnabled', 'aiModel', 'aiVisionModel', 'aiPrompt', 'deleteAfterPost', 'syncFolder'].forEach(id => {
   const el = $(id);
   if (el) el.addEventListener('change', markSettingsDirty);
 });
@@ -1421,6 +1504,7 @@ function rowHtml(r) {
       <span class="chip ${st[1]}">${st[0]}</span>
     </div>
     <textarea data-field="caption" placeholder="Caption (optional)">${esc(r.caption)}</textarea>
+    ${captionWarnHtml(r)}
     <div class="bottom">
       <input type="datetime-local" data-field="scheduled_for" value="${local}">
       <button data-act="now" class="primary" ${r.status !== 'queued' ? 'disabled' : ''}>Post Now</button>
@@ -1430,6 +1514,49 @@ function rowHtml(r) {
       ${postedLink}
       ${r.error ? `<span class="chip err">${esc(r.error)}</span>` : ''}
     </div></div>`;
+}
+
+// Whose text is being displayed. `caption_source` is the only thing that can say it: 'owner' is a
+// line somebody typed who watched the clip, 'vision' is text the grounding gate accepted off the
+// decoded frames, and anything else - a caption this app wrote before the columns existed, or one
+// imported from a sidecar file - is a caption nobody has vouched for, so nothing is claimed.
+function captionOwnerLine(source) {
+  if (source === 'owner') return 'The caption shown is your own line, and it posts exactly as you wrote it.';
+  if (source === 'vision') return 'The caption shown is one the app checked against the clip in an earlier pass.';
+  return 'The caption shown is the line this row already carried.';
+}
+
+// The caption note on a row. Read with the precedence the pipeline writes to the same columns:
+// `caption` + `caption_source` describe the TEXT THAT IS DISPLAYED, and `caption_reason` describes
+// THE LAST ATTEMPT - so a row carrying both is not a contradiction, it is two facts about two
+// different things, and it gets two sentences rather than one of them losing.
+//
+// This block informs and gates nothing. A refused caption never stops a reel: the row keeps its
+// time, its Post Now button and its place in the queue, and the only thing an owner can do from
+// here is write the line themselves.
+function captionWarnHtml(r) {
+  if (!r.caption_reason) return '';
+  // `seen` is what the model said it saw: foreign text, capped for the same reason the server
+  // caps `detail`, and escaped on the way in like every other untrusted string.
+  const seen = String(r.seen || '').slice(0, 2000);
+  const saw = seen
+    ? `<details class="saw"><summary>What the app saw</summary><p>${esc(seen)}</p></details>`
+    : '';
+  if (r.caption) {
+    // The caption is not missing, so there is nothing to fix and no lecture to give: say what the
+    // failed attempt was, and leave the box alone.
+    return `<div class="caption-warn stale">
+      <p class="why">${captionOwnerLine(r.caption_source)} The last attempt did not produce a caption: ${captionSentence(r.caption_reason)}.</p>${saw}
+    </div>`;
+  }
+  const editable = r.status === 'queued' || r.status === 'failed';
+  return `<div class="caption-warn">
+    <p class="why">${captionSentence(r.caption_reason)}.</p>${saw}${editable ? `
+    <div class="caption-fix">
+      <input type="text" maxlength="300" data-field="owner-caption" placeholder="What is this clip about? One line." aria-label="Caption for this clip">
+      <button type="button" class="ghost" data-act="capfix">Save caption</button>
+    </div>` : ''}
+  </div>`;
 }
 
 function renderQueueList() {
@@ -1547,6 +1674,13 @@ function bindQueueEvents() {
         // On a refusal the box keeps its text and the toast says why.
         if (!r.ok) {
           showToast(captionRefusalMessage(r), 'warning');
+        } else if (!r.saved) {
+          // `ok` answers "did the gate accept this caption"; `saved` answers "does the row carry
+          // it". A reel that posted, or left the queue, or a statement the database could not run
+          // gives ok:true with saved:false - and a tick next to "generated" at that moment is a
+          // caption the owner will look for on a row that never got one. Nothing is written into
+          // the box either: the text is not on the clip, so putting it here would say it was.
+          showToast('That caption was not saved on this reel - it left the queue, or the app could not write it. The clip still posts as scheduled.', 'warning');
         } else {
           const ta = row.querySelector('[data-field=caption]'); if (ta) ta.value = r.caption;
           showToast('AI caption generated', 'success');
@@ -1554,6 +1688,28 @@ function bindQueueEvents() {
       } catch (e) { showToast(e.message, 'error'); }
       aiBtn.disabled = false; aiBtn.textContent = '🤖 AI';
       refreshQueue();
+    };
+    // The one-line fix for a row whose caption was refused. The owner's words are stored as
+    // trusted, because whoever watched the clip outranks whatever a model inferred from three
+    // frames of it - and it is the only action this note offers, so it must not eat what was typed.
+    const capFix = row.querySelector('[data-act=capfix]');
+    if (capFix) capFix.onclick = async () => {
+      const input = row.querySelector('[data-field=owner-caption]');
+      const text = ((input && input.value) || '').trim();
+      if (!text) { showToast('Type one line first.', 'warning'); if (input) input.focus(); return; }
+      capFix.disabled = true;
+      try {
+        await api(`/api/queue/${id}/caption-owner`, { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId, text }) });
+        showToast('Saved. It posts exactly as you wrote it.', 'success');
+        // The row is re-read, so the note goes with the reason it was reporting: the row now has a
+        // caption, which is the whole point.
+        refreshQueue();
+      } catch (e) {
+        // On a failure the line stays exactly where it was typed. Clearing it would cost the owner
+        // the work they just did for a problem that is the app's, not theirs.
+        showToast(e.message, 'error');
+        capFix.disabled = false;
+      }
     };
     row.querySelector('[data-act=del]').onclick = async () => {
       const nameEl = row.querySelector('.name');

@@ -348,22 +348,23 @@
               <h2>AI Captions (Groq)</h2>
             </div>
           </div>
-          <p class="sub">Auto-generate captions + hashtags from your metadata.json context. Manual captions always win — AI only fills empty ones.</p>
+          <p class="sub">Captions are written from up to three frames pulled out of each video, so they say what is in it. A caption the app cannot verify is thrown away and the reel still posts — without a caption rather than with an invented one.</p>
           <div class="row-between">
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;"><input type="checkbox" id="aiEnabled"> Enable AI captions on folder load</label>
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;"><input type="checkbox" id="deleteAfterPost" checked> Delete folder video after successful post</label>
           </div>
           <div class="grid2" style="margin-top:12px;">
-            <label>AI Model
-              <select id="aiModel">
-                <option value="llama-3.3-70b-versatile">Llama 3.3 70B Versatile</option>
-                <option value="openai/gpt-oss-120b">GPT-OSS 120B</option>
-              </select>
+            <label>Vision model (reads the clip)
+              <select id="aiVisionModel"></select>
             </label>
-            <label>Groq API Key
-              <input type="password" id="aiApiKey" placeholder="gsk_... (get free at console.groq.com)" autocomplete="off">
+            <label>Text model <span class="sub" style="font-weight:400;">(not used for video captions)</span>
+              <select id="aiModel"></select>
             </label>
           </div>
+          <p class="sub" style="font-size:12px;" id="aiModelNote">Captions are written from frames pulled out of each video, so they describe what is actually in it.</p>
+          <label style="display:block;margin-top:12px;">Groq API Key
+            <input type="password" id="aiApiKey" placeholder="gsk_... (get free at console.groq.com)" autocomplete="off">
+          </label>
           <label style="display:block;margin-top:12px;">Custom AI instructions for this page (plain language)
             <textarea id="aiPrompt" rows="4" placeholder="Example: This page is about luxury cars. Write captions in an exciting, premium tone, mention speed and design, and always add a question at the end to boost comments." style="width:100%;resize:vertical;font-family:inherit;"></textarea>
           </label>

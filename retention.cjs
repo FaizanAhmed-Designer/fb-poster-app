@@ -1,6 +1,10 @@
 // Data retention. Nothing here runs on its own: server.cjs calls runRetention once
 // a day. The decisions are pure so they can be tested without a database, and the
-// destructive part (deleting backups) is deliberately conservative.
+// destructive part (deleting backups, deleting the frames a caption was written from) is
+// deliberately conservative.
+
+const fs = require('fs');
+const path = require('path');
 
 const DEFAULTS = {
   retentionDays: 30,
@@ -15,6 +19,14 @@ const MIN_LOG_BYTES = 1024 * 1024;
 const FRESH_GRACE_MS = 2 * 60 * 1000;
 const BACKUP_NAME = /^fb_poster-[A-Za-z0-9._-]+\.sql$/;
 const IDENT = /^[a-z_][a-z0-9_]*$/;
+// The frames a caption was written from: frameExtract.cjs names them `frame-<hash>-<i>.jpg`,
+// writes the decode at `<name>.jpg.part` and renames, and nothing has ever deleted either.
+// Anchored and extension-exact, because this folder lives under the data dir and a loose pattern
+// here reaches for files that were never ours. The character after `frame-` must be alphanumeric:
+// the key is a content hash or a row id, so `frame--0.jpg` is not something this app wrote, and
+// a name the app cannot produce is a name the app does not delete. `.part` is included on purpose:
+// a decode that died leaves one behind forever, and no reader ever looks for it.
+const FRAME_NAME = /^frame-[A-Za-z0-9][A-Za-z0-9._-]*\.jpg(\.part)?$/;
 
 // Absent (null / undefined / empty string) and unparseable both mean "not set", so
 // the default applies. A real number is then treated per field below.
@@ -72,6 +84,56 @@ function selectBackupsToDelete(files, { now, keep, retentionDays }) {
   return doomed;
 }
 
+// The frames a caption was written from are the cheapest thing in the data dir to lose: a clip
+// that asks for a caption again simply decodes new ones. So unlike backups there is no `keep`
+// floor and no "spare the newest copy" rule - a stale frame is a cache, not history. The age
+// window is the one the owner already set for everything else (RETENTION_DAYS), because a second
+// knob would only be a second thing to misunderstand, and a second scheduler would be a second
+// thing to fail quietly.
+function selectFramesToDelete(files, { now, retentionDays }) {
+  const eligible = (files || []).filter((f) => {
+    if (!f || typeof f.name !== 'string') return false;
+    if (!FRAME_NAME.test(f.name)) return false;
+    return Number.isFinite(Number(f.mtimeMs));
+  });
+  const cutoff = cutoffFor(now, retentionDays).getTime();
+  return eligible.filter(f => Number(f.mtimeMs) <= cutoff).map(f => f.name);
+}
+
+// The destructive half, kept here so the daily pass in server.cjs stays three lines and this is
+// the function a real-filesystem test can point at. It NEVER throws: a housekeeping job that
+// took the backup prune and the log rotation down with it because one frame file was held open by
+// Windows would be a worse bug than the pile it was trying to clear.
+function pruneFramesDir({ dir, now = Date.now(), retentionDays = DEFAULTS.retentionDays } = {}) {
+  const out = { deleted: 0, kept: 0, errors: [], absent: false, dir: String(dir || '') };
+  if (typeof dir !== 'string' || !dir.trim()) { out.errors.push('no frame directory'); return out; }
+  let names;
+  try { names = fs.readdirSync(dir); } catch (e) {
+    // A page that never asked for a caption has no frames folder at all. That is not a failure.
+    if (e.code === 'ENOENT') { out.absent = true; return out; }
+    out.errors.push(e.message);
+    return out;
+  }
+  const files = [];
+  for (const name of names) {
+    try {
+      const st = fs.statSync(path.join(dir, name));
+      files.push({ name, mtimeMs: st.mtimeMs, size: st.size });
+    } catch { /* vanished between the listing and the stat - nothing to age, nothing to delete */ }
+  }
+  const doomed = selectFramesToDelete(files, { now, retentionDays });
+  const frames = files.filter(f => FRAME_NAME.test(f.name)).length;
+  out.kept = Math.max(0, frames - doomed.length);
+  for (const name of doomed) {
+    // `name` came from readdirSync AND matched FRAME_NAME, which has no path separator in its
+    // alphabet, so this join cannot reach outside `dir`. rmSync is not recursive: a directory
+    // wearing a frame's name is refused rather than emptied.
+    try { fs.rmSync(path.join(dir, name), { force: true }); out.deleted++; }
+    catch (e) { out.errors.push(`${name}: ${e.message}`); }
+  }
+  return out;
+}
+
 function shouldRotateLog(sizeBytes, maxBytes) {
   const size = Number(sizeBytes);
   const max = Number(maxBytes);
@@ -106,7 +168,7 @@ function retentionSql(now, retentionDays) {
 }
 
 module.exports = {
-  DEFAULTS, DAY_MS, MAX_RETENTION_DAYS, MIN_LOG_BYTES, BACKUP_NAME,
+  DEFAULTS, DAY_MS, MAX_RETENTION_DAYS, MIN_LOG_BYTES, BACKUP_NAME, FRAME_NAME,
   normalizeLimits, cutoffFor, selectBackupsToDelete, shouldRotateLog, rotatedName,
-  pruneSql, retentionSql,
+  pruneSql, retentionSql, selectFramesToDelete, pruneFramesDir,
 };

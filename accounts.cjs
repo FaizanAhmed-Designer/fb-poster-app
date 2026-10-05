@@ -1,6 +1,6 @@
 const { pool } = require('./localdb.cjs');
 const { resolvePageToken } = require('./fb.cjs');
-const { mergeSettings, validatePattern, validateWeeklyPattern, validTimezone, AI_MODELS, DEFAULT_SETTINGS } = require('./scheduling.cjs');
+const { mergeSettings, validatePattern, validateWeeklyPattern, validTimezone, validModelId, DEFAULT_SETTINGS } = require('./scheduling.cjs');
 
 const LOCAL_USER = 'local-user';
 
@@ -211,7 +211,14 @@ async function savePageSettings(pageId, body, userId = LOCAL_USER) {
     pattern,
     auto_schedule: body.auto_schedule === true,
     ai_enabled: body.ai_enabled === true,
-    ai_model: AI_MODELS.includes(body.ai_model) ? body.ai_model : DEFAULT_SETTINGS.ai_model,
+    // The account decides which models exist (GET /api/ai/models asks it); this file only decides
+    // whether what arrived could be an id at all. An unknown-but-well-formed id is stored, because
+    // refusing it here is what made the saved model a lie: the retired default came back.
+    ai_model: validModelId(body.ai_model) ? String(body.ai_model).trim() : DEFAULT_SETTINGS.ai_model,
+    // The vision model is the one that reads the clip, and until now nothing wrote the column
+    // migration v9 added, so the Settings dropdown was decoration over `s.ai_vision_model ||
+    // VISION_MODEL`. Empty means "use the app default", which is what captionCompose already does.
+    ai_vision_model: validModelId(body.ai_vision_model) ? String(body.ai_vision_model).trim() : DEFAULT_SETTINGS.ai_vision_model,
     delete_after_post: body.delete_after_post !== false,
     weekly_enabled: body.weekly_enabled === true,
     weekly_pattern: validateWeeklyPattern(body.weekly_pattern),
@@ -221,8 +228,8 @@ async function savePageSettings(pageId, body, userId = LOCAL_USER) {
     import_batch_size: require('./importWindow.cjs').normalizeBatchSize(body.import_batch_size),
   };
   await pool.query(
-    `insert into page_settings (user_id, page_id, reels_per_day, min_gap_minutes, jitter_min, jitter_max, pattern, auto_schedule, ai_enabled, ai_model, delete_after_post, weekly_enabled, weekly_pattern, sync_folder, timezone, ai_prompt, import_batch_size, updated_at)
-     values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17, now())
+    `insert into page_settings (user_id, page_id, reels_per_day, min_gap_minutes, jitter_min, jitter_max, pattern, auto_schedule, ai_enabled, ai_model, ai_vision_model, delete_after_post, weekly_enabled, weekly_pattern, sync_folder, timezone, ai_prompt, import_batch_size, updated_at)
+     values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18, now())
      on conflict (user_id, page_id) do update set
        reels_per_day = excluded.reels_per_day,
        min_gap_minutes = excluded.min_gap_minutes,
@@ -232,6 +239,7 @@ async function savePageSettings(pageId, body, userId = LOCAL_USER) {
        auto_schedule = excluded.auto_schedule,
        ai_enabled = excluded.ai_enabled,
        ai_model = excluded.ai_model,
+       ai_vision_model = excluded.ai_vision_model,
        delete_after_post = excluded.delete_after_post,
        weekly_enabled = excluded.weekly_enabled,
        weekly_pattern = excluded.weekly_pattern,
@@ -241,7 +249,7 @@ async function savePageSettings(pageId, body, userId = LOCAL_USER) {
        import_batch_size = excluded.import_batch_size,
        updated_at = now()`,
     [userId, pageId, s.reels_per_day, s.min_gap_minutes, s.jitter_min, s.jitter_max, JSON.stringify(s.pattern),
-     s.auto_schedule, s.ai_enabled, s.ai_model, s.delete_after_post, s.weekly_enabled,
+     s.auto_schedule, s.ai_enabled, s.ai_model, s.ai_vision_model, s.delete_after_post, s.weekly_enabled,
      s.weekly_pattern ? JSON.stringify(s.weekly_pattern) : null, s.sync_folder, s.timezone, s.ai_prompt,
      s.import_batch_size]
   );

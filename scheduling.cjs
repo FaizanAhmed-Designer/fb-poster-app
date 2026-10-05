@@ -7,6 +7,11 @@ const DEFAULT_SETTINGS = {
   auto_schedule: false,
   ai_enabled: false,
   ai_model: 'llama-3.3-70b-versatile',
+  // Empty means "whatever this app defaults to", which is what captionCompose already implements
+  // (`s.ai_vision_model || VISION_MODEL`). The name is deliberately not repeated here: the one
+  // place a model id lives is aicaption.cjs, and a second copy is how a default goes stale
+  // without anyone noticing for a year.
+  ai_vision_model: '',
   ai_api_key: '',
   delete_after_post: true,
   weekly_enabled: false,
@@ -17,7 +22,18 @@ const DEFAULT_SETTINGS = {
   import_batch_size: require('./importWindow.cjs').DEFAULT_IMPORT_BATCH,
 };
 
-const AI_MODELS = ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b'];
+// A model id is chosen by the account, not by this file. `AI_MODELS` used to be the gate and it
+// held two names: one the owner's account does not offer, the other not a vision model at all, so
+// every model the account really had was rewritten back to the retired default on each save -
+// including from a dropdown that had started listing the truth. Membership is Groq's decision,
+// asked once per Settings open by GET /api/ai/models. What this file still decides is whether
+// what arrived could be an id: bounded length, and nothing that can be more than one token, so a
+// value can never be anything but a name on the way into a request body.
+const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@\/+-]{0,119}$/;
+
+function validModelId(model) {
+  return typeof model === 'string' && MODEL_ID_RE.test(model.trim());
+}
 
 // Timezones we support (UK + USA audiences only).
 const ALLOWED_TIMEZONES = [
@@ -96,7 +112,8 @@ function mergeSettings(row) {
     pattern: validatePattern(r.pattern) || [...DEFAULT_SETTINGS.pattern],
     auto_schedule: typeof r.auto_schedule === 'boolean' ? r.auto_schedule : DEFAULT_SETTINGS.auto_schedule,
     ai_enabled: typeof r.ai_enabled === 'boolean' ? r.ai_enabled : DEFAULT_SETTINGS.ai_enabled,
-    ai_model: AI_MODELS.includes(r.ai_model) ? r.ai_model : DEFAULT_SETTINGS.ai_model,
+    ai_model: validModelId(r.ai_model) ? String(r.ai_model).trim() : DEFAULT_SETTINGS.ai_model,
+    ai_vision_model: validModelId(r.ai_vision_model) ? String(r.ai_vision_model).trim() : DEFAULT_SETTINGS.ai_vision_model,
     ai_api_key: typeof r.ai_api_key === 'string' ? r.ai_api_key : DEFAULT_SETTINGS.ai_api_key,
     delete_after_post: typeof r.delete_after_post === 'boolean' ? r.delete_after_post : DEFAULT_SETTINGS.delete_after_post,
     weekly_enabled: typeof r.weekly_enabled === 'boolean' ? r.weekly_enabled : DEFAULT_SETTINGS.weekly_enabled,
@@ -275,7 +292,7 @@ function capacityInRange(s, now, startDate, endDate) {
 }
 
 module.exports = {
-  DEFAULT_SETTINGS, AI_MODELS, DAY_KEYS, ALLOWED_TIMEZONES,
+  DEFAULT_SETTINGS, validModelId, DAY_KEYS, ALLOWED_TIMEZONES,
   validTime, validTimezone, validatePattern, validateWeeklyPattern, sortTimes,
   mergeSettings, slotsForDay, planSchedule, capacityInRange, nextFreeStart,
   zonedSlot, formatInZone, zonedDayParts,

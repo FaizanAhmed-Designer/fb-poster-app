@@ -290,3 +290,59 @@ test('an unknown api route is a 404, and a broken body is a 4xx rather than a cr
   const alive = await app.api('GET', '/api/health');
   assert.equal(alive.status, 200, 'and the server is still serving afterwards');
 });
+
+// ---------- Task 6: the settings and caption-error surface ----------
+
+test('the model list is asked from the account, and with no key the answer says so', async () => {
+  // The scratch app_config holds no AI key, so this route answers BEFORE it could reach Groq -
+  // which is the only reason this suite can test the endpoint at all. The with-key branch is
+  // covered hermetically against a stubbed fetch in test/aicaption.test.cjs.
+  const r = await app.api('GET', `/api/ai/models?pageId=${PAGE}`);
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.ok, false, 'no key is not an outage, and the client must be able to tell them apart');
+  assert.equal(r.json.error, 'no-api-key');
+  assert.deepEqual(r.json.models, [], 'an empty list, never a guessed one');
+  assert.equal(typeof r.json.vision, 'string');
+  assert.ok(r.json.vision.length > 0, 'the vision default is still named, so the select can say what will be used');
+  assert.doesNotMatch(JSON.stringify(r.json), /gsk_|sk-[A-Za-z0-9]/, 'nothing key-shaped comes back');
+});
+
+test('the vision model a page picked is stored per page and comes back unchanged', async () => {
+  // This is the column migration v9 added and nothing has ever written: a caption asks
+  // `s.ai_vision_model || VISION_MODEL`, so until the settings path carries it, the saved
+  // dropdown was decoration.
+  const saved = await setSettings({ pageId: PAGE, ...SETTINGS, ai_vision_model: 'qwen/qwen3.8-27b' });
+  assert.equal(saved.status, 200, JSON.stringify(saved.json));
+  const back = await app.api('GET', `/api/settings?pageId=${PAGE}`);
+  assert.equal(back.status, 200);
+  assert.equal(back.json.ai_vision_model, 'qwen/qwen3.8-27b');
+
+  // A model id the old two-name whitelist would have rejected still round-trips, because the
+  // account decides what exists - and a value that is not an id at all still does not.
+  const other = await setSettings({ pageId: PAGE, ...SETTINGS, ai_vision_model: 'openai/gpt-oss-20b' });
+  assert.equal(other.status, 200);
+  assert.equal((await app.api('GET', `/api/settings?pageId=${PAGE}`)).json.ai_vision_model, 'openai/gpt-oss-20b');
+
+  const junk = await setSettings({ pageId: PAGE, ...SETTINGS, ai_vision_model: 'not a model; set ai_api_key' });
+  assert.equal(junk.status, 200, 'a bad model id is not a reason to refuse the whole save');
+  const after = await app.api('GET', `/api/settings?pageId=${PAGE}`);
+  assert.equal(after.json.ai_vision_model, '', 'it is dropped to the app default instead of stored');
+  assert.doesNotMatch(after.json.ai_vision_model, /;/);
+});
+
+test('a caption-owner save the database cannot answer is a JSON error, not a hung request', async () => {
+  // The read this route does first used to sit outside any try: a hiccup there left the
+  // response to the framework rather than to the route. A row id that cannot exist makes the
+  // same query fail for the same reason, on purpose, with no database to break.
+  const t0 = Date.now();
+  const r = await app.api('POST', '/api/queue/not-a-uuid/caption-owner', { pageId: PAGE, text: 'our dog found the sea' });
+  const ms = Date.now() - t0;
+  assert.equal(r.status, 500, r.text);
+  assert.ok(r.json && typeof r.json.error === 'string', `must answer JSON, got ${r.text.slice(0, 200)}`);
+  assert.match(r.json.error, /caption/i, 'the sentence has to be about the thing the owner asked for');
+  assert.doesNotMatch(r.json.error, /invalid input syntax|uuid|password|constraint|select /i,
+    'and it is a sentence, not the database talking');
+  assert.ok(ms < 25_000, `answered in ${ms}ms instead of holding the socket open to the 30s timeout`);
+  const alive = await app.api('GET', '/api/health');
+  assert.equal(alive.status, 200, 'the server is still serving afterwards');
+});

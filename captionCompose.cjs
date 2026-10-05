@@ -461,7 +461,7 @@ async function runCaptionBatch(rows, {
 
 module.exports = {
   composeCaptionForRow, runCaptionBatch, DEFAULT_DEPS, GROUND_REASONS,
-  captionFramesDir, FRAMES_SUBDIR,
+  captionFramesDir, FRAMES_SUBDIR, scrubSecret,
   captionOutcome, ownerCaptionResult, writeCaptionOutcome, CAPTION_OUTCOME_SQL,
   CAPTION_CLIP_BUDGET_MS, CAPTION_BATCH_BUDGET_MS, CAPTION_ROW_GAP_MS, DETAIL_LIMIT,
 };
