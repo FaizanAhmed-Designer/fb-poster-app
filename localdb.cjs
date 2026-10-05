@@ -176,7 +176,11 @@ const MIGRATIONS = [
     await p.query(`alter table queue drop constraint if exists queue_user_id_file_hash_key`);
     await p.query(`create unique index if not exists queue_page_hash_idx on queue (user_id, page_id, file_hash)`);
     await p.query(`alter table settings add column if not exists ai_enabled boolean not null default false`);
-    await p.query(`alter table settings add column if not exists ai_model text not null default 'llama-3.3-70b-versatile'`);
+    // Fresh installs only. This default used to read 'llama-3.3-70b-versatile', which the
+    // owner's Groq account does not offer, so every caption was written by a silent fallback.
+    // Changing the text here does NOT reach a database that already has the column - that is
+    // what v11 below is for.
+    await p.query(`alter table settings add column if not exists ai_model text not null default 'openai/gpt-oss-120b'`);
     await p.query(`alter table settings add column if not exists ai_api_key text not null default ''`);
     await p.query(`alter table settings add column if not exists delete_after_post boolean not null default true`);
     await p.query(`alter table settings add column if not exists weekly_enabled boolean not null default false`);
@@ -207,7 +211,7 @@ const MIGRATIONS = [
       pattern jsonb not null default '["12:00","15:00","19:00"]',
       auto_schedule boolean not null default false,
       ai_enabled boolean not null default false,
-      ai_model text not null default 'llama-3.3-70b-versatile',
+      ai_model text not null default 'openai/gpt-oss-120b',
       delete_after_post boolean not null default true,
       weekly_enabled boolean not null default false,
       weekly_pattern jsonb,
@@ -319,6 +323,17 @@ const MIGRATIONS = [
     // The model that sees images is a different model from the one that writes text,
     // and it is per page because accounts differ in which models they can reach.
     await p.query(`alter table page_settings add column if not exists ai_vision_model text not null default 'qwen/qwen3.8-27b'`);
+  },
+  async (p) => {
+    // v11 - repair the rows the changed defaults above cannot reach.
+    // The old default is not offered by this account, so every row carrying it has
+    // been silently falling back. Editing the v2/v3-era default text above only helps fresh
+    // installs; existing databases still hold the unusable value, so move them too. v10 is
+    // already applied on the owner's database, so this had to be a NEW appended version.
+    // Deliberately narrow: only rows that still carry the retired string. A page whose owner
+    // picked some other model is left exactly as they left it, and re-running is a no-op.
+    await p.query(`update settings set ai_model = 'openai/gpt-oss-120b' where ai_model = 'llama-3.3-70b-versatile'`);
+    await p.query(`update page_settings set ai_model = 'openai/gpt-oss-120b' where ai_model = 'llama-3.3-70b-versatile'`);
   },
 ];
 

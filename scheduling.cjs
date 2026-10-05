@@ -6,7 +6,14 @@ const DEFAULT_SETTINGS = {
   pattern: ['12:00', '15:00', '19:00'],
   auto_schedule: false,
   ai_enabled: false,
-  ai_model: 'llama-3.3-70b-versatile',
+  // Not a literal, and not a name this file owns. This value is WRITTEN into page_settings.ai_model
+  // whenever a save arrives without a usable model id - which is what the Settings screen does when
+  // the account's model list could not be fetched - so it is a stored default, not a display
+  // fallback. It used to read 'llama-3.3-70b-versatile', a model this account does not offer, and
+  // that is how a retired value kept coming back after the schema default was fixed: the v11
+  // migration repairs the rows, this line stops them regrowing. The one place a text model id
+  // lives is aicaption.cjs, same reasoning as ai_vision_model below.
+  ai_model: require('./aicaption.cjs').TEXT_MODEL,
   // Empty means "whatever this app defaults to", which is what captionCompose already implements
   // (`s.ai_vision_model || VISION_MODEL`). The name is deliberately not repeated here: the one
   // place a model id lives is aicaption.cjs, and a second copy is how a default goes stale

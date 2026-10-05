@@ -184,3 +184,65 @@ test('the frames the captions write are pruned by the pass that already runs', (
   assert.equal((server.match(/startFramesPrune|framesPruneTimer|pruneFrames\(\)/g) || []).length, 0,
     'no second scheduler for frames');
 });
+
+// ---------- The retired default (Task 8) ----------
+// Measured against the owner's Groq account on 2026-10-04: `llama-3.3-70b-versatile` was the
+// stored default in every one of their five pages and is not a model the account offers, so every
+// caption this app ever wrote came from a fallback the UI never mentioned. Below is the contract
+// that keeps it from coming back - in the schema for fresh installs, in the migration array for
+// databases that already have the column, and in the one JS default the app actually INSERTs.
+
+test('no stored default points at a model the account does not have', () => {
+  const ldb = fs.readFileSync(path.join(ROOT, 'localdb.cjs'), 'utf8');
+  assert.doesNotMatch(ldb, /default 'llama-3\.3-70b-versatile'/,
+    'silent fallback from an unreachable default is how every caption so far was written');
+  assert.match(ldb, /default 'openai\/gpt-oss-120b'/);
+  // BOTH column definitions, not one. `settings` and `page_settings` each carry an ai_model
+  // default; fixing one table and leaving the other is the same bug with fewer rows to show it.
+  assert.equal((ldb.match(/default 'openai\/gpt-oss-120b'/g) || []).length, 2,
+    'the settings and page_settings ai_model defaults must both name the reachable model');
+});
+
+test('the dead-default repair is an appended v11, not an edit inside a migration already applied', () => {
+  // v10 is already applied on the owner's fb_poster, and runMigrations() starts at
+  // max(version)+1 - so a repair written into v10 (or v2/v3) can never run there. The array is
+  // append-only and the version is the position, which is what this test reads.
+  const ldb = fs.readFileSync(path.join(ROOT, 'localdb.cjs'), 'utf8');
+  const list = ldb.slice(ldb.indexOf('const MIGRATIONS = ['), ldb.indexOf('\n];'));
+  assert.ok(list.length > 2000, 'the MIGRATIONS array was found');
+  const entries = list.split(/(?=^ {2}async \(p\) => \{)/m).slice(1);
+  assert.ok(entries.length >= 11, `the array must still hold every version by position, saw ${entries.length}`);
+  // Only executable statements are compared: the retired name appears in explanatory comments,
+  // and a comment is not what runs against the owner's database.
+  const sqlOf = (chunk) => chunk.split(/\r?\n/).filter((l) => /^\s*await p\.query\(/.test(l)).join('\n');
+  const before = sqlOf(entries.slice(0, entries.length - 1).join('\n'));
+  assert.ok(!before.includes('llama-3.3-70b-versatile'),
+    'no already-applied migration may be edited to write the retired model - append a version instead');
+
+  const repair = sqlOf(entries[10]);
+  assert.match(repair, /update settings set ai_model = 'openai\/gpt-oss-120b' where ai_model = 'llama-3\.3-70b-versatile'/,
+    'v11 must move the rows the changed defaults cannot reach');
+  assert.match(repair, /update page_settings set ai_model = 'openai\/gpt-oss-120b' where ai_model = 'llama-3\.3-70b-versatile'/);
+  // Narrow, because this runs against the owner's live data: only rows that still carry the
+  // retired value. A page whose owner picked some other model is left alone.
+  for (const stmt of repair.split(/\r?\n/).filter((l) => /update .* set ai_model/.test(l))) {
+    assert.match(stmt, /where ai_model = 'llama-3\.3-70b-versatile'`,?$|where ai_model = 'llama-3\.3-70b-versatile'`/,
+      `an unconditional update would overwrite a model the owner chose: ${stmt.trim()}`);
+  }
+});
+
+test('the model the app writes when a save carries no model id is one the account can reach', () => {
+  // DEFAULT_SETTINGS.ai_model is not a display fallback: savePageSettings/mergeSettings STORE it
+  // into page_settings.ai_model whenever the request has no usable id - which is exactly what a
+  // Settings save does when the account's model list could not be fetched. Left at the retired
+  // value, it regrew what the v11 migration repaired.
+  const { DEFAULT_SETTINGS } = require(path.join(ROOT, 'scheduling.cjs'));
+  const { TEXT_MODEL } = require(path.join(ROOT, 'aicaption.cjs'));
+  assert.notStrictEqual(DEFAULT_SETTINGS.ai_model, 'llama-3.3-70b-versatile',
+    'the stored default must not be the model this account does not have');
+  assert.strictEqual(DEFAULT_SETTINGS.ai_model, TEXT_MODEL,
+    'one place a text model id lives: a second copy is how a default goes stale unnoticed');
+  assert.strictEqual(DEFAULT_SETTINGS.ai_vision_model, '',
+    'the vision default stays "whatever aicaption says", not a name repeated here');
+});
+
