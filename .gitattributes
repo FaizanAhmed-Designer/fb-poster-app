@@ -4,3 +4,8 @@
 installer/**/*.cmd text eol=crlf
 installer/**/*.vbs text eol=crlf
 installer/FBPoster.iss text eol=crlf
+
+# The root launcher is the file the Desktop and Startup shortcuts hand to wscript, so it
+# is under the same rule as the installer copy. Without it a checkout that normalises
+# line endings leaves the app unlaunchable by double-click.
+/start-hidden.vbs text eol=crlf
