@@ -3,12 +3,13 @@
 // Programs -> Startup. All three are per-user locations, so no administrator
 // rights are needed.
 //
-// They point at wscript.exe running start-hidden.vbs, which starts PostgreSQL
-// and the server if needed and opens the app window -- so a double-click is the
-// whole launch, no terminal and no npm command.
+// They run node.exe on supervisor.cjs, which starts PostgreSQL and the server if
+// needed, opens the app window, and then keeps it running -- so a double-click is
+// the whole launch, no terminal and no npm command.
 //
-// The Startup copy is what keeps the posting going: without it a reboot leaves
-// the app down until someone notices, and the queue silently stops draining.
+// This used to be wscript.exe on start-hidden.vbs. It is not any more because
+// antivirus kept quarantining that .vbs by file hash and took the app down with it;
+// see the header of supervisor.cjs.
 //
 // Run with --dry-run to print exactly what would be created without writing.
 const { spawnSync } = require('child_process');
@@ -16,9 +17,13 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
-const VBS = path.join(ROOT, 'start-hidden.vbs');
+const SUPERVISOR = path.join(ROOT, 'supervisor.cjs');
 const ICON = path.join(ROOT, 'public', 'icon.ico');
 const NAME = 'FB Poster';
+
+// Absolute, so a shortcut fired at Windows login works before PATH is settled.
+const NODE_EXE = fs.existsSync('C:\\Program Files\\nodejs\\node.exe')
+  ? 'C:\\Program Files\\nodejs\\node.exe' : 'node.exe';
 
 const dryRun = process.argv.includes('--dry-run');
 
@@ -69,7 +74,7 @@ function buildScript(links) {
 }
 
 function main() {
-  if (!fs.existsSync(VBS)) throw new Error(`${VBS} is missing — the shortcut would launch nothing`);
+  if (!fs.existsSync(SUPERVISOR)) throw new Error(`${SUPERVISOR} is missing — the shortcut would launch nothing`);
   if (!fs.existsSync(ICON)) {
     if (dryRun) {
       console.log(`[DESKTOP] (dry-run) icon missing, would run: node ${path.relative(ROOT, path.join(__dirname, 'make-icon.cjs'))}`);
@@ -82,8 +87,8 @@ function main() {
   const links = targets().map(t => ({
     path: t.path,
     desc: t.desc,
-    target: 'wscript.exe',
-    args: `"${VBS}"`,
+    target: NODE_EXE,
+    args: `"${SUPERVISOR}"`,
     icon: `${ICON},0`,
     workdir: ROOT,
   }));

@@ -5,34 +5,76 @@ const path = require('path');
 const ROOT = path.join(__dirname, '..');
 
 const tool = fs.readFileSync(path.join(ROOT, 'tools', 'create-desktop-app.cjs'), 'utf8');
+const sup = fs.readFileSync(path.join(ROOT, 'supervisor.cjs'), 'utf8');
 
 test('every FB Poster shortcut points at a launcher that is actually on disk', () => {
-  // "Windows Script Host: Can not find script file D:\fb-poster-app-clean\start-hidden.vbs"
-  // was the whole symptom. The desktop shortcut named a file no test guaranteed existed, and
-  // because the copy at the repo root was never committed, nothing could put it back.
-  const vbs = path.join(ROOT, 'start-hidden.vbs');
-  assert.ok(fs.existsSync(vbs), `${vbs} is missing — double-clicking FB Poster cannot launch anything`);
-  assert.ok(fs.statSync(vbs).size > 1000, 'a truncated launcher is as dead as a missing one');
-  assert.match(fs.readFileSync(vbs, 'utf8'), /Sub StartServer/, 'the launcher on disk is the real watchdog, not a stub');
+  // "Windows Script Host: Can not find script file D:\fb-poster-app-clean\start-hidden.vbs" was
+  // the symptom twice over. The first time the cause was that the file was never committed; the
+  // second time antivirus deleted it while the app was running. Both are covered here: the file
+  // must exist, and it must be the thing the shortcut names.
+  const launcher = path.join(ROOT, 'supervisor.cjs');
+  assert.ok(fs.existsSync(launcher), `${launcher} is missing — double-clicking FB Poster cannot launch anything`);
+  assert.ok(fs.statSync(launcher).size > 4000, 'a truncated launcher is as dead as a missing one');
+  assert.match(fs.readFileSync(launcher, 'utf8'), /function startServer/,
+    'the launcher on disk is the real supervisor, not a stub');
+});
+
+test('the launcher is not a .vbs any more, and the shortcut does not name wscript', () => {
+  // The .vbs was being quarantined by file hash: 360's summary holds both MD5s this repo ever
+  // shipped. A hash rule cannot be dodged by re-saving the same file, so the launcher stopped
+  // being a script file and became an argument to a signed binary.
+  // Asserted on the constructs, not on prose - the header comment of each file names wscript and
+  // the .vbs to explain why they are gone, and a comment must not be what breaks this test.
+  assert.doesNotMatch(tool, /target:\s*'wscript\.exe'/, 'no shortcut may hand a script file to wscript again');
+  assert.doesNotMatch(tool, /args:\s*`"\$\{VBS\}`/, 'the shortcut names supervisor.cjs');
+  assert.match(tool, /const SUPERVISOR = path\.join\(ROOT, 'supervisor\.cjs'\)/);
+  assert.match(tool, /target: NODE_EXE/, 'absolute node path, so it works before PATH is settled at login');
 });
 
 test('the shortcut tool refuses to build a link to a launcher that is not there', () => {
-  assert.match(tool, /if \(!fs\.existsSync\(VBS\)\) throw/,
+  assert.match(tool, /if \(!fs\.existsSync\(SUPERVISOR\)\) throw/,
     'a missing launcher must stop the install rather than leave a broken icon on the desktop');
-});
-
-test('the launcher uses the line endings wscript is known to accept', () => {
-  // .gitattributes says it plainly: wscript is fragile on LF-only files. The copy recovered
-  // from the snapshot was LF-only, so the rule is now pinned for the root launcher too.
-  const raw = fs.readFileSync(path.join(ROOT, 'start-hidden.vbs'), 'latin1');
-  const lf = (raw.match(/\n/g) || []).length;
-  const crlf = (raw.match(/\r\n/g) || []).length;
-  assert.ok(lf > 0, 'the launcher should have lines at all');
-  assert.equal(crlf, lf, 'every line must end CRLF — an LF-only launcher may not start on double-click');
 });
 
 test('FB Poster is wired to start on login, not only when someone double-clicks', () => {
   assert.match(tool, /'Startup'/,
     'without a Startup entry a reboot leaves the queue undrained until a person notices');
   assert.match(tool, /starts on login and keeps posting/);
+});
+
+test('the supervisor hides its own console instead of asking a script host to', () => {
+  // node is a console binary: a shortcut straight at it would leave a black window all session,
+  // which the .vbs avoided by running under wscript. Re-spawning with CREATE_NO_WINDOW keeps the
+  // hidden behaviour with no script file on disk.
+  assert.match(sup, /FBPOSTER_SUPERVISED/);
+  assert.match(sup, /windowsHide: true/);
+  assert.match(sup, /--fg/, 'and there is a way to run it in the foreground for debugging');
+});
+
+test('the postgres retry loop actually retries', () => {
+  // Caught while reading the port: ensurePostgres was written sync and used `return sleep(3000)`
+  // inside its attempt loop, which would have abandoned attempts 2 and 3 - the three tries the
+  // failure dialog promises would have been one.
+  assert.match(sup, /async function ensurePostgres/);
+  assert.match(sup, /await sleep\(3000\)/, 'the wait between attempts must not return from the function');
+  assert.doesNotMatch(sup, /return sleep\(/);
+  assert.match(sup, /await ensurePostgres\(\)/, 'and the caller must await it');
+});
+
+test('the supervisor writes each log line once', () => {
+  // The detached child's stdout is redirected into launcher.log, so an unconditional
+  // process.stdout.write inside log() put every line in the file twice. Found by reading the log
+  // after the first supervised boot, not by a test that had passed.
+  assert.match(sup, /if \(FOREGROUND\) process\.stdout\.write/,
+    'the console copy is only for a person running it with --fg');
+});
+
+test('the rules the antivirus incident taught us are still the rules in force', () => {
+  // Each of these came from a real failure and must not be "tidied" away in a later refactor.
+  assert.match(sup, /spawnSync\('taskkill', \['\/PID', String\(pid\), '\/F'\]/,
+    'node is stopped by PID, forced');
+  assert.doesNotMatch(sup, /'\/T'/,
+    'never the whole process tree - node\'s children here are ffmpeg and pg_dump mid-upload');
+  assert.match(sup, /stale postmaster\.pid/);
+  assert.match(sup, /Quit is checked FIRST/, 'a quit must not be mistaken for a crash and relaunched');
 });
