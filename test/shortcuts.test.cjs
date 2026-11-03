@@ -69,6 +69,17 @@ test('the supervisor writes each log line once', () => {
     'the console copy is only for a person running it with --fg');
 });
 
+test('pg_ctl is waited on by process, not by handle', () => {
+  // The 90-second dead window at login that produced "can't reach this page".
+  // spawnSync defaults to stdio:'pipe'; pg_ctl hands that handle to the postmaster it starts, so
+  // the pipe stays open for the life of the database and spawnSync waits for it even after pg_ctl
+  // has exited. Measured: postgres said "ready to accept connections" 2 s in, the supervisor
+  // reported it 90 s in - exactly the spawnSync timeout.
+  assert.match(sup, /const quiet = \{ windowsHide: true, stdio: 'ignore' \}/);
+  assert.match(sup, /\.\.\.quiet, timeout: 75000/, 'the start call must not inherit a pipe');
+  assert.match(sup, /stdio: 'ignore', timeout: 20000/, 'taskkill too');
+});
+
 test('the rules the antivirus incident taught us are still the rules in force', () => {
   // Each of these came from a real failure and must not be "tidied" away in a later refactor.
   assert.match(sup, /spawnSync\('taskkill', \['\/PID', String\(pid\), '\/F'\]/,

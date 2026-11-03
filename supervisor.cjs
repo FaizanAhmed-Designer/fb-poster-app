@@ -149,7 +149,14 @@ async function ensurePostgres() {
     fail('PostgreSQL was not found',
       `Expected pg_ctl at:\n  ${PGCTL}\n\nFix PG_DUMP in ${path.join(ROOT, '.env')} and try again.`);
   }
-  const status = () => spawnSync(PGCTL, ['status', '-D', CFG.pgData], { windowsHide: true, timeout: 30000 }).status;
+  // stdio:'ignore' is load-bearing, not tidiness. spawnSync defaults to 'pipe', and pg_ctl hands
+  // that pipe to the postmaster it starts - so the pipe stays open for the life of the database,
+  // and spawnSync keeps waiting for it to close long after pg_ctl itself has finished. Measured on
+  // a real login boot: postgres reported "ready to accept connections" 2 s in, the supervisor
+  // logged it 90 s in, because 90 s was the spawnSync timeout. The .vbs never had this because
+  // WshShell.Run waits on the process, not on a handle.
+  const quiet = { windowsHide: true, stdio: 'ignore' };
+  const status = () => spawnSync(PGCTL, ['status', '-D', CFG.pgData], { ...quiet, timeout: 30000 }).status;
 
   const rc = status();
   if (rc === 0) return;
@@ -166,7 +173,7 @@ async function ensurePostgres() {
 
   for (let attempt = 1; attempt <= L.PG_START_ATTEMPTS; attempt++) {
     spawnSync(PGCTL, ['-D', CFG.pgData, '-l', LOGS.postgres, '-w', '-t', '60', 'start'],
-      { windowsHide: true, timeout: 90000 });
+      { ...quiet, timeout: 75000 });
     if (status() === 0) { log(`postgres up (attempt ${attempt})`); return; }
     log(`postgres start attempt ${attempt} did not bring the cluster up`);
     await sleep(3000);
@@ -250,7 +257,7 @@ function writeAbandoned(reason) {
 // already committed.
 function stopOurNode() {
   for (const pid of ourNodePids()) {
-    spawnSync('taskkill', ['/PID', String(pid), '/F'], { windowsHide: true, timeout: 20000 });
+    spawnSync('taskkill', ['/PID', String(pid), '/F'], { windowsHide: true, stdio: 'ignore', timeout: 20000 });
     log(`stopped node pid ${pid} (quit)`);
   }
 }
@@ -259,7 +266,8 @@ function stopOurNode() {
 // take that with it.
 function stopDatabase() {
   if (!fs.existsSync(PGCTL)) return;
-  spawnSync(PGCTL, ['-D', CFG.pgData, '-m', 'fast', 'stop'], { windowsHide: true, timeout: 90000 });
+  spawnSync(PGCTL, ['-D', CFG.pgData, '-m', 'fast', 'stop'],
+    { windowsHide: true, stdio: 'ignore', timeout: 90000 });
   log('postgres stopped (quit asked for it)');
 }
 
