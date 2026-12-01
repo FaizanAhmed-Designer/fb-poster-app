@@ -1,5 +1,0 @@
-{
-  "version": "1.0.0",
-  "notes": "v1 stable: dev/prod split (APP_ENV), safe self-updater with pre-migration backup, cross-process posting lock.",
-  "url": ""
-}

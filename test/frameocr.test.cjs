@@ -131,8 +131,6 @@ test('the OCR script is packed, because a shipped reader with no script fails si
   assert.match(ps, /AvailableRecognizerLanguages|TryCreateFromUserProfileLanguages|TryCreateFromLanguage/,
     'and it says which language it used, because "no text" and "no recognizer" are different answers');
   assert.doesNotMatch(ps, /Invoke-WebRequest|DownloadString|curl|iwr /i, 'it downloads nothing');
-  const pack = fs.readFileSync(path.join(ROOT, 'tools', 'pack-update.cjs'), 'utf8');
-  assert.match(pack, /const TOP_DIRS = \[[^\]]*'installer'/, 'installer/ is still in the package');
 });
 
 // ---------------------------------------------------------------- the caption's new evidence

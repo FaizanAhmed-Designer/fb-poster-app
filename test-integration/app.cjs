@@ -11,21 +11,19 @@
 //      unless current_database() says the scratch name;
 //   3. the port is not the app's 8081 and must be free;
 //   4. FBPOSTER_AUTOMATION=0, so nothing can schedule a post, refresh a token,
-//      auto-import, prune data or spawn the power watcher;
-//   5. UPDATE_FEED_URL points at a closed localhost port, so an update check can only
-//      fail fast - the suite never reaches the internet;
-//   6. every other fb_poster* database is fingerprinted by start() - per-table row
+//      auto-import, prune data or act on its own;
+//   5. every other fb_poster* database is fingerprinted by start() - per-table row
 //      counts, the max migration version and the column lists of the two tables this
 //      plan changes - and compared again by verifyNoRealDamage(), which every test file
 //      calls in its teardown through runTeardown(). Counts alone could not see DDL: the
 //      owner's fb_poster has had columns added by an app restart, and no row count would
 //      have flagged a test doing the same thing;
-//   7. `npm run test:integration` runs the files one at a time (--test-concurrency=1).
+//   6. `npm run test:integration` runs the files one at a time (--test-concurrency=1).
 //      Every file owns the same scratch database name and the same port, so two files
 //      booting in parallel would drop each other's database mid-run - which is worse
 //      than a failure, because the surviving file is then writing into a database the
 //      other one recreated;
-//   8. the temp dir that holds the cleartext PG_PASSWORD is removed by cleanup() - by
+//   7. the temp dir that holds the cleartext PG_PASSWORD is removed by cleanup() - by
 //      the harness itself on every start() failure path, and by each test file's
 //      teardown - so a red run never leaves the owner's database password in %TEMP%.
 const fs = require('fs');
@@ -252,13 +250,6 @@ async function start() {
   // test teardown could reach the directory. The harness owns the leak, so the harness
   // wraps the whole body and cleans up in its own catch.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fbinteg-'));
-  // The update check reads two folders (staged package, launcher state). Both live
-  // inside this scratch dir, which cleanup() already removes, so a test can stage a
-  // package without touching the one the owner put there for prod.
-  const updatesDir = path.join(tmp, 'updates');
-  const updateStateDir = path.join(tmp, 'update-state');
-  fs.mkdirSync(updatesDir, { recursive: true });
-  fs.mkdirSync(updateStateDir, { recursive: true });
   let child = null;
   try {
     // Prove this process is on the scratch database before anything is written. The
@@ -278,14 +269,14 @@ async function start() {
     await pool.end();
     if (mine !== SCRATCH_DB) throw new Error(`integration suite: refusing to run, localdb bound ${mine} instead of ${SCRATCH_DB}`);
 
-    // server.cjs loads its env file with override:true, so the file - not the spawned
-    // environment - is what actually wins. It lives in the OS temp dir and is removed
-    // with it; the repo .env is never touched.
+    // server.cjs loads this env file with override:false, so the spawned environment
+    // still wins when a real variable is set. It lives in the OS temp dir and is
+    // removed with it; the repo .env is never touched.
     const envFile = path.join(tmp, '.env');
     const lines = [
       `PG_HOST=${PG.host}`, `PG_PORT=${PG.port}`, `PG_USER=${PG.user}`, `PG_PASSWORD=${PG.password}`,
       `PG_DATABASE=${SCRATCH_DB}`, `PORT=${PORT}`, 'HOST=127.0.0.1', 'FBPOSTER_AUTOMATION=0',
-      `ADMIN_API_KEY=${ADMIN_KEY}`, 'UPDATE_FEED_URL=https://127.0.0.1:9/latest.json',
+      `ADMIN_API_KEY=${ADMIN_KEY}`,
       `FBPOSTER_DATA_DIR=${tmp}`, `LOG_DIR=${path.join(tmp, 'logs')}`, `UPLOAD_DIR=${path.join(tmp, 'uploads')}`,
       `BACKUP_DIR=${path.join(tmp, 'backups')}`, `HASH_CACHE_FILE=${path.join(tmp, 'hash-cache.json')}`,
       `PG_DUMP=${process.env.PG_DUMP || path.join(PGBIN, 'pg_dump.exe')}`,
@@ -298,13 +289,6 @@ async function start() {
       DOTENV_CONFIG_PATH: envFile,
       PG_DATABASE: SCRATCH_DB,
       PORT: String(PORT),
-      // Same reasoning as UPDATE_FEED_URL above: the update check now also looks at the
-      // local package folder, and on the owner's machine that folder can legitimately
-      // contain a real update.zip staged for prod. A test must not see it - and must
-      // never write its update request into the app root, where the live launcher
-      // watches for one and would act on it.
-      FBPOSTER_UPDATES_DIR: updatesDir,
-      FBPOSTER_UPDATE_STATE_DIR: updateStateDir,
     };
     child = spawn(process.execPath, ['server.cjs'], { cwd: REPO, env: childEnv });
     const tail = [];
@@ -353,7 +337,7 @@ async function start() {
       return { status: res.status, json, text, headers: res.headers };
     };
 
-    return { base, api, child, tmp, envFile, port: PORT, adminKey: ADMIN_KEY, childEnv, updatesDir, updateStateDir, beforeFingerprint: capturedFingerprint, tail: () => tail.join(''), stop: () => stop(child), db: dbClient };
+    return { base, api, child, tmp, envFile, port: PORT, adminKey: ADMIN_KEY, childEnv, beforeFingerprint: capturedFingerprint, tail: () => tail.join(''), stop: () => stop(child), db: dbClient };
   } catch (err) {
     // stop() first: on Windows a log file the server still holds would make the removal
     // below fail, and this is the path that keeps the cleartext password off the disk.

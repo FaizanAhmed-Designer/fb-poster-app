@@ -387,32 +387,12 @@ test('the frames route answers without ever consulting the API key', () => {
   assert.match(body, /costTokens: 0/);
 });
 
-test('an update can be looked for whether or not a banner ever appeared', () => {
-  // The owner's complaint was "there is no update option on v1.1.0", and the cause was not a
-  // regression: the banner only renders when a newer build is already KNOWN, and on a machine
-  // whose release feed is unreachable it never is. So the door has to exist independent of it.
-  assert.match(html, /id="updateOpenBtn"/, 'a check-for-updates control is in the markup');
-  assert.match(html, /id="appVersion"[^>]*><\/span>\s*<!--/, 'and it sits beside the version badge, not inside a banner');
-  const at = appjs.indexOf("const openBtn = $('updateOpenBtn')");
-  assert.ok(at > -1, 'it is bound');
-  const handler = appjs.slice(at, at + 700);
-  assert.match(handler, /api\('\/api\/version'\)/, 'it asks the server rather than guessing');
-  assert.match(handler, /renderUpdateStatus\(v\)/, 'and it shows the answer');
-  assert.match(handler, /modal\.classList\.add\('open'\)/, 'in the one dialog that already explains what an update touches');
-  // The up-to-date state has to be sayable. A banner that only ever means "newer exists" leaves
-  // "am I current?" unanswered, which is the question that was asked.
-  assert.match(appjs, /You are on the newest version/, 'Check now answers "no, you are current" out loud');
-});
-
-test('an unreachable feed is described as unreachable, not as an error the app made', () => {
-  const at = appjs.indexOf('function updateFeedSentence');
-  assert.ok(at > -1, 'the feed error has one translator');
-  const fn = appjs.slice(at, appjs.indexOf('\n}', at));
-  assert.match(fn, /HTTP\\s\*404[\s\S]{0,80}no public release list/, 'HTTP 404 is the normal state of a repo with no releases, and must not read as a fault');
-  assert.doesNotMatch(fn, /GitHub said/, 'the raw engineer sentence is not shown');
-  const render = appjs.slice(appjs.indexOf('function renderUpdateStatus'));
-  assert.match(render, /updateFeedSentence\(v\.error\)/, 'the renderer uses it rather than echoing the error');
-  assert.match(render, /update package on this PC is still ready/i, 'and says what still works when the feed does not');
+test('the header version badge is fed by health, with no update banner', () => {
+  assert.match(html, /id="appVersion"/, 'the installed-version badge stays in the header');
+  assert.doesNotMatch(html, /id="update(Banner|Modal|OpenBtn)"/, 'no update banner or dialog is left in the page');
+  assert.match(appjs, /async function showAppVersion/);
+  assert.match(appjs, /api\('\/api\/health'\)/, 'the badge asks the public health endpoint');
+  assert.doesNotMatch(appjs, /api\('\/api\/version'\)/, 'no release check is left in the client');
 });
 
 test('the jitter and daily-cap boxes exist, so saving settings cannot erase them', () => {

@@ -413,18 +413,9 @@ app.get('/api/monitor/events.csv', async (req, res) => {
   }
 });
 
-// Version comparison and the local update feed live in updateFeed.cjs, shared with
-// tools/update.cjs, so the check that offers a version and the updater that enforces
-// it cannot drift into disagreeing about what "newer" means.
-const { isNewerVersion, readLocalRelease, chooseRelease, readRequest, writeRequest, readStatus, stateDir } = require('./updateFeed.cjs');
-// The launcher watches this folder for an update request. Overridable so an installed
-// copy can keep its state outside a read-only program folder, and so a test can never
-// hand a live launcher a real request.
-const UPDATE_STATE_DIR = stateDir(__dirname);
-// The release version the footer and the update check show. version.json is the one
-// place to bump it — package.json stays the npm package's own identity. If the file
-// is missing (a partial update that shipped without it) package.json's version is the
-// honest fallback, not a fabricated number.
+// The installed version shown in the header and /api/health. version.json is the one
+// place to bump it; package.json stays the npm package's own identity. If the file is
+// missing, package.json's version is the honest fallback, not a fabricated number.
 function readVersionFile() {
   try {
     const j = JSON.parse(fs.readFileSync(path.join(__dirname, 'version.json'), 'utf8'));
@@ -436,122 +427,6 @@ const { version: APP_VERSION, channel: APP_CHANNEL } = readVersionFile();
 function readAppVersion() {
   try { return String(require('./package.json').version || '0.0.0'); } catch { return '0.0.0'; }
 }
-function readLatestRelease() {
-  try {
-    const raw = fs.readFileSync(path.join(__dirname, 'latest.json'), 'utf8');
-    const j = JSON.parse(raw);
-    const { parseIntegrity } = require('./releaseCheck.cjs');
-    return { version: String(j.version || ''), notes: String(j.notes || ''), url: String(j.url || ''), ...parseIntegrity(j) };
-  } catch { return null; }
-}
-
-// GitHub Releases is the live feed; latest.json is the snapshot shipped inside the
-// app. The check runs in the background so /api/version stays instant, and a failed
-// check keeps reporting the snapshot instead of claiming "up to date" from nothing.
-const { fetchLatestRelease, fetchFromStaticFeed, DEFAULT_REPO_SLUG } = require('./releaseCheck.cjs');
-const RELEASE_TTL_MS = 6 * 60 * 60 * 1000;
-let releaseCache = { at: 0, data: null, error: null, checking: false, via: null };
-
-async function refreshReleaseCache() {
-  if (releaseCache.checking) return;
-  releaseCache.checking = true;
-  const feedUrl = process.env.UPDATE_FEED_URL || '';
-  try {
-    const data = feedUrl
-      ? await fetchFromStaticFeed({ url: feedUrl })
-      : await fetchLatestRelease({ slug: process.env.UPDATE_REPO_SLUG || DEFAULT_REPO_SLUG });
-    releaseCache = { at: Date.now(), data: data || null, error: data ? null : 'No published release found yet', checking: false, via: feedUrl ? 'feed' : 'github' };
-  } catch (e) {
-    releaseCache = { at: Date.now(), data: null, error: String(e.message || e).slice(0, 200), checking: false, via: null };
-  }
-}
-
-app.get('/api/version', (req, res) => {
-  // The installed version comes from version.json, the one place UPDATE.md says to
-  // bump. Reading package.json here made an app updated to 1.1.0 keep reporting
-  // current 1.0.0, so it offered the same update forever.
-  const current = APP_VERSION;
-  const stale = Date.now() - releaseCache.at > RELEASE_TTL_MS;
-  if (req.query.refresh === '1' || stale) refreshReleaseCache();
-  const live = releaseCache.data;
-  const bundled = live ? null : readLatestRelease();
-  const local = readLocalRelease();
-  const pick = chooseRelease({ current, live, bundled, local });
-  const best = pick.best;
-  const updateAvailable = pick.updateAvailable;
-  res.json({
-    ok: true,
-    current,
-    latest: best && best.version ? best.version : current,
-    updateAvailable,
-    notes: updateAvailable ? (best.notes || '') : '',
-    url: updateAvailable ? (best.url || '') : '',
-    // [Update Now] only for a package already sitting on this disk: it is the one
-    // update this machine can install without downloading anything.
-    applyAvailable: pick.applyAvailable,
-    zipName: pick.applyAvailable ? local.zip.name : null,
-    // Only meaningful next to a download the user is about to make, so they can tell
-    // a truncated browser download from the real installer.
-    installerSize: updateAvailable ? (best.size || null) : null,
-    installerSha256: updateAvailable ? (best.sha256 || null) : null,
-    installerName: updateAvailable ? (best.fileName || '') : '',
-    source: best === local ? 'local' : (live ? (releaseCache.via === 'feed' ? 'feed' : 'github') : (bundled ? 'bundled' : 'none')),
-    // Before the first background check finishes there is no live answer at all.
-    // Saying "checked never" is worse than saying "checking now", because the user
-    // would read a stale bundled number as a real answer.
-    pending: !releaseCache.at,
-    checkedAt: releaseCache.at ? new Date(releaseCache.at).toISOString() : null,
-    checking: releaseCache.checking,
-    error: releaseCache.error,
-    repo: process.env.UPDATE_REPO_SLUG || DEFAULT_REPO_SLUG,
-  });
-});
-
-// Asking for an update writes one small file and nothing else. The launcher — not
-// this process — stops node, runs tools/update.cjs and brings it back, so the app
-// never stops the one process serving the button that asked it to stop.
-app.post('/api/update/apply', (req, res) => {
-  if (PUBLIC_BIND) {
-    return res.status(403).json({ error: 'Self-update is a desktop feature. On a hosted FB Poster the code is not yours to swap.' });
-  }
-  const already = readRequest(UPDATE_STATE_DIR);
-  if (already) {
-    return res.status(409).json({ error: 'An update is already queued for the next restart.', state: already.state });
-  }
-  // Recomputed here rather than trusted from the browser: the banner could be stale,
-  // and the zip could have been taken off the disk since it was read.
-  const local = readLocalRelease();
-  const pick = chooseRelease({
-    current: APP_VERSION,
-    live: releaseCache.data,
-    bundled: readLatestRelease(),
-    local,
-  });
-  if (!pick.applyAvailable) {
-    return res.status(400).json({ error: 'No update package is staged on this machine to apply.' });
-  }
-  const body = writeRequest(UPDATE_STATE_DIR, {
-    requestedAt: new Date().toISOString(),
-    zip: local.zip.path,
-    from: APP_VERSION,
-    to: pick.best.version,
-    notes: pick.best.notes || '',
-  });
-  logInfo('[UPDATE] requested by the app; the launcher will apply it', { to: body.to, zip: body.zip });
-  res.status(202).json({ ok: true, started: true, to: body.to, note: 'FB Poster will restart itself to finish.' });
-});
-
-app.get('/api/update/status', (req, res) => {
-  const request = readRequest(UPDATE_STATE_DIR);
-  res.json({
-    ok: true,
-    current: APP_VERSION,
-    pending: !!request,
-    request,
-    status: readStatus(UPDATE_STATE_DIR),
-  });
-});
-
 // Which models may the caption use? The Settings dropdown used to answer that from two
 // hardcoded names, and on this machine's account one of them does not exist and the other is not
 // a vision model - which is how the wrong default went unnoticed for as long as it did. The

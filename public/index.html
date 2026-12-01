@@ -26,50 +26,8 @@
       <span id="statusText">Checking...</span>
       <span id="heartbeatChip" class="chip heartbeat" style="margin-left:10px;" title="System monitor heartbeat">Monitor stopped</span>
       <span id="appVersion" class="sub" style="font-size:11px;opacity:.7;margin-left:10px;"></span>
-      <!-- Always there, whether or not a banner appeared. A version badge a person cannot press
-           is why "where is the update option?" is the question: the banner only shows when a
-           newer build is already known, and on a machine whose feed is unreachable it never
-           does. This is the door that is never missing. -->
-      <button id="updateOpenBtn" class="ghost ghost-sm" type="button" style="margin-left:8px;font-size:11px;padding:2px 8px;" title="Check for updates and see which version is installed">Check for updates</button>
     </div>
   </header>
-
-  <div id="updateBanner" class="update-banner hidden">
-    <span class="update-banner-icon">⬆️</span>
-    <span id="updateBannerText">Update available</span>
-    <button id="updateBannerBtn" class="update-banner-btn">How to update</button>
-    <button id="updateBannerClose" class="update-banner-close" aria-label="Dismiss update notice">✕</button>
-  </div>
-
-  <div class="modal-overlay" id="updateModal">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle" style="max-width:520px;">
-      <div class="modal-header">
-        <h3 id="updateModalTitle">Update Easy FB Poster</h3>
-        <button class="modal-close" id="updateModalClose" type="button" aria-label="Close update dialog">✕</button>
-      </div>
-      <div style="padding:18px;">
-        <p id="updateModalNotes" class="sub" style="margin-bottom:12px;"></p>
-        <p style="font-size:13px;line-height:1.8;">
-          Your data (queue, settings, accounts, history) is stored in PostgreSQL and is <b>never touched</b> by an update.
-          The updater also takes an automatic database backup before anything changes.
-        </p>
-        <ol style="font-size:13px;line-height:2;padding-left:20px;margin:10px 0;">
-          <li>Download / copy the new app files (replace the old files).</li>
-          <li>Double-click <b>update-app.bat</b> — it stops the app, backs up the database, waits for the new files, then restarts everything.</li>
-          <li>Done — all your data is exactly as you left it.</li>
-        </ol>
-        <p class="sub" style="font-size:12px;">💡 Database migrations run automatically on startup; older data is preserved and upgraded in place.</p>
-        <p id="updateStatus" class="sub" style="font-size:12px;margin-top:10px;"></p>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
-          <button id="updateCheckNow" class="ghost"><span class="spinner"></span><span class="btn-text">Check now</span></button>
-          <button id="updateApplyBtn" class="primary" hidden><span class="spinner"></span><span class="btn-text">Update Now</span></button>
-          <a id="updateDownload" class="primary" href="#" target="_blank" rel="noopener noreferrer" hidden>⬇ Download the new setup.exe</a>
-        </div>
-        <p id="updateApplyNote" class="sub" style="font-size:12px;margin-top:8px;" hidden></p>
-        <p id="updateIntegrity" class="sub" style="font-size:12px;margin-top:10px;" hidden></p>
-      </div>
-    </div>
-  </div>
 
   <div class="layout">
     <aside class="sidebar" id="sidebar">

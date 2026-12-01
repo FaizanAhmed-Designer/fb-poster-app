@@ -210,31 +210,6 @@ test('deleting the same row twice says so instead of pretending to have removed 
   assert.equal(noPage.status, 400, 'pageId is required, so a stray id cannot delete across pages');
 });
 
-test('the update check never reads a failed feed as "up to date", and carries the installer integrity fields', async () => {
-  const t0 = Date.now();
-  const first = await app.api('GET', '/api/version?refresh=1');
-  const elapsed = Date.now() - t0;
-  assert.equal(first.status, 200);
-  assert.ok(elapsed < 4000, `the endpoint must answer at once instead of waiting on the feed (took ${elapsed}ms)`);
-  // This suite points UPDATE_FEED_URL at a closed localhost port on purpose, so the
-  // failure is guaranteed and no test reaches the internet.
-  assert.equal(first.json.pending, true, 'the very first answer is "checking now", never a stale number');
-  assert.ok('installerSize' in first.json && 'installerSha256' in first.json && 'installerName' in first.json,
-    'the integrity fields are part of the contract even when unknown');
-
-  let settled = first.json;
-  const until = Date.now() + 20000;
-  while (Date.now() < until && !settled.checkedAt) {
-    await new Promise(r => setTimeout(r, 300));
-    settled = (await app.api('GET', '/api/version')).json;
-  }
-  assert.ok(settled.checkedAt, 'the background check must eventually report, not stay pending forever');
-  assert.ok(settled.error, `a refused feed has to be reported as an error, got ${JSON.stringify(settled)}`);
-  assert.equal(settled.source, 'bundled', 'and it falls back to the snapshot shipped inside the app');
-  assert.equal(settled.updateAvailable, false, 'nothing is invented');
-  assert.equal(settled.checking, false);
-});
-
 test('a video streams only to the user whose row it is', async () => {
   const rows = await queueRows();
   // An earlier test deleted one file off the disk to check the health report, so
