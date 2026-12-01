@@ -861,7 +861,6 @@ function renderSetupGuide() {
     const text = start.querySelector('.btn-text');
     if (text) text.textContent = steps[4].done ? 'Re-apply my times' : 'Start auto-pilot';
   }
-  refreshPowerStrip();
 }
 
 function goToSetupStep(i) {
@@ -909,33 +908,6 @@ $('setupStart')?.addEventListener('click', async () => {
   }
   setLoading(btn, false);
 });
-
-// What is scheduled, and when. It used to also instruct: "Keep the PC awake — do not let it
-// sleep", which was an order resting on the app secretly holding the machine awake. The app
-// does not do that any more, so the sentence would now be a lie twice over - a promise it
-// cannot keep and a nag the user asked to have removed. Facts only: what is queued, when it
-// goes out, and the one condition that actually controls it (this is running).
-async function refreshPowerStrip() {
-  const el = $('powerStrip');
-  if (!el) return;
-  try {
-    const p = await api('/api/power');
-    if (p.posting) {
-      el.innerHTML = '⏳ <b>Uploading now</b> — one video at a time. Sleep or shutdown is never blocked: an interrupted upload resumes from where it stopped.';
-    } else if (p.nextDue) {
-      const when = new Date(p.nextDue.scheduledFor);
-      el.innerHTML = `⏰ Next: <b>${esc(p.nextDue.fileName)}</b> at <b>${when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</b> (${p.nextDue.minutesAway} min) — posts while FB Poster is running.`;
-    } else if (p.overdue > 0) {
-      el.innerHTML = `▶ ${p.overdue} video(s) are due and will post one at a time, oldest first.`;
-    } else {
-      el.innerHTML = '💤 Nothing scheduled.';
-    }
-  } catch {
-    el.textContent = '';
-  }
-}
-
-setInterval(refreshPowerStrip, 30000);
 
 async function verifyPageToken() {
   if (!state.currentPageId) return;
@@ -2743,39 +2715,6 @@ function bindUpdateUI() {
   }
   if (bannerClose) {
     bannerClose.onclick = () => { updateDismissed = true; $('updateBanner').classList.add('hidden'); };
-  }
-  // The deliberate way to stop the app. One press, one question, and the question states what
-  // stopping costs in videos rather than asking "are you sure" - an owner with 272 clips
-  // queued cannot infer from the word "Quit" that nothing will post until they reopen it.
-  const quitBtn = $('quitAppBtn');
-  if (quitBtn) {
-    quitBtn.onclick = async () => {
-      let q = null;
-      try { q = await api('/api/app/quit-ask'); }
-      catch (e) { showToast(`Could not check what is still queued: ${e.message}`, 'error'); return; }
-      const caveat = q.supervisor === false
-        ? '\n\nNo launcher is running on this copy, so this stops the app itself only.'
-        : '';
-      const data = '\n\nYour connected pages, queue and settings are not changed.';
-      if (!confirm(`Quit FB Poster?\n\n${q.sentence || ''}${caveat}${data}`)) return;
-      quitBtn.disabled = true;
-      try {
-        await api('/api/app/quit', { method: 'POST', body: JSON.stringify({ reason: 'user-quit' }) });
-      } catch (e) {
-        // The server answers and then leaves, so a failed request here is the race, not a
-        // refusal. Say what actually happened instead of claiming it is still running.
-        showToast(`Quit did not complete: ${e.message}`, 'error');
-        quitBtn.disabled = false;
-        return;
-      }
-      // Node is stopping, so this window is now a picture of an app that has gone. Saying so
-      // beats leaving a UI whose every button will start throwing.
-      document.body.innerHTML = `<div style="font-family:system-ui;padding:48px;max-width:560px;margin:0 auto;line-height:1.7">
-        <h2 style="margin:0 0 12px;">FB Poster has stopped</h2>
-        <p style="margin:0 0 18px;color:#475569;">${esc((q.sentence || '').replace(/\n/g, ' '))}</p>
-        <p style="margin:0;">Open <b>FB Poster</b> from the Desktop or Start Menu to start posting again.</p>
-      </div>`;
-    };
   }
   if (modalClose && modal) {
     modalClose.onclick = () => modal.classList.remove('open');

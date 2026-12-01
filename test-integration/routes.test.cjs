@@ -282,28 +282,6 @@ test('the admin routes stay closed without the key', async () => {
   assert.equal(right.status, 200, 'the guard is the only thing between a LAN peer and a database dump');
 });
 
-test('the power strip answers what the queue is allowed to show', async () => {
-  const r = await app.api('GET', '/api/power');
-  assert.equal(r.status, 200);
-  for (const field of ['posting', 'overdue']) {
-    assert.ok(field in r.json, `/api/power must expose ${field}`);
-  }
-  // The app no longer holds the machine awake at all, so it must not report a flag about it.
-  // A field that is always false still invites a client to render advice built on it.
-  assert.equal(r.json.keepAwake, undefined, 'no keepAwake in the response - nothing is held awake any more');
-  assert.equal(r.json.shutdownWarning, undefined, 'and no shutdown-warning either');
-});
-
-test('/api/app/quit-ask states what stopping would cost, without stopping anything', async () => {
-  const r = await app.api('GET', '/api/app/quit-ask');
-  assert.equal(r.status, 200);
-  assert.equal(typeof r.json.queued, 'number', 'the count is a number even when the queue is empty');
-  assert.match(r.json.sentence, /FB Poster|queued|nothing/i, 'the sentence the confirm will show');
-  assert.ok('next24h' in r.json && 'inFlight' in r.json);
-  assert.equal(fs.existsSync(path.join(app.updateStateDir, '.quit-request.json')), false,
-    'asking is not quitting - no request may be written by a GET');
-});
-
 test('a second instance sharing this database refuses to start', async () => {
   const env = { ...app.childEnv, PORT: String(app.port + 1) };
   const second = await H.spawnSecondInstance(env);
