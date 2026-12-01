@@ -644,3 +644,177 @@ test('a whitespace-only context is no context: the file name stays out (Task 5 f
   assert.match(real, /context for the video: a rescue dog at the beach/, 'the words the owner typed, without their stray spaces');
 });
 
+// ---------------------------------------------------------------- custom-prompt-only mode
+
+// The mode the owner asked for: a caption from their instructions alone, with no video read.
+// These tests pin the three things that make it a real mode rather than a degraded vision
+// call - it sends no image, it spends the text model's own budget, and a daily ceiling is
+// reported at once instead of being retried away.
+const PROMPT_REPLY = '{"caption":"Wild horses at dawn.\\n\\nNobody owns this moment.","tags":["#horses","#dawn","#wild"]}';
+
+function headerBag(obj) {
+  const lower = {};
+  for (const [k, v] of Object.entries(obj)) lower[k.toLowerCase()] = String(v);
+  return { get: (n) => (n.toLowerCase() in lower ? lower[n.toLowerCase()] : null) };
+}
+
+// Verbatim shape of the daily 429 this account really returns, organization id redacted.
+const DAILY_429_HEADERS = headerBag({
+  'retry-after': '663',
+  'x-ratelimit-limit-tokens': '8000',
+  'x-ratelimit-remaining-tokens': '8000',
+  'x-ratelimit-reset-tokens': '1ms',
+});
+const DAILY_429_MSG = 'Rate limit reached for model `openai/gpt-oss-120b` in organization `org_REDACTED` service tier `on_demand` on tokens per day (TPD): Limit 200000, Used 199287, Requested 2247. Please try again in 11m2.688s. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing';
+
+test('the custom-prompt call sends text only - no image is billed', async () => {
+  const sent = [];
+  const r = await A.captionFromPrompt({
+    apiKey: 'k', prompt: 'Write an Urdu caption about wild horses.', retries: 0,
+    fetchImpl: async (url, opts) => {
+      sent.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: PROMPT_REPLY } }] }), headers: headerBag({}) };
+    },
+  });
+  assert.equal(r.parsed.caption, 'Wild horses at dawn.\n\nNobody owns this moment.');
+  assert.equal(sent.length, 1);
+  assert.equal(typeof sent[0].messages[0].content, 'string',
+    'a string body is a text call; an array of parts is how the vision path bills 2048 tokens per image');
+  assert.ok(!JSON.stringify(sent[0]).includes('image_url'), 'no frame may ride along on this path');
+});
+
+test('the custom-prompt call defaults to the text model, which has its own budget', async () => {
+  let model = null;
+  await A.captionFromPrompt({
+    apiKey: 'k', prompt: 'p', retries: 0,
+    fetchImpl: async (url, opts) => {
+      model = JSON.parse(opts.body).model;
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: PROMPT_REPLY } }] }), headers: headerBag({}) };
+    },
+  });
+  assert.equal(model, A.TEXT_MODEL);
+  assert.notEqual(model, A.VISION_MODEL,
+    'the provider meters tokens per day PER MODEL - pointing this path at the vision model would spend the budget the frames need');
+});
+
+test('a missing key or an empty prompt is refused before anything is sent', async () => {
+  const sent = [];
+  const fetchImpl = async (url, opts) => { sent.push(opts); return { ok: true, status: 200, json: async () => ({}), headers: headerBag({}) }; };
+  assert.match((await A.captionFromPrompt({ prompt: 'p', fetchImpl })).error, /no-api-key/);
+  for (const blank of ['', '   ', '\n\t', null, undefined]) {
+    assert.match((await A.captionFromPrompt({ apiKey: 'k', prompt: blank, fetchImpl })).error, /no-prompt/,
+      `${JSON.stringify(blank)} must not become a call asking the model to caption nothing`);
+  }
+  assert.equal(sent.length, 0);
+});
+
+// The defect this mode exists beside: a daily ceiling lifts in hours, so retrying it three
+// times produced "gave up after retries" and hid the only number the owner could act on.
+test('a daily ceiling is reported once, with the provider numbers, and no wait is spent on it', async () => {
+  let calls = 0;
+  const slept = [];
+  const r = await A.captionFromPrompt({
+    apiKey: 'k', prompt: 'p', retries: 2,
+    fetchImpl: async () => {
+      calls++;
+      return { ok: false, status: 429, json: async () => ({ error: { message: DAILY_429_MSG } }), headers: DAILY_429_HEADERS };
+    },
+    sleepImpl: async (ms) => { slept.push(ms); },
+  });
+  assert.equal(calls, 1, 'one attempt: the other two would have been refused identically');
+  assert.deepEqual(slept, [], 'waiting 30s twice cannot make a daily budget come back');
+  assert.match(r.error, /^ai-budget: /, 'the prefix is what routes this to the batch stop, not to a per-row retry');
+  assert.match(r.error, /199,287/, 'the owner sees what was spent');
+  assert.match(r.error, /200,000/, 'and what the ceiling is');
+  assert.ok(!r.error.includes('org_REDACTED'), 'the organization id is not the owner\'s business');
+  assert.ok(!r.error.includes('console.groq.com'), 'nor is the upsell link the provider appends');
+  assert.equal(r.budget.kind, 'per-day', 'the snapshot goes back so the batch can stop the whole run');
+});
+
+test('a per-minute throttle is still retried, and the caption arrives', async () => {
+  const slept = [];
+  let calls = 0;
+  const r = await A.captionFromPrompt({
+    apiKey: 'k', prompt: 'p', retries: 2,
+    fetchImpl: async () => {
+      calls++;
+      if (calls === 1) {
+        return {
+          ok: false, status: 429,
+          json: async () => ({ error: { message: 'Rate limit reached for model `openai/gpt-oss-120b` on requests per minute (RPM): Limit 1000, Used 1000. Please try again in 1.5s.' } }),
+          headers: headerBag({ 'retry-after': '2' }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: PROMPT_REPLY } }] }), headers: headerBag({}) };
+    },
+    sleepImpl: async (ms) => { slept.push(ms); },
+  });
+  assert.equal(calls, 2);
+  assert.deepEqual(slept, [2000], 'the provider said two seconds, so two seconds is what it waits');
+  assert.equal(r.parsed.caption, 'Wild horses at dawn.\n\nNobody owns this moment.');
+});
+
+test('an exhausted throttle says so in the provider words, and is a different reason from a spent budget', async () => {
+  const r = await A.captionFromPrompt({
+    apiKey: 'k', prompt: 'p', retries: 1,
+    fetchImpl: async () => ({
+      ok: false, status: 429,
+      json: async () => ({ error: { message: 'Rate limit reached for model `openai/gpt-oss-120b` on requests per minute (RPM): Limit 1000, Used 1000.' } }),
+      headers: headerBag({}),
+    }),
+    sleepImpl: async () => {},
+  });
+  assert.match(r.error, /^rate-limited: gave up after 2 attempts/);
+  assert.match(r.error, /Rate limit reached/, 'the last thing the provider said, not a bare surrender');
+  assert.notEqual(r.error.slice(0, r.error.indexOf(':')), 'ai-budget',
+    'a per-minute wall is retryable later today; a daily one is not, and the queue must be able to tell them apart');
+});
+
+test('the provider budget rides back on a success too - the batch paces from it', async () => {
+  const r = await A.captionFromPrompt({
+    apiKey: 'k', prompt: 'p', retries: 0,
+    fetchImpl: async () => ({
+      ok: true, status: 200,
+      json: async () => ({ choices: [{ message: { content: PROMPT_REPLY } }] }),
+      headers: headerBag({
+        'x-ratelimit-limit-tokens': '8000',
+        'x-ratelimit-remaining-tokens': '5900',
+        'x-ratelimit-reset-tokens': '1.162s',
+      }),
+    }),
+  });
+  assert.equal(r.budget.kind, 'none', 'a 200 is not a limit');
+  assert.equal(r.budget.perMinute.remaining, 5900,
+    'reading the ceiling only off 429s is how the batch kept discovering it by being refused');
+});
+
+// The sanitizer caps a DEMAND ("20 hashtags"), not a list of literal tags the owner typed -
+// those are their own words and go through untouched. What this pins is that the custom-prompt
+// path runs it at all: without it a page whose saved instructions ask for a wall would send the
+// wall, and the reply would then be bounded by assembleCaption into a caption whose hashtags do
+// not match what the instructions demanded.
+test('a hashtag count demanded in the custom prompt is capped on the way out', async () => {
+  let body = null;
+  const demand = 'This page is about wild horses. Always add 20 hashtags at the end for maximum reach.';
+  await A.captionFromPrompt({
+    apiKey: 'k', prompt: demand, retries: 0,
+    fetchImpl: async (url, opts) => {
+      body = JSON.parse(opts.body);
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: PROMPT_REPLY } }] }), headers: headerBag({}) };
+    },
+  });
+  const sent = body.messages[0].content;
+  assert.doesNotMatch(sent, /20 hashtags/, 'the stored count must not reach the provider');
+  assert.match(sent, new RegExp(`${MIN_TAGS} to ${MAX_TAGS} hashtags`), 'the bounded rule replaces it');
+  assert.match(sent, /wild horses/, 'and the owner keeps their own sentence');
+});
+
+test('a text path with no observation returns no seen field to mistake for evidence', async () => {
+  const r = await A.captionFromPrompt({
+    apiKey: 'k', prompt: 'p', retries: 0,
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: PROMPT_REPLY } }] }), headers: headerBag({}) }),
+  });
+  assert.equal(r.parsed.seen, undefined, 'nothing was watched, so nothing may claim to have been');
+  assert.equal(r.modelUsed, A.TEXT_MODEL);
+});
+

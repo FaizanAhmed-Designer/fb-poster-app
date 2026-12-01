@@ -50,4 +50,36 @@ function bindAddress(env) {
   return isHosted(env) ? '0.0.0.0' : '127.0.0.1';
 }
 
-module.exports = { currentMode, isHosted, isLocal, licenseMode, bindAddress };
+// APP_ENV splits one machine's two copies of the app: 'production' (the copy that
+// posts for real) and 'development' (the copy that builds the next feature). Each
+// answers with its own port and database so they can run side by side, and every
+// reader asks at call time like the rest of this module — an operator changes this
+// env and restarts, exactly like APP_MODE.
+//
+// Anything unrecognised is 'production': the copy that touches real queue rows and
+// real page tokens is the one a typo must not silently reroute.
+function appEnv(env) {
+  const e = String((env || process.env).APP_ENV || 'production').trim().toLowerCase();
+  return e === 'development' ? 'development' : 'production';
+}
+
+function isDevelopment(env) { return appEnv(env) === 'development'; }
+
+function devPort(env) {
+  const explicit = Number(String((env || process.env).DEV_PORT || '').trim());
+  return Number.isFinite(explicit) && explicit > 0 ? explicit : 8099;
+}
+
+function runtimePort(env) {
+  // An explicit PORT is the operator's override — the installed .env writes it, and
+  // the update tooling probes it. The APP_ENV default only fills the gap.
+  const explicit = Number(String((env || process.env).PORT || '').trim());
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  return isDevelopment(env) ? devPort(env) : 8081;
+}
+
+function runtimeDatabase(env) {
+  return isDevelopment(env) ? 'fb_poster_dev' : 'fb_poster';
+}
+
+module.exports = { currentMode, isHosted, isLocal, licenseMode, bindAddress, appEnv, isDevelopment, devPort, runtimePort, runtimeDatabase };

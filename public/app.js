@@ -55,8 +55,17 @@ const CAPTION_REASON_SENTENCES = {
   'no-frames': { why: 'No picture could be taken from that video, so there was nothing to describe' },
   'no-api-key': { why: 'No AI key is saved, so no caption was attempted', action: 'add your Groq key in Settings', needs: 'settings' },
   'provider-error': { why: 'The AI service did not answer, so no caption was written', action: 'try again shortly', needs: 'ask' },
-  'not-grounded': { why: 'What it wrote did not match what it saw, so it was thrown away', action: 'type one line below instead', needs: 'box' },
+  'not-grounded': { why: 'Nothing it wrote could be matched to what it saw, and there was no honest description to post instead', action: 'type one line below instead', needs: 'box' },
   'caption-timeout': { why: 'This clip used up the caption time for this run', action: 'ask for it on its own', needs: 'ask' },
+  // The two classes of 429 the provider distinguishes and this app used to report as one. They
+  // need opposite answers: one is a minute, the other is the rest of the day.
+  'ai-budget': { why: 'The AI word budget for today is used up, so this clip was never asked', action: 'switch this page to prompt-only captions in Settings', needs: 'settings' },
+  'rate-limited': { why: 'The AI service was still busy when this clip was asked', action: 'ask again in a minute', needs: 'ask' },
+  'caption-off': { why: 'Captions are switched off for this page', action: 'type one line below, or turn them on in Settings', needs: 'box' },
+  'no-prompt': { why: 'This page writes captions from its own prompt, but that prompt box is empty', action: 'write the prompt in Settings', needs: 'settings' },
+  // The free mode's only refusal. It is not a failure of the clip: the writer will say anything it
+  // can defend, and a page with no name and no folder gives it nothing defensible to say.
+  'no-words': { why: 'This page has no name and no sync folder, so there was nothing the app is allowed to claim about the clip', action: 'name the page or set its folder in Settings', needs: 'settings' },
 };
 const CAPTION_NO_SENTENCE = { why: 'No caption was written for this clip' };
 // Every door open: what a surface gets when it does not say which doors it draws.
@@ -901,23 +910,25 @@ $('setupStart')?.addEventListener('click', async () => {
   setLoading(btn, false);
 });
 
-// The one thing auto-pilot needs from the user: the machine has to be awake when a
-// post is due. Say so plainly, and say it before the deadline rather than after.
+// What is scheduled, and when. It used to also instruct: "Keep the PC awake — do not let it
+// sleep", which was an order resting on the app secretly holding the machine awake. The app
+// does not do that any more, so the sentence would now be a lie twice over - a promise it
+// cannot keep and a nag the user asked to have removed. Facts only: what is queued, when it
+// goes out, and the one condition that actually controls it (this is running).
 async function refreshPowerStrip() {
   const el = $('powerStrip');
   if (!el) return;
   try {
     const p = await api('/api/power');
     if (p.posting) {
-      el.innerHTML = '🔒 <b>Uploading right now</b> — the app is telling Windows to stay awake. Screen off is fine; do not put the PC to sleep or shut it down.';
+      el.innerHTML = '⏳ <b>Uploading now</b> — one video at a time. Sleep or shutdown is never blocked: an interrupted upload resumes from where it stopped.';
     } else if (p.nextDue) {
       const when = new Date(p.nextDue.scheduledFor);
-      const soon = p.nextDue.minutesAway <= 10;
-      el.innerHTML = `⏰ Next video <b>${esc(p.nextDue.fileName)}</b> posts at <b>${when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</b> (${p.nextDue.minutesAway} min). ${soon ? 'Keep the PC awake — do not let it sleep.' : 'The app keeps the PC awake while it uploads.'}`;
+      el.innerHTML = `⏰ Next: <b>${esc(p.nextDue.fileName)}</b> at <b>${when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</b> (${p.nextDue.minutesAway} min) — posts while FB Poster is running.`;
     } else if (p.overdue > 0) {
       el.innerHTML = `▶ ${p.overdue} video(s) are due and will post one at a time, oldest first.`;
     } else {
-      el.innerHTML = '💤 Nothing scheduled right now. Normal sleep is fine.';
+      el.innerHTML = '💤 Nothing scheduled.';
     }
   } catch {
     el.textContent = '';
@@ -1098,6 +1109,84 @@ async function loadAiModels(pageId, saved) {
   renderAiModels(res, s);
 }
 
+// The two controls that only mean something in one mode. Showing "Frames read per video" to a
+// page whose captions come from the owner's instructions is how a settings screen teaches a
+// person that nothing on it is trustworthy.
+function renderAiModeRows() {
+  const mode = $('aiCaptionMode') ? $('aiCaptionMode').value : 'vision';
+  const framesRow = $('aiFramesRow');
+  if (framesRow) framesRow.style.display = mode === 'vision' ? '' : 'none';
+  const vision = $('aiVisionModel');
+  const text = $('aiModel');
+  if (vision) vision.closest('label').style.opacity = mode === 'vision' ? '' : '.45';
+  if (text) text.closest('label').style.opacity = mode === 'custom' ? '' : '.45';
+  const hint = $('aiModeHint');
+  if (hint) {
+    hint.innerHTML = mode === 'local'
+      // The mode that never sends anything anywhere. Said in the units the owner cares about,
+      // because "free" alone does not explain why the captions still describe the clip.
+      ? '<b>On this PC</b> costs nothing: FB Poster reads the file with its own ffmpeg and writes the caption from what it measured - the length, the light level, how deep the colour is, whether the light jumps. It cannot name anything it did not measure, so it will never invent a subject; what it says, it can show you the number for. No AI call, no key needed, nothing that can run out.'
+      : mode === 'custom'
+      ? 'Prompt-only captions never look at the video, so nothing is verified against it — the text is exactly what your instructions asked for. It spends the text model\'s own daily allowance, which is separate from the one the frames spend.'
+      : mode === 'off'
+        ? 'Nothing is asked of the AI service on this page. Imported videos keep whatever caption you type, and the folder still posts.'
+        : '<b>Frames</b> is the verified option, and the expensive one: the AI service charges a flat block of 2048 words per image whether the picture is busy or not, so one caption at one frame is about 2,545 words - and a 249-clip folder import is how a day\'s budget disappears in one click.';
+  }
+}
+
+// What the owner's numbers actually do to a scheduled time, spelled out under the boxes. A
+// range that will never be drawn (0% chance, or a tier that collapsed to one value) is said so
+// here rather than discovered months later from a schedule that looks mechanical.
+function renderJitterHint() {
+  const el = $('jitterHint');
+  if (!el) return;
+  const n = (id, def) => { const v = Number($(id) && $(id).value); return Number.isFinite(v) ? v : def; };
+  const lo = n('jitterMin', 2), hi = n('jitterMax', 3), bigLo = n('jitterBigMin', 10), bigHi = n('jitterBigMax', 15), pct = n('jitterBigPct', 15);
+  if (hi <= 0 && bigHi <= 0) { el.textContent = 'Times are not shifted — every post lands on the minute you picked.'; return; }
+  const small = lo === hi ? `${lo} min` : `${lo}–${hi} min`;
+  const parts = [`Most posts land within ±${small} of the time you set, half earlier and half later.`];
+  if (pct > 0 && bigHi > 0) parts.push(`About ${pct}% of them move ±${bigLo === bigHi ? bigLo : `${bigLo}–${bigHi}`} min instead.`);
+  if (pct === 0) parts.push('The rare bigger shift is switched off (0%).');
+  el.textContent = parts.join(' ');
+}
+
+// The provider's own numbers, read back from the last answer it gave this machine. An owner who
+// is told "the AI service did not answer" and retries all day is the failure this exists to
+// prevent; a bar that says 199,287 of 200,000, resetting at 09:52, is a fact they can plan
+// around - and the reason the vision budget is the first thing to spend is that every image is
+// billed a flat block of words.
+async function loadAiBudget() {
+  const el = $('aiBudget');
+  if (!el) return;
+  let b = null;
+  try { b = await api('/api/ai/budget'); } catch { return; }
+  const models = (b && b.models) || [];
+  if (!models.length) { el.style.display = 'none'; return; }
+  const worst = models.reduce((a, m) => {
+    const ua = m.dailyLimit ? m.dailyUsed / m.dailyLimit : 0;
+    const ub = a && a.dailyLimit ? a.dailyUsed / a.dailyLimit : 0;
+    return !a || ua >= ub ? m : a;
+  }, null);
+  const fmt = (n) => Number(n || 0).toLocaleString();
+  el.style.display = '';
+  el.className = 'chip ' + (worst && worst.dailyLimit && worst.dailyUsed / worst.dailyLimit > 0.85 ? 'err' : 'ok');
+  // The daily ceiling is only ever stated by a refusal, so a good answer leaves it as a kept figure
+  // from an earlier one. It is shown whatever the last answer was - hiding it made the panel blank
+  // out at the exact moment posting was working - and it is labelled with the time it was read,
+  // because "1,591 left" from two hours ago and "1,591 left" now are not the same sentence.
+  const dailyKnown = worst && worst.dailyLimit && worst.dailyUsed !== null && worst.dailyUsed !== undefined;
+  if (dailyKnown) {
+    const until = worst.resetsAt ? new Date(worst.resetsAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'later';
+    const readAt = worst.dailySeenAt && worst.seenAt && worst.seenAt - worst.dailySeenAt > 60_000
+      ? ` (read at ${new Date(worst.dailySeenAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})` : '';
+    el.textContent = `AI word budget: ${fmt(worst.dailyUsed)} of ${fmt(worst.dailyLimit)} used today${readAt} — resets about ${until}. ${fmt(worst.dailyLimit - worst.dailyUsed)} words left (1 frame ≈ 2,100, 3 frames ≈ 7,400).`;
+  } else if (worst && worst.perMinuteLimit) {
+    el.textContent = `AI service is answering normally — ${fmt(worst.perMinuteRemaining)} of ${fmt(worst.perMinuteLimit)} words per minute free.`;
+  } else {
+    el.textContent = 'The AI service has not answered a caption from this machine yet, so its limits are unknown.';
+  }
+}
+
 async function loadSettings() {
   if (!state.currentPageId) return;
   try {
@@ -1110,6 +1199,13 @@ async function loadSettings() {
     $('minGap').value = s.min_gap_minutes / 60;
     if ($('jitterMin')) $('jitterMin').value = s.jitter_min;
     if ($('jitterMax')) $('jitterMax').value = s.jitter_max;
+    if ($('jitterBigMin')) $('jitterBigMin').value = s.jitter_big_min;
+    if ($('jitterBigMax')) $('jitterBigMax').value = s.jitter_big_max;
+    if ($('jitterBigPct')) $('jitterBigPct').value = s.jitter_big_pct;
+    // A null cap is "use reels per day", and the box shows that as empty rather than as a 0
+    // that would read like the page is switched off.
+    if ($('dailyPageCap')) $('dailyPageCap').value = (s.daily_page_cap === null || s.daily_page_cap === undefined) ? '' : s.daily_page_cap;
+    renderJitterHint();
     updatePktHint();
     $('autoSchedule').checked = s.auto_schedule;
     renderPatternInputs(s.pattern);
@@ -1121,6 +1217,9 @@ async function loadSettings() {
     // owns both the options and which one is selected - loadAiModels paints what is saved first,
     // then what the account answers, so the box is never empty while that is in flight.
     if ($('aiPrompt')) $('aiPrompt').value = s.ai_prompt || '';
+    if ($('aiCaptionMode')) $('aiCaptionMode').value = s.ai_caption_mode || 'vision';
+    if ($('aiFrames')) $('aiFrames').value = String(s.ai_frames || 1);
+    renderAiModeRows();
     loadAiModels(state.currentPageId, s);
     $('deleteAfterPost').checked = s.delete_after_post;
     if ($('syncFolder')) $('syncFolder').value = s.sync_folder || '';
@@ -1131,6 +1230,8 @@ async function loadSettings() {
     st.className = 'chip ' + (s.ai_api_key_set ? 'ok' : 'warn');
     st.textContent = s.ai_api_key_set ? 'API key saved ✓' : 'No API key yet';
     renderSetupGuide();
+    renderJitterHint();
+    loadAiBudget();
   } catch (e) { $('settingsMsg').className = 'chip err'; $('settingsMsg').textContent = e.message; }
 }
 
@@ -1143,6 +1244,14 @@ function collectSettings() {
     min_gap_minutes: Number($('minGap').value) * 60,
     jitter_min: $('jitterMin') ? Number($('jitterMin').value) : 0,
     jitter_max: $('jitterMax') ? Number($('jitterMax').value) : 0,
+    jitter_big_min: $('jitterBigMin') ? Number($('jitterBigMin').value) : 10,
+    jitter_big_max: $('jitterBigMax') ? Number($('jitterBigMax').value) : 15,
+    jitter_big_pct: $('jitterBigPct') ? Number($('jitterBigPct').value) : 15,
+    // Empty box = no override = the page's own reels-per-day, which is what `null` means to the
+    // server. Sending 0 here would park every page whose owner never touched the box.
+    daily_page_cap: $('dailyPageCap') && $('dailyPageCap').value !== '' ? Number($('dailyPageCap').value) : null,
+    ai_caption_mode: $('aiCaptionMode') ? $('aiCaptionMode').value : 'vision',
+    ai_frames: $('aiFrames') ? Number($('aiFrames').value) : 1,
     pattern,
     auto_schedule: $('autoSchedule').checked,
     ai_enabled: $('aiEnabled').checked,
@@ -1243,6 +1352,15 @@ $('reelsPerDay').onchange = () => {
 if ($('timezone')) $('timezone').onchange = () => { updatePktHint(); markSettingsDirty(); };
 if ($('minGap')) $('minGap').onchange = markSettingsDirty;
 if ($('autoSchedule')) $('autoSchedule').onchange = markSettingsDirty;
+// The jitter boxes say what they will do whenever they change, because a range that collapsed
+// to one fixed offset (or a big tier at 0%) is invisible until someone notices their whole
+// schedule lands on the minute.
+['jitterMin', 'jitterMax', 'jitterBigMin', 'jitterBigMax', 'jitterBigPct', 'dailyPageCap'].forEach(id => {
+  const el = $(id);
+  if (el) el.addEventListener('input', () => { renderJitterHint(); markSettingsDirty(); });
+});
+if ($('aiCaptionMode')) $('aiCaptionMode').onchange = () => { renderAiModeRows(); markSettingsDirty(); };
+if ($('aiFrames')) $('aiFrames').onchange = markSettingsDirty;
 ['aiEnabled', 'aiModel', 'aiVisionModel', 'aiPrompt', 'deleteAfterPost', 'syncFolder'].forEach(id => {
   const el = $(id);
   if (el) el.addEventListener('change', markSettingsDirty);
@@ -1337,7 +1455,7 @@ $('loadFolder').onclick = async () => {
     const r = await api('/api/folder/load', { method: 'POST', body: JSON.stringify({ path: folderPath, pageId: state.currentPageId }) });
     const parts = [];
     if (r.queued) parts.push(`${r.queued} queued`);
-    if (r.renamed) parts.push(`${r.renamed} renamed`);
+    if (r.nameCaptions) parts.push(`${r.nameCaptions} captions taken from the file names`);
     if (r.scheduled) parts.push(`${r.scheduled} auto-scheduled`);
     if (r.aiCaptions) parts.push(`${r.aiCaptions} AI captions`);
     if (r.duplicates) parts.push(`${r.duplicates} duplicate`);
@@ -1369,7 +1487,10 @@ $('verifyFolder').onclick = async () => {
   setLoading(btn, true);
   try {
     const r = await api('/api/folder/verify', { method: 'POST', body: JSON.stringify({ path: folderPath, pageId: state.currentPageId }) });
-    const matched = r.videos.filter(v => v.matched).length;
+    // A file name that carries its own caption counts as ready. metadata.json is one way to
+    // supply the words and the title is another; counting only metadata matches would show
+    // a fully prepared folder as all-red "no match".
+    const captioned = r.videos.filter(v => v.matched || v.willCaption).length;
     const dups = r.videos.filter(v => v.duplicateOnPage).length;
     const posted = r.videos.filter(v => v.alreadyPosted).length;
     const deleted = r.videos.filter(v => v.previouslyDeleted).length;
@@ -1378,7 +1499,7 @@ $('verifyFolder').onclick = async () => {
     const summary = `
       <div class="verify-summary">
         <span class="chip ${r.hasMeta ? 'ok' : 'warn'}">${r.hasMeta ? 'metadata.json ✓' : 'No metadata.json'}</span>
-        <span class="chip ${matched === total ? 'ok' : 'warn'}">${matched}/${total} matched</span>
+        <span class="chip ${captioned === total ? 'ok' : 'warn'}">${captioned}/${total} will get a caption</span>
         ${win ? `<span class="chip ${win.waiting ? 'warn' : 'ok'}">${win.importing} will queue now · ${win.waiting} wait their turn (${win.batch} at a time)</span>` : ''}
         ${dups ? `<span class="chip err">${dups} already on this page</span>` : ''}
         ${posted ? `<span class="chip err">${posted} already posted</span>` : ''}
@@ -1386,16 +1507,17 @@ $('verifyFolder').onclick = async () => {
         ${r.unmatchedMeta.length ? `<span class="chip err">${r.unmatchedMeta.length} unused keys</span>` : ''}
       </div>`;
     const rows = r.videos.map(v => {
-      let status = '<span class="chip err">No match</span>';
+      let status = '<span class="chip warn">No caption yet — the page\'s caption mode will write one</span>';
       if (v.alreadyPosted) status = '<span class="chip err">Already posted</span>';
       else if (v.previouslyDeleted) status = '<span class="chip warn">Previously deleted — will be skipped</span>';
-      else if (v.matched && v.duplicateOnPage) status = `<span class="chip err">Duplicate of ${esc(v.duplicateOnPage)}</span>`;
+      else if (v.duplicateOnPage) status = `<span class="chip err">Duplicate of ${esc(v.duplicateOnPage)}</span>`;
       else if (v.willWait) status = '<span class="chip warn">Waits in the folder for a free slot</span>';
-      else if (v.matched) status = '<span class="chip ok">Matched ✓ — queues now</span>';
+      else if (v.willCaption) status = '<span class="chip ok">Queues now ✓ — caption ready</span>';
+      else if (v.matched) status = '<span class="chip ok">Queues now ✓ — metadata matched</span>';
       return `<tr>
-        <td><div class="verify-file">${esc(v.file)}</div><div class="verify-rename">→ ${esc(v.willBeRenamedTo)}</div></td>
+        <td><div class="verify-file">${esc(v.file)}</div></td>
         <td>${status}</td>
-        <td class="verify-ctx">${v.matched ? esc(v.context || v.caption || '(empty)') : '—'}</td>
+        <td class="verify-ctx">${esc(v.context || v.willCaption || '—')}</td>
       </tr>`;
     }).join('');
     const unused = r.unmatchedMeta.length
@@ -1507,9 +1629,26 @@ function rowHtml(r) {
   const postedLink = r.status === 'posted' ? viewPostLink(r) : '';
   const resumePct = r.status === 'failed' && r.upload_video_id && r.upload_offset > 0 && r.file_size > 0 ? Math.round((r.upload_offset / r.file_size) * 100) : 0;
   const retryLabel = resumePct ? `Retry (${resumePct}%)` : 'Retry';
-  const aiBtn = (r.status === 'queued' || r.status === 'failed') ? `<button data-act="ai" class="ghost" title="Generate AI caption">🤖 AI</button>` : '';
-  const aiBadge = r.caption && r.meta_context ? '<span class="ai-badge">AI</span>' : '';
-  return `<div class="qrow" data-id="${r.id}">
+  const aiBtn = (r.status === 'queued' || r.status === 'failed') ? `<button data-act="ai" class="ghost" title="Ask the AI model to write this. It spends your daily credits.">🤖 AI</button>` : '';
+  // The same job with no bill: the caption is written on this machine from what ffmpeg measured in
+  // the file and the page's own words. Beside the AI button rather than instead of it, because the
+  // owner asked for free by default AND the option to spend on the clip that deserves it.
+  const freeBtn = (r.status === 'queued' || r.status === 'failed')
+    ? `<button data-act="freecap" class="ghost" title="Write the caption on this PC. No AI, no credits, nothing measured that it will not say.">✍ Free</button>`
+    : '';
+  // The free alternative to the AI button, and deliberately beside it rather than instead of
+  // it. The app already decodes these frames locally to ask the model about them, so showing
+  // the same pictures costs nothing - no key, no token, no ceiling. What it cannot do is write
+  // the sentence; that is the owner's, and it saves through the box above as their own words.
+  const framesBtn = (r.status === 'queued' || r.status === 'failed')
+    ? `<button data-act="frames" class="ghost" title="Look at the frames and write it yourself. No AI, no cost.">👀 Frames</button>`
+    : '';
+  // Who wrote the text on show. This used to be `caption && meta_context`, which put "AI" on a line
+  // the owner typed because a note happened to be attached to it, and hid the badge from a real
+  // vision caption on a row with no note. The row already carries the answer.
+  const aiBadge = CAPTION_SOURCE_BADGES[r.caption_source]
+    ? `<span class="ai-badge">${CAPTION_SOURCE_BADGES[r.caption_source]}</span>` : '';
+  return `<div class="qrow" data-id="${r.id}" data-source="${esc(r.caption_source || '')}">
     <div class="top">
       <input type="checkbox" class="row-check" ${!canDelete ? 'disabled' : ''}>
       <video class="thumb" src="/uploads/${r.id}#t=0.1" muted preload="metadata" data-preview="/uploads/${r.id}" data-name="${esc(r.file_name)}"></video>
@@ -1518,12 +1657,15 @@ function rowHtml(r) {
       <span class="chip ${st[1]}">${st[0]}</span>
     </div>
     <textarea data-field="caption" placeholder="Caption (optional)">${esc(r.caption)}</textarea>
+    <div class="frame-strip" data-frames hidden></div>
     ${captionWarnHtml(r)}
     <div class="bottom">
       <input type="datetime-local" data-field="scheduled_for" value="${local}">
       <button data-act="now" class="primary" ${r.status !== 'queued' ? 'disabled' : ''}>Post Now</button>
       <button data-act="retry" class="secondary" ${r.status !== 'failed' ? 'disabled' : ''}>${retryLabel}</button>
       ${aiBtn}
+      ${freeBtn}
+      ${framesBtn}
       <button data-act="del" class="danger" ${!canDelete ? 'disabled' : ''}>Delete</button>
       ${postedLink}
       ${r.error ? `<span class="chip err">${esc(r.error)}</span>` : ''}
@@ -1534,9 +1676,21 @@ function rowHtml(r) {
 // line somebody typed who watched the clip, 'vision' is text the grounding gate accepted off the
 // decoded frames, and anything else - a caption this app wrote before the columns existed, or one
 // imported from a sidecar file - is a caption nobody has vouched for, so nothing is claimed.
+// The badge a row wears, keyed by the column that says who wrote the caption. No badge for `owner`:
+// their own words do not need a label, and giving them one implies something was generated.
+const CAPTION_SOURCE_BADGES = {
+  vision: 'AI',
+  custom: 'prompt',
+  local: 'PC',
+  owner: '',
+};
+
 function captionOwnerLine(source) {
   if (source === 'owner') return 'The caption shown is your own line, and it posts exactly as you wrote it.';
   if (source === 'vision') return 'The caption shown is one the app checked against the clip in an earlier pass.';
+  // The free mode's two kinds are different claims, so they are said differently: one restates
+  // numbers read off this file, the other is the page's own words because there was no file here.
+  if (source === 'local') return 'The caption shown was written on this PC from what the app measured in the file. No AI was asked, so nothing was spent.';
   return 'The caption shown is the line this row already carried.';
 }
 
@@ -1576,6 +1730,7 @@ function captionWarnHtml(r) {
     <div class="caption-fix">
       <input type="text" maxlength="300" data-field="owner-caption" placeholder="What is this clip about? One line." aria-label="Caption for this clip">
       <button type="button" class="ghost" data-act="capfix">Save caption</button>
+      ${!r.seen_is_measurement && seen && seen.length >= 24 ? `<button type="button" class="ghost" data-act="capsaw" title="Use the description the model wrote for the frames, exactly as it wrote it">Use what it saw</button>` : ''}
     </div>` : ''}
   </div>`;
 }
@@ -1671,31 +1826,59 @@ function bindQueueEvents() {
   });
   document.querySelectorAll('.qrow').forEach(row => {
     const id = row.dataset.id;
-    row.querySelector('[data-act=now]').onclick = async () => {
-      row.querySelector('[data-act=now]').disabled = true;
-      try { await api(`/api/queue/${id}/now`, { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) }); showToast('Posting started', 'success'); }
-      catch (e) { showToast(e.message, 'error'); }
-      refreshQueue(); refreshLimits(); refreshPageCounts();
-    };
-    row.querySelector('[data-act=retry]').onclick = async () => {
-      row.querySelector('[data-act=retry]').disabled = true;
-      try { await api(`/api/queue/${id}/retry`, { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) }); showToast('Retry started', 'success'); }
-      catch (e) { showToast(e.message, 'error'); }
-      refreshQueue(); refreshLimits(); refreshPageCounts();
-    };
-    const aiBtn = row.querySelector('[data-act=ai]');
-    if (aiBtn) aiBtn.onclick = async () => {
-      aiBtn.disabled = true; aiBtn.textContent = '⏳...';
+    // A manual post, and the one refusal that is a CHOICE rather than a wait. The server answers
+    // 409 with `pageDailyCap` and the two numbers, so the owner is asked - in the page's own
+    // numbers - whether they mean to publish past the count they set. Everything else (the
+    // per-page wait, the cross-page gap, the account ceilings) comes back as a toast, because
+    // there is nothing to confirm about a rule that only says "not yet".
+    const postByHand = async (act, path, said) => {
+      const btn = row.querySelector(`[data-act=${act}]`);
+      if (btn) btn.disabled = true;
+      const send = async (force) => {
+        await api(`/api/queue/${id}/${path}`, { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId, force }) });
+      };
       try {
-        const r = await api(`/api/queue/${id}/ai-caption`, { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
+        await send(false);
+        showToast(said, 'success');
+      } catch (e) {
+        if (e.status === 409 && e.body && e.body.pageDailyCap) {
+          const ok = confirm(`${e.message}\n\nPost it anyway?\n\nThis is the page's own daily count, which you set - not a Facebook limit. Posting past it is allowed, but it is the kind of thing that makes a page look automated.`);
+          if (ok) {
+            try { await send(true); showToast('Posted past your daily count.', 'success'); }
+            catch (e2) { showToast(e2.message, 'error'); }
+          }
+        } else showToast(e.message, 'error');
+      }
+      refreshQueue(); refreshLimits(); refreshPageCounts(); refreshPreview();
+      if (btn) btn.disabled = false;
+    };
+    row.querySelector('[data-act=now]').onclick = () => postByHand('now', 'now', 'Posting started');
+    row.querySelector('[data-act=retry]').onclick = () => postByHand('retry', 'retry', 'Retry started');
+    // One handler behind two buttons, because the only difference between them is what they are
+    // allowed to spend. `engine` rides to the route, which decides the mode from it rather than
+    // from the page's setting - a press is a request, not a reflection of a dropdown.
+    const askCaption = (engine) => async () => {
+      const btn = row.querySelector(engine === 'free' ? '[data-act=freecap]' : '[data-act=ai]');
+      const label = engine === 'free' ? '✍ Free' : '🤖 AI';
+      if (!btn) return;
+      // The box may hold a line the owner typed while watching the clip. Both writers replace it,
+      // and a press is a request to do that — but "your own words are never overwritten" is the one
+      // promise this queue has made since the caption feature began, so the replace is said out
+      // loud before it happens rather than discovered afterwards.
+      const ta0 = row.querySelector('[data-field=caption]');
+      if (ta0 && ta0.value.trim() && row.dataset.source === 'owner'
+        && !confirm(`Replace the caption you typed for this clip?\n\nYours: "${ta0.value.trim().slice(0, 120)}"\n\nCancel keeps your line.`)) return;
+      btn.disabled = true; btn.textContent = '⏳...';
+      try {
+        const wrote = await api(`/api/queue/${id}/ai-caption`, { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId, engine }) });
         // A refusal arrives as HTTP 200 with ok:false, and that is correct: the reel still posts.
         // It also means this branch is the last place that can be honest about the difference -
         // reporting a refusal under a success tick was a lie, and the only other thing it did was
         // blank the caption box with an empty string, deleting whatever the owner had typed there.
         // On a refusal the box keeps its text and the toast says why.
-        if (!r.ok) {
-          showToast(captionRefusalMessage(r), 'warning');
-        } else if (!r.saved) {
+        if (!wrote.ok) {
+          showToast(captionRefusalMessage(wrote), 'warning');
+        } else if (!wrote.saved) {
           // `ok` answers "did the gate accept this caption"; `saved` answers "does the row carry
           // it". A reel that posted, or left the queue, or a statement the database could not run
           // gives ok:true with saved:false - and a tick next to "generated" at that moment is a
@@ -1703,13 +1886,19 @@ function bindQueueEvents() {
           // the box either: the text is not on the clip, so putting it here would say it was.
           showToast('That caption was not saved on this reel - it left the queue, or the app could not write it. The clip still posts as scheduled.', 'warning');
         } else {
-          const ta = row.querySelector('[data-field=caption]'); if (ta) ta.value = r.caption;
-          showToast('AI caption generated', 'success');
+          const ta = row.querySelector('[data-field=caption]'); if (ta) ta.value = wrote.caption;
+          showToast(engine === 'free'
+            ? 'Written on this PC from what it measured - no credits, nothing spent.'
+            : 'AI caption generated', 'success');
         }
       } catch (e) { showToast(e.message, 'error'); }
-      aiBtn.disabled = false; aiBtn.textContent = '🤖 AI';
+      btn.disabled = false; btn.textContent = label;
       refreshQueue();
     };
+    const aiBtn = row.querySelector('[data-act=ai]');
+    if (aiBtn) aiBtn.onclick = askCaption('ai');
+    const freeBtnEl = row.querySelector('[data-act=freecap]');
+    if (freeBtnEl) freeBtnEl.onclick = askCaption('free');
     // The one-line fix for a row whose caption was refused. The owner's words are stored as
     // trusted, because whoever watched the clip outranks whatever a model inferred from three
     // frames of it - and it is the only action this note offers, so it must not eat what was typed.
@@ -1732,6 +1921,72 @@ function bindQueueEvents() {
         capFix.disabled = false;
       }
     };
+    // One press fewer between the owner and a caption. The observation is the model's own
+    // sentence about the frames, which is the one thing on this row that cannot be a fiction -
+    // so offering it is not "post the AI's guess", it is posting what was actually seen. It goes
+    // through the OWNER path, which is honest: a human chose this line, and `caption_source`
+    // says so rather than claiming the gate vouched for it.
+    const capSaw = row.querySelector('[data-act=capsaw]');
+    if (capSaw) capSaw.onclick = async () => {
+      const seen = String(((row.querySelector('.saw p') || {}).textContent) || '').trim();
+      if (!seen) { showToast('There is no recorded observation on this row.', 'warning'); return; }
+      capSaw.disabled = true;
+      try {
+        await api(`/api/queue/${id}/caption-owner`, { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId, text: seen }) });
+        showToast('Posted what it saw.', 'success');
+        refreshQueue();
+      } catch (e) {
+        showToast(e.message, 'error');
+        capSaw.disabled = false;
+      }
+    };
+    // Look at the clip, then write what is actually in it. The frames come back from the app's
+    // own local ffmpeg - no Groq call, no key, no token, nothing that can hit a daily ceiling -
+    // and the text goes into the row's existing caption box, which already saves as the owner's
+    // words. This is the free path, so it is placed next to the paid one, not hidden away.
+    const framesBtnEl = row.querySelector('[data-act=frames]');
+    if (framesBtnEl) {
+      framesBtnEl.onclick = async () => {
+        const strip = row.querySelector('[data-frames]');
+        if (!strip) return;
+        // Second press closes it. Frames of a clip are cached server-side, so this costs
+        // nothing either way, and a strip that stays open forever would just push the queue down.
+        if (!strip.hidden) { strip.hidden = true; strip.textContent = ''; return; }
+        framesBtnEl.disabled = true;
+        strip.hidden = false;
+        strip.textContent = 'Reading the video…';
+        try {
+          const f = await api(`/api/queue/${id}/frames?pageId=${encodeURIComponent(state.currentPageId)}`);
+          strip.textContent = '';
+          if (!f.ok || !Array.isArray(f.frames) || !f.frames.length) {
+            const line = document.createElement('p');
+            line.className = 'frame-note';
+            // `note` is built from a path on this machine; it goes through esc() like every
+            // other untrusted string, because a folder name is still somebody's text.
+            line.textContent = `${f.note || 'No picture could be taken from that video.'}`;
+            strip.appendChild(line);
+            return;
+          }
+          for (const fr of f.frames) {
+            // createElement + .src, never an innerHTML string: a data URL is a URL, and
+            // interpolating one into markup is how a `javascript:` value gets run.
+            const img = document.createElement('img');
+            img.src = fr.dataUrl;
+            img.alt = 'A frame from ' + (row.querySelector('.name')?.textContent || 'this video');
+            img.loading = 'lazy';
+            strip.appendChild(img);
+          }
+          const hint = document.createElement('p');
+          hint.className = 'frame-note';
+          hint.textContent = 'Write what you see in the box above. Nothing here costs anything — no AI, no tokens.';
+          strip.appendChild(hint);
+        } catch (e) {
+          strip.textContent = `Could not read the frames: ${e.message}`;
+        } finally {
+          framesBtnEl.disabled = false;
+        }
+      };
+    }
     row.querySelector('[data-act=del]').onclick = async () => {
       const nameEl = row.querySelector('.name');
       const fname = nameEl ? nameEl.textContent : 'this video';
@@ -1859,6 +2114,55 @@ $('postAll').onclick = async () => {
   refreshQueue(); refreshLimits(); refreshPageCounts(); refreshPreview();
 };
 
+// The free batch, as a job the owner can watch and stop. Measured on a real clip here: about 5.6
+// seconds of local work per row (decode the frames, measure them, read the text off them), so a
+// 249-clip queue is ~23 minutes and no button may pretend to be a single click-to-answer action.
+// The same button stops it, and the rows fill in underneath while it runs.
+let freeBatchWatching = null;
+$('freeCaptionAllBtn').onclick = async () => {
+  if (!state.currentPageId) { showToast('Select a page first', 'warning'); return; }
+  const btn = $('freeCaptionAllBtn');
+  const label = btn.querySelector('.btn-text');
+  if (btn.dataset.running === '1') {
+    try {
+      const s = await api('/api/queue/caption-free-all/stop', { method: 'POST', body: JSON.stringify({ pageId: state.currentPageId }) });
+      showToast(s.stopping ? 'Finishing the clip it is on, then stopping.' : 'That run had already finished.', 'info');
+    } catch (e) { showToast(e.message, 'error'); }
+    return;
+  }
+  setLoading(btn, true);
+  const startedOn = state.currentPageId;
+  try {
+    const started = await api('/api/queue/caption-free-all', { method: 'POST', body: JSON.stringify({ pageId: startedOn }) });
+    if (!started.total) { showToast('Nothing to write — every queued clip on this page already has a caption.', 'info'); setLoading(btn, false); return; }
+    btn.dataset.running = '1';
+    if (label) label.textContent = `✍ Writing 0/${started.total} (press to stop)`;
+    freeBatchWatching = setInterval(async () => {
+      let st = null;
+      // Every number shown here belongs to the page the press started, not the page that happens to
+      // be open now - clicking to another page mid-run used to make the count describe nothing.
+      try { st = await api(`/api/queue/caption-free-all?pageId=${encodeURIComponent(startedOn)}`); } catch { return; }
+      if (label) label.textContent = st.running
+        ? `✍ Writing ${st.done}/${Math.max(st.total, st.done)} (${st.written} written${st.refused ? `, ${st.refused} no words` : ''} — press to stop)`
+        : '✍ Free captions for all (no credits)';
+      btn.dataset.running = st.running ? '1' : '';
+      if (state.currentPageId === startedOn) refreshQueue();
+      if (!st.running) {
+        clearInterval(freeBatchWatching); freeBatchWatching = null;
+        setLoading(btn, false);
+        const tail = st.stopped ? ' — you stopped it, the rest still have no caption' : '';
+        const bad = st.refused ? ` · ${st.refused} wrote nothing (no page name or folder)` : '';
+        showToast(`✍ ${st.written} captions written on this PC, nothing spent${bad}${tail}.`, st.written ? 'success' : 'warning');
+      }
+    }, 2000);
+  } catch (e) {
+    showToast(e.message, 'error');
+    setLoading(btn, false);
+    if (label) label.textContent = '✍ Free captions for all (no credits)';
+    btn.dataset.running = '';
+  }
+};
+
 $('aiCaptionAll').onclick = async () => {
   const regenerate = confirm('AI Captions:\n\nOK = Regenerate ALL videos (existing captions will be REPLACED using your current custom instructions)\n\nCancel = Only generate for videos that have no caption yet');
   const btn = $('aiCaptionAll');
@@ -1931,11 +2235,22 @@ $('syncNow').onclick = async () => {
   setLoading(btn, false);
 };
 
+// The window a displayed time was actually drawn from. "12:02" on a card with no explanation
+// reads as a mistake in the plan; "12:00 ±3m" says the same time is exactly what was asked for,
+// and it is the sentence that tells an owner why nothing ever lands on the hour.
+function jitterWindowLabel(j) {
+  if (!j || !(j.max > 0) && !(j.bigMax > 0)) return '';
+  const small = j.max > 0 ? (j.min === j.max ? `±${j.max}m` : `±${j.min}–${j.max}m`) : '';
+  const big = j.bigPct > 0 && j.bigMax > 0 ? `${j.bigPct}% ±${j.bigMin === j.bigMax ? j.bigMin : `${j.bigMin}–${j.bigMax}`}m` : '';
+  return [small, big].filter(Boolean).join(', ');
+}
+
 async function refreshPreview() {
   if (!state.currentPageId) return;
   const numDays = Number($('previewDays')?.value) || 7;
   try {
-    const { days } = await api(`/api/schedule/preview?pageId=${encodeURIComponent(state.currentPageId)}&days=${numDays}`);
+    const v = await api(`/api/schedule/preview?pageId=${encodeURIComponent(state.currentPageId)}&days=${numDays}`);
+    const days = v.days || [];
     $('previewGrid').innerHTML = days.map((d, i) => {
       const posts = d.posts.length
         ? d.posts.map(p => `<div class="kanban-card" draggable="true" data-id="${p.id}" data-preview="/uploads/${p.id}" data-name="${esc(p.name)}">
@@ -1949,8 +2264,32 @@ async function refreshPreview() {
         <div class="day-body">${posts}</div>
       </div>`;
     }).join('');
+    renderScheduleSummary(v);
     wirePreviewInteractions();
   } catch {}
+}
+
+// The one line that answers "is this page going to post today, and how many times". It is built
+// from the same cap and the same calendar day the post path enforces, so a page cannot be told
+// it has 2 slots left and then refused for having 3.
+function renderScheduleSummary(v) {
+  const el = $('scheduleSummary');
+  if (!el) return;
+  const t = v.today || { posted: 0, cap: v.reels_per_day, remaining: 0 };
+  const days = v.days || [];
+  const next = days.flatMap(d => d.posts).find(p => p.status === 'queued' || p.status === 'processing');
+  const parts = [];
+  parts.push(t.remaining > 0
+    ? `<b>${t.posted}/${t.cap}</b> posted today · ${t.remaining} left`
+    : `<b>${t.posted}/${t.cap}</b> today — this page is done for today`);
+  if (next) parts.push(`next: ${esc(next.time)}${days[0] && days[0].posts.some(p => p.id === next.id) ? ' today' : ' tomorrow'}`);
+  else parts.push('nothing queued');
+  const j = jitterWindowLabel(v.jitter);
+  if (j) parts.push(`times move ${esc(j)}`);
+  if (v.page_gap_minutes > 0) parts.push(`${v.page_gap_minutes} min between pages`);
+  el.innerHTML = parts.join(' &nbsp;·&nbsp; ');
+  el.className = 'chip ' + (t.remaining > 0 ? 'ok' : 'warn');
+  el.style.display = '';
 }
 
 let dragId = null;
@@ -2180,21 +2519,114 @@ async function refreshPhase2() {
 // ---------- In-app update detection ----------
 
 let updateDismissed = false;
+let lastUpdateInfo = null;
 
+// /api/health answers "which build is running"; /api/version answers "is there a
+// newer one, and can this machine install it itself". The banner needs both, and
+// used to read the update fields out of health - which never returns them, so the
+// banner sat hidden no matter what was staged.
 async function checkForUpdates() {
   try {
-    const v = await api('/api/version');
+    const v = await api('/api/health');
     const versionEl = $('appVersion');
-    if (versionEl) versionEl.textContent = `v${v.current}`;
-    const banner = $('updateBanner');
-    if (!banner) return;
-    if (v.updateAvailable && !updateDismissed) {
-      $('updateBannerText').innerHTML = `Update available: <b>v${v.latest}</b> (you are on v${v.current})`;
-      banner.classList.remove('hidden');
-    } else {
-      banner.classList.add('hidden');
-    }
+    if (versionEl) versionEl.textContent = `v${v.version}${v.env === 'development' ? ' (dev)' : ''}`;
   } catch {}
+  let info = null;
+  try { info = await api('/api/version'); } catch { return; }
+  const banner = $('updateBanner');
+  if (!banner) return;
+  lastUpdateInfo = info;
+  if (info.updateAvailable && !updateDismissed) {
+    const notes = info.notes ? ` — ${esc(String(info.notes).slice(0, 160))}` : '';
+    $('updateBannerText').innerHTML =
+      `Update available: <b>v${esc(info.latest)}</b> (you are on v${esc(info.current)})${notes}`;
+    const btn = $('updateBannerBtn');
+    // Only a package already on this disk can be applied; a feed version is a link
+    // the owner chooses to follow, exactly as before.
+    if (btn) btn.textContent = info.applyAvailable ? `Update to v${esc(info.latest)}` : 'How to update';
+    banner.classList.remove('hidden');
+  } else {
+    banner.classList.add('hidden');
+  }
+}
+
+const UPDATE_PHASES = {
+  backup: 'backing up the database',
+  extract: 'unpacking the package',
+  stop: 'stopping FB Poster',
+  swap: 'installing the new files',
+  migrate: 'updating the database schema',
+  verify: 'starting the new version',
+  applied: 'installed, restarting now',
+  stopped: 'stopped, restarting now',
+  done: 'done',
+  failed: 'failed — rolling back',
+};
+
+let applyingUpdate = false;
+
+// The update is run by the launcher, not by this process: it is the app's own
+// supervisor that stops node, swaps the code and brings it back, so nothing has to
+// kill the process that is answering these requests.
+async function applyUpdate(btn) {
+  if (applyingUpdate) return;
+  const note = $('updateApplyNote');
+  const show = (t) => { if (note) { note.hidden = false; note.textContent = t; } };
+  const info = lastUpdateInfo || {};
+  applyingUpdate = true;
+  setLoading(btn, true);
+  show('Queuing the update…');
+  try {
+    await api('/api/update/apply', { method: 'POST' });
+  } catch (e) {
+    show(`Could not start the update: ${e.message}`);
+    setLoading(btn, false);
+    applyingUpdate = false;
+    return;
+  }
+  // Every request from here fails for a few seconds on purpose — the process being
+  // asked is the process being replaced. Treat unreachable as progress until the
+  // budget runs out, and call success only when health reports a different version.
+  const from = info.current || '';
+  const deadline = Date.now() + 180000;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 2000));
+    try {
+      const st = await api('/api/update/status');
+      const ph = st && st.status && st.status.phase;
+      if (ph) show(`Updating — ${UPDATE_PHASES[ph] || ph}`);
+      if (ph === 'failed') { show(`Update failed: ${(st.status.error || 'see launcher.log').slice(0, 200)}`); break; }
+    } catch { show('Restarting FB Poster…'); }
+    try {
+      const h = await api('/api/health');
+      if (h.version && h.version !== from) {
+        show(`Updated to v${h.version}. Reloading…`);
+        showToast(`Updated to v${h.version}`, 'success');
+        updateDismissed = false;
+        setTimeout(() => location.reload(), 1500);
+        break;
+      }
+    } catch { /* still mid-swap */ }
+  }
+  setLoading(btn, false);
+  applyingUpdate = false;
+}
+
+// The feed's own failure text is an engineer's sentence - "GitHub said HTTP 404" is literally
+// what the release lookup returns when the repository has no releases yet, which is the normal
+// state of a private or freshly-created repo. It reads as "the app is broken". What the owner
+// needs to know is which of the three things actually happened: no list there, no internet, or
+// the internet answered slowly. Anything unrecognised is passed through rather than guessed at,
+// because a wrong reassurance is worse than a confusing one.
+function updateFeedSentence(err) {
+  const e = String(err || '');
+  if (!e) return '';
+  if (/HTTP\s*404/i.test(e)) return 'this app has no public release list yet';
+  if (/HTTP\s*40[13]/i.test(e)) return 'the release list is not readable by this machine';
+  if (/HTTP\s*(429|5\d\d)/i.test(e)) return 'the release list is busy or unavailable right now';
+  if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED/i.test(e)) return 'this machine could not reach the internet';
+  if (/ETIMEDOUT|timeout|timed out|abort/i.test(e)) return 'the release list took too long to answer';
+  return e;
 }
 
 function renderUpdateStatus(v) {
@@ -2202,12 +2634,17 @@ function renderUpdateStatus(v) {
   const link = $('updateLink') || $('updateDownload');
   if (!status) return;
   const when = v.checkedAt ? new Date(v.checkedAt).toLocaleString() : 'never';
+  const why = updateFeedSentence(v.error);
+  // A package sitting in the local update folder is installable whether or not the feed is
+  // reachable, and on this install the feed is usually NOT reachable - so the sentence has to
+  // say what still works, not only what did not.
+  const local = v.applyAvailable ? ' An update package on this PC is still ready to install.' : '';
   if (v.pending) {
     status.textContent = `Checking for a newer version now… Newest known to this build: v${v.latest}. You are on v${v.current}.`;
   } else if (v.source === 'none' && v.error) {
-    status.textContent = `Checked ${when} — could not reach the update feed (${v.error}). Your app still works; this only means we cannot tell if a newer version exists.`;
+    status.textContent = `Checked ${when} — the online update feed could not be read (${why}). Your app still works, and this only means we cannot tell whether a newer version exists.${local}`;
   } else if (v.source === 'bundled') {
-    status.textContent = `Newest version known to this build: v${v.latest}. Checked live ${when}${v.error ? ` — live check failed (${v.error})` : ''}.`;
+    status.textContent = `Newest version known to this build: v${v.latest}. Checked live ${when}${why ? ` — online feed unavailable (${why})` : ''}.${local}`;
   } else {
     status.textContent = `Live check ${when} (${v.source === 'feed' ? 'release feed' : 'GitHub Releases'}): newest is v${v.latest}, you are on v${v.current}.`;
   }
@@ -2221,6 +2658,10 @@ function renderUpdateStatus(v) {
       link.removeAttribute('href');
     }
   }
+  // [Update Now] appears only when a package is already sitting on this machine. A
+  // version the feed knows about but this disk does not have is a link, not a button.
+  const applyBtn = $('updateApplyBtn');
+  if (applyBtn) applyBtn.hidden = !(v.applyAvailable && v.updateAvailable);
   // A download that stopped halfway still opens as a .exe and then fails in a way
   // that looks like the app is broken, so say what the finished file weighs. When the
   // feed carries no integrity at all the line stays hidden rather than guessing.
@@ -2245,6 +2686,9 @@ function bindUpdateUI() {
   const modalClose = $('updateModalClose');
   if (bannerBtn && modal) {
     bannerBtn.onclick = async () => {
+      // When a package is staged locally the banner button is the update itself;
+      // otherwise it is the "How to update" dialog it always was.
+      if (lastUpdateInfo && lastUpdateInfo.applyAvailable) return applyUpdate(bannerBtn);
       try {
         const v = await api('/api/version');
         const notes = $('updateModalNotes');
@@ -2252,6 +2696,25 @@ function bindUpdateUI() {
         renderUpdateStatus(v);
       } catch {}
       modal.classList.add('open');
+    };
+  }
+  const applyBtn = $('updateApplyBtn');
+  if (applyBtn) applyBtn.onclick = () => applyUpdate(applyBtn);
+  // The badge is the entry point that is never missing. The banner above only appears once a
+  // newer build is *known*, which on a machine whose release feed is unreachable is never - so
+  // without this the honest answer to "where is the update option" was "there isn't one".
+  const openBtn = $('updateOpenBtn');
+  if (openBtn && modal) {
+    openBtn.onclick = async () => {
+      let v = null;
+      try { v = await api('/api/version'); } catch { /* the modal says "unknown" rather than nothing */ }
+      if (v) {
+        renderUpdateStatus(v);
+        const notes = $('updateModalNotes');
+        if (notes) notes.textContent = v.updateAvailable ? `What's new in v${v.latest}: ${v.notes || ''}` : '';
+      }
+      modal.classList.add('open');
+      trapFocus(modal);
     };
   }
   const checkNow = $('updateCheckNow');
@@ -2280,6 +2743,39 @@ function bindUpdateUI() {
   }
   if (bannerClose) {
     bannerClose.onclick = () => { updateDismissed = true; $('updateBanner').classList.add('hidden'); };
+  }
+  // The deliberate way to stop the app. One press, one question, and the question states what
+  // stopping costs in videos rather than asking "are you sure" - an owner with 272 clips
+  // queued cannot infer from the word "Quit" that nothing will post until they reopen it.
+  const quitBtn = $('quitAppBtn');
+  if (quitBtn) {
+    quitBtn.onclick = async () => {
+      let q = null;
+      try { q = await api('/api/app/quit-ask'); }
+      catch (e) { showToast(`Could not check what is still queued: ${e.message}`, 'error'); return; }
+      const caveat = q.supervisor === false
+        ? '\n\nNo launcher is running on this copy, so this stops the app itself only.'
+        : '';
+      const data = '\n\nYour connected pages, queue and settings are not changed.';
+      if (!confirm(`Quit FB Poster?\n\n${q.sentence || ''}${caveat}${data}`)) return;
+      quitBtn.disabled = true;
+      try {
+        await api('/api/app/quit', { method: 'POST', body: JSON.stringify({ reason: 'user-quit' }) });
+      } catch (e) {
+        // The server answers and then leaves, so a failed request here is the race, not a
+        // refusal. Say what actually happened instead of claiming it is still running.
+        showToast(`Quit did not complete: ${e.message}`, 'error');
+        quitBtn.disabled = false;
+        return;
+      }
+      // Node is stopping, so this window is now a picture of an app that has gone. Saying so
+      // beats leaving a UI whose every button will start throwing.
+      document.body.innerHTML = `<div style="font-family:system-ui;padding:48px;max-width:560px;margin:0 auto;line-height:1.7">
+        <h2 style="margin:0 0 12px;">FB Poster has stopped</h2>
+        <p style="margin:0 0 18px;color:#475569;">${esc((q.sentence || '').replace(/\n/g, ' '))}</p>
+        <p style="margin:0;">Open <b>FB Poster</b> from the Desktop or Start Menu to start posting again.</p>
+      </div>`;
+    };
   }
   if (modalClose && modal) {
     modalClose.onclick = () => modal.classList.remove('open');

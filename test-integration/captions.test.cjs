@@ -260,3 +260,312 @@ test('a caption typed for a row on another page still does not land, through the
     caption: '', caption_source: '', caption_grounded: false, caption_reason: '', seen: '',
   });
 });
+
+// ---------------------------------------------------------------- the free frames route
+//
+// These run a real ffmpeg over a clip this file synthesises, because the whole claim of the
+// route is "look at the video without paying for the privilege", and that is only worth
+// asserting end to end. Nothing here needs or touches an API key: the route never reads
+// settings, so a page with no Groq key still gets its frames. That is the difference between
+// this and every caption path above it.
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const execFileP = promisify(execFile);
+const FBINS = require('../frameExtract.cjs').locateBinaries({ env: process.env });
+
+let clipDir = null;
+let realClip = null;
+
+before(async () => {
+  if (!FBINS.ffmpeg) return;
+  clipDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fbposter-freeframes-'));
+  realClip = path.join(clipDir, 'synth.mp4');
+  await execFileP(FBINS.ffmpeg, [
+    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=duration=6:size=320x240:rate=15',
+    '-pix_fmt', 'yuv420p', '-y', realClip,
+  ]);
+});
+
+test.after(async () => {
+  if (clipDir) fs.rmSync(clipDir, { recursive: true, force: true });
+});
+
+const skipNoFfmpeg = FBINS.ffmpeg ? false : `no ffmpeg on this machine: ${FBINS.reason || ''}`;
+
+test('a row can be looked at with no key, no token and no provider', { skip: skipNoFfmpeg }, async () => {
+  const { rows } = await db.query(
+    `insert into queue (user_id, file_path, file_name, file_hash, page_id)
+      values ('local-user', $1, 'synth.mp4', 'free-frames-hash', $2) returning id`,
+    [realClip, PAGE]
+  );
+  const id = rows[0].id;
+  const r = await app.api('GET', `/api/queue/${id}/frames?pageId=${PAGE}`);
+  assert.equal(r.status, 200, r.json && r.json.error);
+  assert.equal(r.json.ok, true, JSON.stringify(r.json));
+  assert.ok(Array.isArray(r.json.frames) && r.json.frames.length >= 1, 'at least one frame came back');
+  assert.ok(r.json.frames.length <= 3, `the extractor caps at three, got ${r.json.frames.length}`);
+  for (const f of r.json.frames) {
+    assert.match(f.dataUrl, /^data:image\/jpeg;base64,/, 'a real JPEG, not a path the browser cannot read');
+    assert.ok(f.bytes > 500, `a frame with actual pixels: ${f.bytes}`);
+  }
+  assert.equal(r.json.costTokens, 0, 'the route says out loud that this cost nothing');
+  assert.equal(r.json.source, 'local');
+  await db.query('delete from queue where id = $1', [id]);
+});
+
+test('a second look is served from the same cached frames, not decoded again', { skip: skipNoFfmpeg }, async () => {
+  const { rows } = await db.query(
+    `insert into queue (user_id, file_path, file_name, file_hash, page_id)
+      values ('local-user', $1, 'synth2.mp4', 'free-frames-cache-hash', $2) returning id`,
+    [realClip, PAGE]
+  );
+  const id = rows[0].id;
+  const a = await app.api('GET', `/api/queue/${id}/frames?pageId=${PAGE}`);
+  const b = await app.api('GET', `/api/queue/${id}/frames?pageId=${PAGE}`);
+  assert.equal(a.json.ok && b.json.ok, true);
+  assert.deepEqual(b.json.frames.map(f => f.bytes), a.json.frames.map(f => f.bytes),
+    'identical frames the second time - the key is the content hash, so the cache is per clip');
+  await db.query('delete from queue where id = $1', [id]);
+});
+
+// The 247 rows on this machine's real queue that point at another drive or another Windows
+// user. Naming the path is the point: "no frames" alone would read as a broken video, and the
+// truth is that the file is simply not here — which no decoder, free or paid, can fix.
+test('a row whose file is not on this computer says so, by path', async () => {
+  const row = await newRow('gone-from-disk');
+  const r = await app.api('GET', `/api/queue/${row.id}/frames?pageId=${PAGE}`);
+  assert.equal(r.status, 200, 'a missing file is information, not a server error');
+  assert.equal(r.json.ok, false);
+  assert.equal(r.json.reason, 'missing-file');
+  assert.deepEqual(r.json.frames, []);
+  assert.match(r.json.note, /gone-from-disk\.mp4/, 'the note names the file it looked for');
+  assert.match(r.json.note, /not on this computer|has to be back/i, 'and says what has to happen, not that ffmpeg failed');
+});
+
+test('frames are page-scoped and need a pageId', async () => {
+  const row = await newRow('scoped');
+  const noPage = await app.api('GET', `/api/queue/${row.id}/frames`);
+  assert.equal(noPage.status, 400, 'pageId is required, so an id alone cannot read another page');
+  const wrongPage = await app.api('GET', `/api/queue/${row.id}/frames?pageId=999999999999999`);
+  assert.equal(wrongPage.status, 404, 'and a row that is not on that page does not exist');
+});
+
+test('the frames route is read-only: it never writes a caption or a reason', { skip: skipNoFfmpeg }, async () => {
+  // Uses the real synthesised clip on purpose. Pointing it at an absent file would make the
+  // route answer ok:false - correctly - and the test would then be asserting that a refusal
+  // wrote nothing, which is a much weaker claim than the one the name makes.
+  const { rows } = await db.query(
+    `insert into queue (user_id, file_path, file_name, file_hash, page_id)
+      values ('local-user', $1, 'read-only.mp4', 'free-frames-readonly-hash', $2) returning id`,
+    [realClip, PAGE]
+  );
+  const id = rows[0].id;
+  const first = await app.api('GET', `/api/queue/${id}/frames?pageId=${PAGE}`);
+  const again = await app.api('GET', `/api/queue/${id}/frames?pageId=${PAGE}`);
+  assert.equal(first.json.ok, true, 'a real clip went through the route');
+  assert.equal(again.json.ok, true, 'twice');
+  const s = await rowState(id);
+  assert.equal(s.caption, '', 'looking at frames writes no text');
+  assert.equal(s.caption_reason, '', 'and records no failure, because nothing was attempted');
+  assert.equal(s.caption_source, '', 'caption_source stays unset until the owner actually saves');
+  assert.equal(s.caption_grounded, false, 'and nothing is claimed as checked');
+  await db.query('delete from queue where id = $1', [id]);
+});
+
+
+// ---------------------------------------------------------------- the batch free write
+
+async function setMode(pageId, mode) {
+  await db.query(
+    `insert into page_settings (user_id, page_id, ai_caption_mode) values ('local-user', $1, $2)
+     on conflict (user_id, page_id) do update set ai_caption_mode = excluded.ai_caption_mode`,
+    [pageId, mode]);
+}
+// One job at a time is the design (it is CPU-bound work on a four-core laptop), which means a test
+// must not assume the machine is idle just because the previous test finished its own page.
+async function waitIdle(app) {
+  for (let i = 0; i < 120; i++) {
+    const st = (await app.api('GET', '/api/queue/caption-free-all?pageId=0')).json;
+    if (st.running === false) return st;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error('the free-caption job never went idle');
+}
+
+async function clearMode(pageId) {
+  await db.query('delete from page_settings where user_id = $1 and page_id = $2', ['local-user', pageId]);
+}
+
+test('the batch writes the rows that have no caption, and leaves the one that does', async () => {
+  const PAGE2 = '300000000000002';
+  await db.query(`insert into accounts (user_id, name, fb_pages) values ('local-user','Batch',$1::jsonb)`,
+    [JSON.stringify([{ id: PAGE2, name: 'Curio Animals', access_token: 't' }])]);
+  await setMode(PAGE2, 'local');
+  try {
+    const a = await newRow('b1', PAGE2);
+    const b = await newRow('b2', PAGE2);
+    const mine = await newRow('b3', PAGE2);
+    await db.query("update queue set caption = 'my own line', caption_source = 'owner', caption_grounded = true where id = $1", [mine.id]);
+
+    await waitIdle(app);
+    const r = await app.api('POST', '/api/queue/caption-free-all', { pageId: PAGE2 });
+    assert.equal(r.status, 202, r.text);
+    assert.equal(r.json.started, true, r.text);
+    assert.equal(r.json.total, 2, 'the count of rows it is about to work on');
+    let st = null;
+    for (let i = 0; i < 60; i++) {
+      st = (await app.api('GET', `/api/queue/caption-free-all?pageId=${PAGE2}`)).json;
+      if (st.running === false) break;
+      await new Promise((res) => setTimeout(res, 250));
+    }
+    assert.equal(st.written, 2, JSON.stringify(st));
+    assert.equal(st.remaining, 0, 'the owner is told what is left, in rows not in guesses');
+
+    for (const row of [a, b]) {
+      const st = await rowState(row.id);
+      assert.ok(st.caption.length > 20, `${row.file_name} got no caption: ${JSON.stringify(st)}`);
+      assert.equal(st.caption_source, 'local', 'the row says who wrote it');
+      assert.equal(st.caption_grounded, false, 'and it does not claim to have looked at a picture it could not read');
+      assert.equal(st.caption_reason, '', 'a caption that landed is not also a failure');
+    }
+    assert.deepEqual(await rowState(mine.id), {
+      caption: 'my own line', caption_source: 'owner', caption_grounded: true, caption_reason: '', seen: '',
+    }, 'the batch never overwrites words the owner typed');
+  } finally { await clearMode(PAGE2); }
+});
+
+test('the batch refuses a page that is not in the free mode, and stamps nothing', async () => {
+  const PAGE3 = '300000000000003';
+  await db.query(`insert into accounts (user_id, name, fb_pages) values ('local-user','Paid',$1::jsonb)`,
+    [JSON.stringify([{ id: PAGE3, name: 'Curio Animals', access_token: 't' }])]);
+  await setMode(PAGE3, 'vision');
+  try {
+    const row = await newRow('p1', PAGE3);
+    const r = await app.api('POST', '/api/queue/caption-free-all', { pageId: PAGE3 });
+    assert.equal(r.status, 400, r.text);
+    assert.match(r.json.error, /On this PC| Settings/i, 'and says where to change it');
+    assert.deepEqual(await rowState(row.id), {
+      caption: '', caption_source: '', caption_grounded: false, caption_reason: '', seen: '',
+    }, 'a refused batch writes not even a reason');
+  } finally { await clearMode(PAGE3); }
+});
+
+test('a page with no name and no folder is answered with the reason, not an empty success', async () => {
+  const PAGE5 = '300000000000005';
+  // A page record with no name at all: the free writer's only refusal is having nothing to say.
+  await db.query(`insert into accounts (user_id, name, fb_pages) values ('local-user','Nameless',$1::jsonb)`,
+    [JSON.stringify([{ id: PAGE5, name: '', access_token: 't' }])]);
+  await setMode(PAGE5, 'local');
+  try {
+    const row = await newRow('n1', PAGE5);
+    const r = await app.api('POST', `/api/queue/${row.id}/ai-caption`, { pageId: PAGE5, engine: 'free' });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.ok, false);
+    assert.equal(r.json.reason, 'no-words', JSON.stringify(r.json));
+    assert.match(r.json.detail, /no name and no sync folder/i, r.json.detail);
+    assert.equal((await rowState(row.id)).caption_reason, 'no-words', 'and the row carries the real reason, not not-grounded');
+  } finally { await clearMode(PAGE5); }
+});
+
+// ---------------------------------------------------------------- the batch, as a job
+
+// Measured on the owner's own 87-second clip: 0.7s to decode the frames, 4.0s to measure them,
+// 0.9s to read the text - about 5.6s a row. A folder of 249 is therefore ~23 minutes of work, which
+// is not an HTTP request anybody can make to their own app. The batch is a background job instead:
+// one press starts it, it writes rows as it goes, and it can be stopped.
+test('the free batch starts a job, answers at once, and fills the rows while it runs', async () => {
+  const PAGE6 = '300000000000006';
+  await db.query(`insert into accounts (user_id, name, fb_pages) values ('local-user','Job',$1::jsonb)`,
+    [JSON.stringify([{ id: PAGE6, name: 'Job Page', access_token: 't' }])]);
+  await setMode(PAGE6, 'local');
+  try {
+    const rows = [];
+    for (let i = 0; i < 3; i++) rows.push(await newRow(`j${i}`, PAGE6));
+
+    await waitIdle(app);
+    const started = await app.api('POST', '/api/queue/caption-free-all', { pageId: PAGE6 });
+    assert.equal(started.status, 202, started.text);
+    assert.equal(started.json.started, true, started.text);
+    assert.equal(started.json.total, 3, JSON.stringify(started.json));
+
+    // Ask for a second run while it is going: it must say so, not start a second decoder.
+    const again = await app.api('POST', '/api/queue/caption-free-all', { pageId: PAGE6 });
+    assert.equal(again.status, 409, again.text);
+    assert.match(again.json.error, /already running/i, again.text);
+
+    let status = null;
+    for (let i = 0; i < 60; i++) {
+      status = await app.api('GET', `/api/queue/caption-free-all?pageId=${PAGE6}`);
+      if (status.json && status.json.running === false) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.equal(status.json.running, false, JSON.stringify(status.json));
+    assert.equal(status.json.written, 3, JSON.stringify(status.json));
+    assert.equal(status.json.remaining, 0, JSON.stringify(status.json));
+
+    const filled = await db.query('select caption, caption_source from queue where page_id = $1 order by file_name', [PAGE6]);
+    for (const r of filled.rows) {
+      assert.ok(r.caption.length > 20, JSON.stringify(r));
+      assert.equal(r.caption_source, 'local');
+    }
+  } finally { await clearMode(PAGE6); }
+});
+
+test('the free batch can be stopped, and says it was stopped rather than finished', async () => {
+  const PAGE7 = '300000000000007';
+  await db.query(`insert into accounts (user_id, name, fb_pages) values ('local-user','Stop',$1::jsonb)`,
+    [JSON.stringify([{ id: PAGE7, name: 'Stop Page', access_token: 't' }])]);
+  await setMode(PAGE7, 'local');
+  try {
+    for (let i = 0; i < 6; i++) await newRow(`s${i}`, PAGE7);
+    await waitIdle(app);
+    const started = await app.api('POST', '/api/queue/caption-free-all', { pageId: PAGE7 });
+    assert.equal(started.status, 202, started.text);
+    const stop = await app.api('POST', '/api/queue/caption-free-all/stop', { pageId: PAGE7 });
+    assert.equal(stop.json.ok, true, stop.text);
+    assert.equal(stop.json.stopping, true, stop.text);
+
+    let status = null;
+    for (let i = 0; i < 80; i++) {
+      status = await app.api('GET', `/api/queue/caption-free-all?pageId=${PAGE7}`);
+      if (status.json.running === false) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.equal(status.json.running, false, JSON.stringify(status.json));
+    assert.equal(status.json.stopped, true, 'it says it stopped, so the toast cannot claim it finished');
+    const left = (await db.query(
+      "select count(*)::int n from queue where page_id = $1 and btrim(coalesce(caption,'')) = ''", [PAGE7])).rows[0].n;
+    assert.ok(left >= 0);
+    assert.ok(status.json.written + left <= 6, `it wrote ${status.json.written} and left ${left} of 6`);
+  } finally { await clearMode(PAGE7); }
+});
+
+test('stopping a batch that is not running is an answer, not an error', async () => {
+  await waitIdle(app);
+  const r = await app.api('POST', '/api/queue/caption-free-all/stop', { pageId: '300000000000099' });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.stopping, false, 'nothing was running, and it says so');
+});
+
+// The queue UI reads /api/queue/search, not /api/queue. A flag added to only one of them is a flag
+// the client never sees - which is how the "Use what it saw" guard first shipped: correct in the
+// tests that looked at the route I had just edited, and inert in the browser.
+test('both routes that hand rows to the browser carry the same evidence flag', async () => {
+  const row = await newRow('flagcheck', PAGE);
+  await db.query("update queue set seen = '576x1024 · 87s · brightness 114/255 · 18 luma jumps' where id = $1", [row.id]);
+  const prose = await newRow('flagcheck2', PAGE);
+  await db.query("update queue set seen = 'a large golden number two on a black background' where id = $1", [prose.id]);
+
+  const list = (await app.api('GET', `/api/queue?pageId=${PAGE}`)).json.rows;
+  const search = (await app.api('GET', `/api/queue/search?pageId=${PAGE}`)).json.rows;
+  for (const [name, rows] of [['/api/queue', list], ['/api/queue/search', search]]) {
+    const measured = rows.find((r) => r.id === row.id);
+    const written = rows.find((r) => r.id === prose.id);
+    assert.ok(measured, `${name} did not return the row at all`);
+    assert.equal(measured.seen_is_measurement, true, `${name}: a measurements line must be flagged as one`);
+    assert.equal(written.seen_is_measurement, false, `${name}: a model description stays offerable`);
+  }
+});

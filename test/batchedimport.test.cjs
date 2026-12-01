@@ -28,11 +28,29 @@ test('the preview tells the truth about the window', () => {
   assert.match(appjs, /win\.importing\} will queue now/, 'the review step must show how many actually queue');
 });
 
-test('folder passes are serialised because each one renames files in place', () => {
+test('folder passes are serialised because each one counts the same rolling window', () => {
   assert.match(server, /let importChain = Promise\.resolve\(\);/);
   assert.match(server, /const next = importChain\.then\(run, run\)/,
-    'a manual load during a background sync must wait its turn instead of racing the rename');
+    'a manual load during a background sync must wait its turn instead of double-admitting');
   assert.match(server, /async function runImportFolder\(folder, pageId, page\)/);
+});
+
+test('the import leaves the owner\'s file names alone', () => {
+  // The owner writes the caption and its hashtags INTO the title, so a pass that rewrote
+  // names would destroy the text the queue is about to post.
+  assert.doesNotMatch(server, /renameSync/, 'the folder import must not touch a single file name');
+  assert.doesNotMatch(server, /__renaming_/, 'the two-pass temp-name swap is gone');
+  assert.doesNotMatch(server, /willBeRenamedTo/, 'neither route may promise a rename');
+  assert.doesNotMatch(appjs, /willBeRenamedTo/, 'the queue UI must not render a rename arrow');
+});
+
+test('a titled file name is read as the caption, through the tested module', () => {
+  assert.match(server, /const \{ captionFromFileName \} = require\('\.\/nameCaption\.cjs'\)/,
+    'the title-is-a-caption rule is a pure module with its own tests, not an inline regex');
+  assert.match(server, /fromMeta \|\| captionFromFileName\(c\.name\)/,
+    'metadata.json still wins; the file name only fills a caption metadata did not supply');
+  assert.match(server, /const willCaption = String\(\(m && m\.caption\) \|\| ''\)\.trim\(\) \|\| captionFromFileName\(name\)/,
+    'the preview must show the same caption the import will write, not a second opinion');
 });
 
 test('lost and unreadable videos are parked permanently, never retried', () => {
@@ -64,7 +82,11 @@ test('missed post times are caught up, not skipped, after the machine wakes', ()
 test('a user-initiated retry restores the automatic budget', () => {
   assert.match(server, /async function grantFreshAttempts\(ids\)/);
   assert.match(server, /set attempts = 0, error = null where id = ANY\(\$1::uuid\[\]\)/);
-  assert.match(server, /await grantFreshAttempts\(\[req\.params\.id\]\);/, 'Post Now / Retry must reset attempts');
+  // Both manual routes are one shared helper now, so the reset cannot be forgotten on one of
+  // them - which is the whole reason "Post All" used to fail a row and park it permanently.
+  assert.match(server, /await grantFreshAttempts\(\[row\.id\]\);/, 'Post Now / Retry must reset attempts');
+  assert.equal((server.match(/await postRowNow\(req, res, row\)/g) || []).length, 2,
+    'both routes reach the post through the one place that grants the attempts');
 });
 
 test('schema + settings carry the new fields', () => {

@@ -879,7 +879,6 @@ button.loading .btn-text { opacity: 0.7; }
 .verify-table td { padding: 10px; border-bottom: 1px solid var(--hairline-soft); vertical-align: top; }
 .verify-table tr:last-child td { border-bottom: none; }
 .verify-file { font-weight: 600; color: var(--text-1); word-break: break-all; }
-.verify-rename { font-size: 11px; color: var(--text-3); }
 .verify-ctx { font-size: 12px; color: var(--text-2); max-width: 220px; }
 .verify-summary { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
 
@@ -1462,3 +1461,20 @@ button.loading .btn-text { opacity: 0.7; }
 .caption-fix { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .caption-fix input { flex: 1; min-width: 200px; }
 .caption-fix button { padding: 5px 12px; font-size: 12.5px; }
+
+/* The free frames, shown between the caption box and its refusal note so the owner reads them
+   in the order they act: look, then write. Nine-up would be unreadable on a 1200px window and
+   a tall stack would push the rest of the queue off screen, hence a wrapping row of fixed
+   heights. `contain` is not needed for layout - the strip is display:none until asked for. */
+.frame-strip {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start;
+  margin: 8px 0 0; padding: 10px;
+  background: var(--surface-2, #f8fafc); border: 1px solid var(--hairline, #e2e8f0);
+  border-radius: 10px; font-size: 12.5px; color: var(--muted, #64748b);
+}
+.frame-strip[hidden] { display: none; }
+.frame-strip img {
+  height: 132px; width: auto; max-width: 100%; border-radius: 6px;
+  object-fit: cover; background: #0f172a;
+}
+.frame-strip .frame-note { flex-basis: 100%; margin: 2px 0 0; line-height: 1.5; word-break: break-word; }

@@ -85,7 +85,13 @@ test('the guide refreshes when the things it reports on change', () => {
 
 test('caption failures explain themselves instead of showing a blank or a guess', () => {
   assert.match(appjs, /not-grounded/);
-  assert.match(appjs, /did not match what it saw/i);
+  assert.match(appjs, /could be matched to what it saw/i);
+  // The two classes of provider ceiling are the newest reasons, and each needs its own sentence:
+  // "the AI service did not answer" at a person whose budget is spent until midnight sends them
+  // pressing the same button all day.
+  assert.match(appjs, /'ai-budget'/);
+  assert.match(appjs, /'rate-limited'/);
+  assert.match(appjs, /word budget/i, 'the daily one says what ran out in words the owner can act on');
   assert.match(appjs, /caption-owner/, 'the owner can type the line themselves');
   assert.match(appjs, /aiVisionModel/);
   assert.match(server, /app\.get\('\/api\/ai\/models'/, 'the model list comes from the account, not a hardcoded option list');
@@ -122,7 +128,7 @@ test('a refusal line never promises a door the row does not draw', () => {
   // where neither the input nor the 🤖 AI button exists - instructs the owner to type into a box
   // that is not on the screen, which is the one contradiction this UI must not produce.
   const entries = captionMapEntries();
-  assert.equal(entries.length, 8, 'the map holds one entry per ratified reason, with its door named');
+  assert.equal(entries.length, 13, 'the map holds one entry per ratified reason, with its door named');
   for (const { reason, why, action, needs } of entries) {
     // The gated half is `action`. An instruction smuggled into `why` would be printed whatever
     // the row renders, which is how the bug came back while every sentence still looked correct.
@@ -154,7 +160,7 @@ test('the client sentence map is derived from the server reason set, in both dir
   const keys = captionMapEntries().map(e => e.reason);
   assert.equal(keys.length, GROUND_REASONS.size, 'one client sentence per server reason, no more');
   assert.deepEqual([...keys].sort(), [...GROUND_REASONS].sort(),
-    'the client map and the ratified reason set are the same eight names');
+    'the client map and the ratified reason set are the same names');
   // the fallback exists, and it is a sentence rather than the machine word
   assert.match(appjs, /CAPTION_NO_SENTENCE\s*=\s*\{[^}]*why:\s*'[^']{15,}/, 'an unknown reason still gets words');
 });
@@ -211,7 +217,15 @@ test('the settings markup no longer hardcodes a model this account may not have'
   const ai = html.slice(html.indexOf('id="aiCard"'), html.indexOf('id="folderCard"'));
   assert.ok(ai.length > 400, 'the AI card was found');
   assert.doesNotMatch(ai, /llama-3\.3-70b-versatile/, 'the retired default is not offered in markup');
-  assert.doesNotMatch(ai, /<option value=/, 'no option list in the markup: the account fills both selects at runtime');
+  // The ban is on a hardcoded MODEL list, not on every `<option>` in the card: the caption mode
+  // and the frame count are this app's own choices and belong in the markup, while a model name
+  // is the account's answer and a stale one in HTML is exactly how the retired default came back.
+  for (const sel of ['aiModel', 'aiVisionModel']) {
+    const tag = new RegExp(`<select id="${sel}">([\\s\\S]*?)</select>`);
+    const m = ai.match(tag);
+    assert.ok(m, `${sel} is in the card`);
+    assert.doesNotMatch(m[1], /<option/, `${sel} is filled from the account at runtime, not from this file`);
+  }
   assert.match(ai, /<select id="aiModel"><\/select>/, 'the text-model select starts empty on purpose');
   assert.match(ai, /id="aiVisionModel"/);
   assert.match(ai, /id="aiModelNote"/);
@@ -222,13 +236,20 @@ test('the settings markup no longer hardcodes a model this account may not have'
 test('an accepted caption that was not written to the row is not toasted as saved', () => {
   // The route answers `saved` for exactly this question: ok:true with rowCount 0 or a write
   // error means the gate liked the text and the row does not carry it.
-  const at = appjs.indexOf("const aiBtn = row.querySelector('[data-act=ai]')");
-  assert.ok(at > -1, 'the per-row AI handler exists');
-  const h = appjs.slice(at, at + 1800);
-  assert.match(h, /!r\.saved/, 'the client reads the saved field the route already returns');
-  assert.ok(h.indexOf('!r.saved') < h.indexOf('AI caption generated'), 'the success toast comes after the saved check');
-  assert.ok(h.indexOf('!r.saved') < h.indexOf('ta.value'), 'and the caption box is not filled with a caption that landed nowhere');
-  assert.match(h, /showToast\(captionRefusalMessage\(r\), 'warning'\)/, 'a refusal still travels the one toast path');
+  // Both row buttons run through ONE handler, so the assertions below are made on that handler -
+  // the paid press and the free press cannot have different save discipline.
+  const at = appjs.indexOf('const askCaption');
+  assert.ok(at > -1, 'the per-row caption handler exists, shared by both buttons');
+  const end = appjs.indexOf('const aiBtn =', at);
+  assert.ok(end > at, 'the bindings that follow give the handler a real end, so the window is measured, not guessed');
+  const h = appjs.slice(at, end);
+  assert.match(h, /!wrote\.saved/, 'the client reads the saved field the route already returns');
+  assert.ok(h.indexOf('!wrote.saved') < h.indexOf("'AI caption generated'"), 'the success toast comes after the saved check');
+  assert.ok(h.indexOf('!wrote.saved') < h.indexOf('ta.value'), 'and the caption box is not filled with a caption that landed nowhere');
+  assert.match(h, /showToast\(captionRefusalMessage\(wrote\), 'warning'\)/, 'a refusal still travels the one toast path');
+  assert.doesNotMatch(h, /\br\.[a-zA-Z_]/, 'and nothing in it reads a bare `r` - the row is `row` here, and `r` is not in scope');
+  assert.match(appjs, /askCaption\('ai'\)[\s\S]{0,220}askCaption\('free'\)|askCaption\('free'\)[\s\S]{0,220}askCaption\('ai'\)/,
+    'and both engines are bound to it');
 });
 
 test('the one-line caption box keeps what the owner typed when the save fails', () => {
@@ -322,5 +343,148 @@ test('the model the app writes when a save carries no model id is one the accoun
     'one place a text model id lives: a second copy is how a default goes stale unnoticed');
   assert.strictEqual(DEFAULT_SETTINGS.ai_vision_model, '',
     'the vision default stays "whatever aicaption says", not a name repeated here');
+});
+
+// ---------------------------------------------------------------- v1.2.0: the screens Task 5 asked for
+
+test('looking at a clip is free, and the UI says so next to the button that is not', () => {
+  // The pair matters: 🤖 AI costs the owner's daily token budget and 👀 Frames costs nothing,
+  // because the app already decodes those same frames locally in order to describe them. Showing
+  // only the paid option is how an owner ends up spending a budget to see a picture they could
+  // have looked at for free.
+  assert.match(appjs, /data-act="frames"/, 'a row offers the free look');
+  assert.match(appjs, /data-act="ai"/, 'and still offers the paid one');
+  const at = appjs.indexOf("const framesBtnEl = row.querySelector('[data-act=frames]')");
+  assert.ok(at > -1, 'the frames button is bound');
+  const fn = appjs.slice(at, at + 2200);
+  assert.match(fn, /\/api\/queue\/\$\{id\}\/frames/, 'it calls the local route');
+  assert.match(fn, /pageId=/, 'page-scoped like every other row action');
+  // data URLs are URLs. Interpolating one into markup is how a javascript: value gets executed,
+  // so the images have to be built through the DOM.
+  assert.match(fn, /document\.createElement\('img'\)/, 'frames are built as elements, not as HTML strings');
+  assert.doesNotMatch(fn, /innerHTML\s*=\s*.*dataUrl/, 'and the data URL never goes through innerHTML');
+  assert.match(fn, /no key, no token|Nothing here costs anything|costs nothing/i, 'the owner is told this is the free path');
+  // The 247-rows-without-files case has to be legible, not a decoder error.
+  assert.match(fn, /f\.note/, 'a refusal reason is shown, not swallowed');
+  const html = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(ROOT, 'public', 'style.css'), 'utf8');
+  assert.match(css, /\.frame-strip\[hidden\]\s*\{\s*display:\s*none/, 'hidden really hides it, flex or no flex');
+  assert.match(css, /\.frame-strip img/);
+  assert.ok(appjs.includes("data-frames"), 'the strip the frames are rendered into exists in the row');
+});
+
+test('the frames route answers without ever consulting the API key', () => {
+  // The structural claim behind "free". If this route grew a settings lookup for the key, the
+  // day's budget would start gating something that cannot spend it.
+  const server = fs.readFileSync(path.join(ROOT, 'server.cjs'), 'utf8');
+  const at = server.indexOf("app.get('/api/queue/:id/frames'");
+  assert.ok(at > -1, 'the route is registered');
+  const body = server.slice(at, server.indexOf('\napp.', at + 10));
+  assert.doesNotMatch(body, /ai_api_key|getSettings\(/, 'no key check, so a page with none still gets frames');
+  assert.doesNotMatch(body, /captionFromFrames|captionFromPrompt|require\('\.\/aicaption/, 'and no provider module on this path at all');
+  assert.match(body, /locateBinaries/, 'it uses the bundled local ffmpeg instead');
+  assert.match(body, /captionFramesDir\(\)/, 'writing into the folder retention already prunes, not a new pile');
+  assert.match(body, /costTokens: 0/);
+});
+
+test('an update can be looked for whether or not a banner ever appeared', () => {
+  // The owner's complaint was "there is no update option on v1.1.0", and the cause was not a
+  // regression: the banner only renders when a newer build is already KNOWN, and on a machine
+  // whose release feed is unreachable it never is. So the door has to exist independent of it.
+  assert.match(html, /id="updateOpenBtn"/, 'a check-for-updates control is in the markup');
+  assert.match(html, /id="appVersion"[^>]*><\/span>\s*<!--/, 'and it sits beside the version badge, not inside a banner');
+  const at = appjs.indexOf("const openBtn = $('updateOpenBtn')");
+  assert.ok(at > -1, 'it is bound');
+  const handler = appjs.slice(at, at + 700);
+  assert.match(handler, /api\('\/api\/version'\)/, 'it asks the server rather than guessing');
+  assert.match(handler, /renderUpdateStatus\(v\)/, 'and it shows the answer');
+  assert.match(handler, /modal\.classList\.add\('open'\)/, 'in the one dialog that already explains what an update touches');
+  // The up-to-date state has to be sayable. A banner that only ever means "newer exists" leaves
+  // "am I current?" unanswered, which is the question that was asked.
+  assert.match(appjs, /You are on the newest version/, 'Check now answers "no, you are current" out loud');
+});
+
+test('an unreachable feed is described as unreachable, not as an error the app made', () => {
+  const at = appjs.indexOf('function updateFeedSentence');
+  assert.ok(at > -1, 'the feed error has one translator');
+  const fn = appjs.slice(at, appjs.indexOf('\n}', at));
+  assert.match(fn, /HTTP\\s\*404[\s\S]{0,80}no public release list/, 'HTTP 404 is the normal state of a repo with no releases, and must not read as a fault');
+  assert.doesNotMatch(fn, /GitHub said/, 'the raw engineer sentence is not shown');
+  const render = appjs.slice(appjs.indexOf('function renderUpdateStatus'));
+  assert.match(render, /updateFeedSentence\(v\.error\)/, 'the renderer uses it rather than echoing the error');
+  assert.match(render, /update package on this PC is still ready/i, 'and says what still works when the feed does not');
+});
+
+test('the jitter and daily-cap boxes exist, so saving settings cannot erase them', () => {
+  // A real defect found on the way: collectSettings already read `jitterMin`/`jitterMax` behind
+  // an `if ($(...))` guard, and no such input existed in index.html. Every Save Settings press
+  // therefore wrote 0 over whatever the page had, and the owner could not see it happening.
+  for (const id of ['jitterMin', 'jitterMax', 'jitterBigMin', 'jitterBigMax', 'jitterBigPct', 'dailyPageCap']) {
+    assert.match(html, new RegExp(`id="${id}"`), `#${id} is in the markup - an absent box is a zero written on every save`);
+    assert.match(appjs, new RegExp(`\\$\\('${id}'\\)`), `#${id} is read on load and on save`);
+  }
+  assert.match(appjs, /daily_page_cap: \$\('dailyPageCap'\) && \$\('dailyPageCap'\)\.value !== '' \? Number/,
+    'an empty cap box sends null (no override), not 0 (post nothing)');
+  assert.match(html, /id="jitterHint"/, 'and the screen says what the numbers will actually do');
+});
+
+test('the four caption modes are a choice the owner can see and make', () => {
+  assert.match(html, /id="aiCaptionMode"[\s\S]*?value="local"[\s\S]*?value="vision"[\s\S]*?value="custom"[\s\S]*?value="off"/);
+  assert.match(html, /id="aiFrames"/, 'the frame count is the cost dial, and it is on the screen');
+  const at = appjs.indexOf('function renderAiModeRows');
+  const fn = appjs.slice(at, at + 2200);
+  assert.match(fn, /aiFramesRow[\s\S]{0,80}none/, 'frames are not offered to a page that is not reading any');
+  assert.match(fn, /mode === 'custom'[\s\S]{0,300}never look[\s\S]{0,30}the video/, 'and the prompt-only mode says it does not verify against the clip');
+  assert.match(fn, /mode === 'local'[\s\S]{0,420}costs nothing/, 'and the free mode says that out loud, in the same breath');
+  assert.match(appjs, /ai_caption_mode: \$\('aiCaptionMode'\)/, 'the pick is saved');
+});
+
+test('the AI budget is read from the provider and shown before a folder hits the wall', () => {
+  assert.match(html, /id="aiBudget"/);
+  assert.match(server, /app\.get\('\/api\/ai\/budget'/);
+  const { readBudgets } = require(path.join(ROOT, 'aiBudget.cjs'));
+  assert.equal(typeof readBudgets, 'function');
+  const at = appjs.indexOf('async function loadAiBudget');
+  assert.ok(at > -1, 'the client has one loader for it');
+  assert.match(appjs.slice(at, at + 1200), /\/api\/ai\/budget/);
+  assert.match(appjs.slice(at, at + 1200), /toLocaleString/, 'the numbers are printed as 199,287, not as a bare integer an owner has to count digits on');
+  // Recording is what makes the read possible, and it has to happen on a SUCCESS: the per-minute
+  // figures ride on every answer, so a budget that is nearly spent is visible before anything
+  // is refused.
+  assert.match(server, /if \(r\.budget\) await recordBudget/, 'the provider answer is stored on the way past');
+});
+
+test('a refused caption can be replaced in one press, with the observation as the source', () => {
+  assert.match(appjs, /data-act="capsaw"/, 'the note offers what it saw, not only a blank box');
+  const at = appjs.indexOf('const capSaw = row.querySelector');
+  const handler = appjs.slice(at, at + 900);
+  assert.match(handler, /\/caption-owner/, 'it is stored as the owner choosing the line, which is what it is');
+  assert.doesNotMatch(handler, /caption-generate|ai-caption/, 'and it never spends another token to do it');
+  // The gate's own sentence must still offer the box, or a row that only has the one-click door
+  // reads as "type one line below" with nothing under it.
+  assert.match(appjs, /'not-grounded': \{ why: 'Nothing it wrote[\s\S]{0,160}action: 'type one line below instead', needs: 'box'/);
+});
+
+test('posting past the page cap is a confirmation, not a silent override', () => {
+  const at = appjs.indexOf('const postByHand = async');
+  assert.ok(at > -1, 'both manual routes share one handler');
+  const fn = appjs.slice(at, at + 1400);
+  assert.match(fn, /e\.status === 409 && e\.body && e\.body\.pageDailyCap/, 'only the page cap is offered as a choice');
+  assert.match(fn, /confirm\(/, 'and it is a real confirmation, in the page\'s own numbers');
+  assert.match(fn, /send\(true\)/, 'the second press is what sends force');
+  assert.doesNotMatch(fn, /ipSpacing[\s\S]{0,80}confirm/, 'the cross-page wait is never confirmable - it is the rule that stops a block');
+  assert.equal((html.match(/data-act="now"/g) || []).length, 0, 'the row buttons are built in app.js, so this only asserts the handler exists');
+});
+
+test('the schedule view answers how many and when, from the same numbers the post path uses', () => {
+  assert.match(html, /id="scheduleSummary"/);
+  assert.match(server, /today: \{ posted: usedToday, cap, remaining/);
+  assert.match(server, /jitter: \{[\s\S]{0,160}bigPct: s\.jitter_big_pct/, 'the window every time below was drawn from');
+  assert.match(server, /page_gap_minutes: Math\.round\(GLOBAL_SPACING_MS \/ 60000\)/);
+  const at = appjs.indexOf('function renderScheduleSummary');
+  const fn = appjs.slice(at, at + 900);
+  assert.match(fn, /posted today/, 'a count out of the cap, not a bare number in a corner');
+  assert.match(fn, /done for today/, 'and the state where nothing more will post is said plainly');
+  assert.match(appjs.slice(appjs.indexOf('function jitterWindowLabel'), appjs.indexOf('async function refreshPreview')), /±/, 'times are labelled as a window, so 12:02 is not read as a mistake');
 });
 

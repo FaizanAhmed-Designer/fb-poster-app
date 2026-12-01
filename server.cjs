@@ -6,7 +6,20 @@ const multer = require('multer');
 // quiet: dotenv 17 prints a promotional one-liner to stdout on every load. This process
 // is supervised, its stdout goes into app.log, and a helper script that reads a child's
 // stdout as data would read that line as data.
+// PORT in the shell (before dotenv) is what the caller explicitly asked for. The .env
+// file belongs to the production copy on this machine — its PORT=8081 must not drag a
+// development run onto the port prod is already holding, so development only honours
+// the shell PORT, never the file's.
+const SHELL_PORT = process.env.PORT;
 require('dotenv').config({ path: process.env.DOTENV_CONFIG_PATH, override: true, quiet: true });
+
+// Which copy of the app this is: 'production' posts for real on 8081/fb_poster,
+// 'development' builds the next feature on 8099/fb_poster_dev. This MUST be decided
+// before any module below is required: logger.cjs already pulls in localdb.cjs, which
+// snapshots the PG_* env at require time — deciding the database any later means dev
+// silently opens prod's queue.
+const APP_ENV = require('./config/mode.cjs').appEnv();
+if (APP_ENV === 'development' && !process.env.PG_DATABASE) process.env.PG_DATABASE = 'fb_poster_dev';
 
 // An installed bundle keeps uploads/backups/logs in %LOCALAPPDATA%\FBPoster via
 // the provisioned .env, which the Start Menu shortcut passes as DOTENV_CONFIG_PATH.
@@ -18,11 +31,14 @@ if (!process.env.DOTENV_CONFIG_PATH && fs.existsSync(path.join(__dirname, 'runti
 }
 
 const { logInfo, logWarn, logError } = require('./logger.cjs');
-const { bindAddress, isHosted } = require('./config/mode.cjs');
+const { bindAddress, isHosted, runtimePort } = require('./config/mode.cjs');
 const { storageFor } = require('./storage/index.cjs');
 // Read once, after dotenv has loaded: this decides the bind default, the storage, and
 // which of the Windows-only helpers are worth starting.
 const HOSTED = isHosted();
+const RUNTIME_PORT = APP_ENV === 'development'
+  ? (Number(String(SHELL_PORT || '').trim()) || 8099)
+  : runtimePort();
 const { pool, init, acquireInstanceLock, releaseInstanceLock } = require('./localdb.cjs');
 const { stopMonitor } = require('./monitor.cjs');
 const { stopScheduler } = require('./scheduler.cjs');
@@ -41,7 +57,6 @@ async function gracefulShutdown(signal) {
     // back; unref'd, this only fires when shutdown would otherwise wedge.
     const force = setTimeout(() => process.exit(0), 5000); force.unref();
     stopScheduler();
-    stopPowerWatcher();
     hashCache.flush();
     await releaseInstanceLock(instanceLock);
     instanceLock = null;
@@ -221,7 +236,14 @@ app.get('/ready', async (req, res) => {
     res.status(503).json({ ok: false, db: false, error: e.message });
   }
 });
-app.get('/api/health', (req, res) => res.json({ ok: true, service: 'fb-poster', now: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({
+  ok: true,
+  service: 'fb-poster',
+  version: APP_VERSION,
+  channel: APP_CHANNEL,
+  env: APP_ENV,
+  now: new Date().toISOString(),
+}));
 
 app.get('/api/monitor/status', (req, res) => {
   const snap = getMonitorSnapshot();
@@ -316,17 +338,52 @@ app.get('/api/power', async (req, res) => {
         where status = 'queued' and scheduled_for <= now()`
     );
     const n = next[0] || null;
+    // No `keepAwake` and no `shutdownWarning` any more, and deliberately so: an API field that
+    // reports "this app is holding your machine awake" would be a claim the app can no longer
+    // make, and a client that reads a stale field is how a UI keeps printing advice the app
+    // has stopped being able to honour.
     res.json({
       ok: true,
       posting: isPosting(),
-      keepAwake: isKeepingAwake(),
-      shutdownWarning: !!powerWatcher,
       nextDue: n ? {
         id: n.id, fileName: n.file_name, pageId: n.page_id, scheduledFor: n.scheduled_for,
         minutesAway: Math.max(0, Math.round((new Date(n.scheduled_for).getTime() - Date.now()) / 60000)),
       } : null,
       overdue: overdue[0].n,
     });
+  } catch (e) { failRoute(req, res, e, 500); }
+});
+
+// "Quit FB Poster" - the same shape as an update request, for the same reason: node cannot
+// reliably stop the wscript that supervises it, and if it did, the next double-click would
+// find no supervisor at all. So the app asks, the launcher performs, and the five-second
+// relaunch is switched off by the request rather than by luck.
+app.get('/api/app/quit-ask', async (req, res) => {
+  const { quitConsequence, quitSentence } = require('./appLifecycle.cjs');
+  try {
+    const c = await quitConsequence(pool, LOCAL_USER);
+    res.json({ ok: true, ...c, sentence: quitSentence(c), supervisor: !PUBLIC_BIND });
+  } catch (e) { failRoute(req, res, e, 500); }
+});
+
+app.post('/api/app/quit', async (req, res) => {
+  if (PUBLIC_BIND) {
+    return res.status(403).json({ error: 'Quitting is a desktop action. A hosted FB Poster is stopped from its own platform, not from a browser tab.' });
+  }
+  const { quitConsequence, quitSentence, writeQuitRequest } = require('./appLifecycle.cjs');
+  try {
+    const c = await quitConsequence(pool, LOCAL_USER);
+    // Recomputed here rather than trusted from the page: the confirm the owner read may be
+    // seconds old, and an upload that started since then changes what quitting costs.
+    const body = writeQuitRequest(UPDATE_STATE_DIR, {
+      reason: String(req.body?.reason || 'user').slice(0, 60),
+      stopDatabase: req.body?.stopDatabase === true,
+    });
+    logInfo('[QUIT] requested by the app; the launcher will stop and not relaunch', { reason: body.reason, ...c });
+    res.json({ ok: true, stopping: true, sentence: quitSentence(c), at: body.at });
+    // The response goes first. This process is the thing being stopped, so answering and then
+    // leaving is the only ordering that does not leave the owner staring at a failed request.
+    setTimeout(() => gracefulShutdown('QUIT'), 250).unref();
   } catch (e) { failRoute(req, res, e, 500); }
 });
 
@@ -357,16 +414,26 @@ app.get('/api/monitor/events.csv', async (req, res) => {
   }
 });
 
-function parseSemver(v) {
-  const m = String(v || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+// Version comparison and the local update feed live in updateFeed.cjs, shared with
+// tools/update.cjs, so the check that offers a version and the updater that enforces
+// it cannot drift into disagreeing about what "newer" means.
+const { isNewerVersion, readLocalRelease, chooseRelease, readRequest, writeRequest, readStatus, stateDir } = require('./updateFeed.cjs');
+// The launcher watches this folder for an update request. Overridable so an installed
+// copy can keep its state outside a read-only program folder, and so a test can never
+// hand a live launcher a real request.
+const UPDATE_STATE_DIR = stateDir(__dirname);
+// The release version the footer and the update check show. version.json is the one
+// place to bump it — package.json stays the npm package's own identity. If the file
+// is missing (a partial update that shipped without it) package.json's version is the
+// honest fallback, not a fabricated number.
+function readVersionFile() {
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(__dirname, 'version.json'), 'utf8'));
+    return { version: String(j.version || readAppVersion()), channel: String(j.channel || 'stable') };
+  } catch { return { version: readAppVersion(), channel: 'stable' }; }
 }
-function isNewerVersion(a, b) {
-  const va = parseSemver(a), vb = parseSemver(b);
-  if (!va || !vb) return false;
-  for (let i = 0; i < 3; i++) { if (vb[i] !== va[i]) return vb[i] > va[i]; }
-  return false;
-}
+const { version: APP_VERSION, channel: APP_CHANNEL } = readVersionFile();
+
 function readAppVersion() {
   try { return String(require('./package.json').version || '0.0.0'); } catch { return '0.0.0'; }
 }
@@ -401,13 +468,18 @@ async function refreshReleaseCache() {
 }
 
 app.get('/api/version', (req, res) => {
-  const current = readAppVersion();
+  // The installed version comes from version.json, the one place UPDATE.md says to
+  // bump. Reading package.json here made an app updated to 1.1.0 keep reporting
+  // current 1.0.0, so it offered the same update forever.
+  const current = APP_VERSION;
   const stale = Date.now() - releaseCache.at > RELEASE_TTL_MS;
   if (req.query.refresh === '1' || stale) refreshReleaseCache();
   const live = releaseCache.data;
   const bundled = live ? null : readLatestRelease();
-  const best = live || bundled;
-  const updateAvailable = !!(best && best.version && isNewerVersion(current, best.version));
+  const local = readLocalRelease();
+  const pick = chooseRelease({ current, live, bundled, local });
+  const best = pick.best;
+  const updateAvailable = pick.updateAvailable;
   res.json({
     ok: true,
     current,
@@ -415,12 +487,16 @@ app.get('/api/version', (req, res) => {
     updateAvailable,
     notes: updateAvailable ? (best.notes || '') : '',
     url: updateAvailable ? (best.url || '') : '',
+    // [Update Now] only for a package already sitting on this disk: it is the one
+    // update this machine can install without downloading anything.
+    applyAvailable: pick.applyAvailable,
+    zipName: pick.applyAvailable ? local.zip.name : null,
     // Only meaningful next to a download the user is about to make, so they can tell
     // a truncated browser download from the real installer.
     installerSize: updateAvailable ? (best.size || null) : null,
     installerSha256: updateAvailable ? (best.sha256 || null) : null,
     installerName: updateAvailable ? (best.fileName || '') : '',
-    source: live ? (releaseCache.via === 'feed' ? 'feed' : 'github') : (bundled ? 'bundled' : 'none'),
+    source: best === local ? 'local' : (live ? (releaseCache.via === 'feed' ? 'feed' : 'github') : (bundled ? 'bundled' : 'none')),
     // Before the first background check finishes there is no live answer at all.
     // Saying "checked never" is worse than saying "checking now", because the user
     // would read a stale bundled number as a real answer.
@@ -429,6 +505,51 @@ app.get('/api/version', (req, res) => {
     checking: releaseCache.checking,
     error: releaseCache.error,
     repo: process.env.UPDATE_REPO_SLUG || DEFAULT_REPO_SLUG,
+  });
+});
+
+// Asking for an update writes one small file and nothing else. The launcher — not
+// this process — stops node, runs tools/update.cjs and brings it back, so the app
+// never stops the one process serving the button that asked it to stop.
+app.post('/api/update/apply', (req, res) => {
+  if (PUBLIC_BIND) {
+    return res.status(403).json({ error: 'Self-update is a desktop feature. On a hosted FB Poster the code is not yours to swap.' });
+  }
+  const already = readRequest(UPDATE_STATE_DIR);
+  if (already) {
+    return res.status(409).json({ error: 'An update is already queued for the next restart.', state: already.state });
+  }
+  // Recomputed here rather than trusted from the browser: the banner could be stale,
+  // and the zip could have been taken off the disk since it was read.
+  const local = readLocalRelease();
+  const pick = chooseRelease({
+    current: APP_VERSION,
+    live: releaseCache.data,
+    bundled: readLatestRelease(),
+    local,
+  });
+  if (!pick.applyAvailable) {
+    return res.status(400).json({ error: 'No update package is staged on this machine to apply.' });
+  }
+  const body = writeRequest(UPDATE_STATE_DIR, {
+    requestedAt: new Date().toISOString(),
+    zip: local.zip.path,
+    from: APP_VERSION,
+    to: pick.best.version,
+    notes: pick.best.notes || '',
+  });
+  logInfo('[UPDATE] requested by the app; the launcher will apply it', { to: body.to, zip: body.zip });
+  res.status(202).json({ ok: true, started: true, to: body.to, note: 'FB Poster will restart itself to finish.' });
+});
+
+app.get('/api/update/status', (req, res) => {
+  const request = readRequest(UPDATE_STATE_DIR);
+  res.json({
+    ok: true,
+    current: APP_VERSION,
+    pending: !!request,
+    request,
+    status: readStatus(UPDATE_STATE_DIR),
   });
 });
 
@@ -452,46 +573,39 @@ app.get('/api/ai/models', async (req, res) => {
   }
 });
 
-const { startScheduler, postNow, isPosting, isKeepingAwake } = require('./scheduler.cjs');
+// The provider's own limits, as last heard from its own answers. Nothing here is measured or
+// guessed by this app: every number came back in an `x-ratelimit-*` header or in a 429 body,
+// which is the only reason an owner can be told "199,287 of 200,000, resetting at 09:52" instead
+// of "the AI service did not answer" and left retrying all day.
+app.get('/api/ai/budget', async (req, res) => {
+  const { readBudgets } = require('./aiBudget.cjs');
+  try {
+    res.json({ ok: true, models: await readBudgets((sql, params) => pool.query(sql, params)) });
+  } catch (e) { failRoute(req, res, e, 500); }
+});
+
+const { startScheduler, postNow, isPosting, setCaptionHook } = require('./scheduler.cjs');
 const { startMonitor, getMonitorSnapshot, recordEvent } = require('./monitor.cjs');
 
 const { DEFAULT_SETTINGS, DAY_KEYS, mergeSettings, validatePattern, validateWeeklyPattern, planSchedule, capacityInRange, slotsForDay, formatInZone, zonedDayParts, nextFreeStart } = require('./scheduling.cjs');
 const { getUsage24h, getUsage1h } = require('./limits.cjs');
 // The reason set itself is no longer named here: `captionOutcome` validates every reason against
 // GROUND_REASONS inside captionCompose.cjs, next to the statement that stores it.
-const { composeCaptionForRow, runCaptionBatch, writeCaptionOutcome, ownerCaptionResult, captionFramesDir, scrubSecret, DEFAULT_DEPS: DEFAULT_CAPTION_DEPS } = require('./captionCompose.cjs');
+const { composeCaptionForRow, runCaptionBatch, writeCaptionOutcome, ownerCaptionResult, captionFramesDir, scrubSecret, captionMode, captionRequestMode, captionsAtImport, needsLocalCaption, freeCaptionTargets, DEFAULT_DEPS: DEFAULT_CAPTION_DEPS } = require('./captionCompose.cjs');
 const accounts = require('./accounts.cjs');
 const license = require('./licenseClient.cjs');
 const { notifyChannels } = require('./notify.cjs');
 const { resolveFileExistence, classifyQueueHealth } = require('./queueHealth.cjs');
 const { planAdmission } = require('./importWindow.cjs');
+const { captionFromFileName } = require('./nameCaption.cjs');
 const { deleteQueuedVideo, clearPostedVideos } = require('./queueCleanup.cjs');
 
-// Hidden helper that warns the user if Windows tries to close the session while a
-// video is uploading. It cannot override Windows; it informs and offers to wait.
-let powerWatcher = null;
-function startPowerWatcher() {
-  if (process.platform !== 'win32') return;
-  if (String(process.env.FBPOSTER_POWER_WATCHER || '').toLowerCase() === '0') return;
-  const script = path.join(__dirname, 'installer', 'launcher', 'Watch-PowerState.ps1');
-  if (!fs.existsSync(script)) return;
-  try {
-    powerWatcher = require('child_process').spawn('powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', script],
-      { stdio: 'ignore', windowsHide: true, env: { ...process.env, PORT: String(PORT) } });
-    powerWatcher.on('exit', () => { powerWatcher = null; });
-    powerWatcher.on('error', () => { powerWatcher = null; });
-    logInfo('[POWER] shutdown watcher started');
-  } catch (e) {
-    logWarn('[POWER] shutdown watcher could not start', { error: e.message });
-  }
-}
-
-function stopPowerWatcher() {
-  if (!powerWatcher) return;
-  try { powerWatcher.kill(); } catch { /* already gone */ }
-  powerWatcher = null;
-}
+// There is deliberately no power watcher here any more. It used to spawn a hidden
+// PowerShell that vetoed a shutdown and popped a box when Windows tried to sleep, and its
+// own header admitted the honest limit: "Windows decides when the session ends." A process
+// the app keeps alive for the sake of saying "not yet" is exactly what the owner asked to
+// be free of, and a lost upload was never actually at risk - the resumable session restarts
+// from `upload_offset`. So nothing here watches power state, and nothing here can object.
 
 // Per-page settings resolver (each page keeps its own schedule/pattern).
 async function getSettings(pageId) {
@@ -526,11 +640,20 @@ async function getSettings(pageId) {
 // reason instead of 5xx when the model refuses to describe the clip.
 const captionWarn = (msg, detail) => logWarn(msg, detail);
 
-async function runCaption(row, pageId, deps = DEFAULT_CAPTION_DEPS, opts = {}) {
-  const s = await getSettings(pageId);
+async function runCaption(row, pageId, deps = DEFAULT_CAPTION_DEPS, opts = {}, engine = '') {
+  const saved = await getSettings(pageId);
+  // The page's mode is what happens by itself; `engine` is what this press asks for. One rule,
+  // in captionCompose, decides which mode this row is composed under.
+  const s = { ...saved, ai_caption_mode: captionRequestMode(saved.ai_caption_mode, engine) };
   const page = await validPageId(pageId);
   const r = await composeCaptionForRow(row, { ...s, pageName: (page && page.name) || '' }, deps, opts);
   const o = await writeCaptionOutcome(pool, row, r, { userId: LOCAL_USER, warn: captionWarn });
+  // The provider's own numbers, kept as long as the caption that carried them. Recording them on
+  // a SUCCESS as well as a refusal is the point: the per-minute figures ride on every 200 too, so
+  // Settings can show a budget that is nearly spent before the first clip is refused, rather than
+  // only after the folder has hit the wall.
+  const { recordBudget } = require('./aiBudget.cjs');
+  if (r.budget) await recordBudget((sql, params) => pool.query(sql, params), r.budget, r.modelUsed);
   if (!r.ok) logWarn('caption not grounded', { row: row.id, reason: r.reason, detail: String(r.detail || '').slice(0, 240) });
   // `rowCount` and `writeError` ride along, so a caller can tell "written" from "the reel left the
   // queue while this was composing" from "the statement could not run" without a second query. They
@@ -544,11 +667,39 @@ async function runCaption(row, pageId, deps = DEFAULT_CAPTION_DEPS, opts = {}) {
 // `caption-timeout` on the record rather than silence. A row whose compose THROWS is answered by
 // runCaptionBatch's own per-row guard: before it, a database that blinked on clip 2 cost clips 3 to
 // 25 their captions and turned this route's per-row outcome list into a 400.
-async function captionRows(rows, pageId) {
+async function captionRows(rows, pageId, batchOpts = {}) {
   return runCaptionBatch(rows, {
     composeOne: (row, opts) => runCaption(row, pageId, DEFAULT_CAPTION_DEPS, opts),
     refuseOne: async (row, r) => { await writeCaptionOutcome(pool, row, r, { userId: LOCAL_USER, warn: captionWarn }); },
+    ...batchOpts,
   });
+}
+
+// The free mode's last chance before a reel leaves: a row that reached the posting loop with an
+// empty caption box gets its caption written here, on this machine, from what ffmpeg measured and
+// the page's own words. It runs at post time rather than at import for the same reason the paid
+// modes had to stop burning the budget in one click - 18 clips a day is the real workload, and a
+// folder of 249 should not pay for captions on clips that may never be posted.
+//
+// Returns the words it wrote, because the object the scheduler posts is this one and not a fresh
+// read; and returns nothing for any row that already has a caption, because nothing on this path
+// overwrites text the owner typed.
+async function prepareRowCaption(row) {
+  if (!row || !row.page_id) return null;
+  const s = await getSettings(row.page_id);
+  if (!needsLocalCaption(s, row)) return null;
+  const r = await runCaption(row, row.page_id);
+  return r && r.ok && r.caption ? { caption: r.caption, seen: r.seen || '' } : null;
+}
+
+// The browser's two queue routes must answer the same question the same way. `seen_is_measurement`
+// tells the row whether its observation is prose a person might want to post ("Use what it saw") or
+// a line of numbers from the free writer, which would read as a malfunction if it landed in a
+// caption. The rule lives with the code that writes those numbers; both routes map through this,
+// because a flag added to only one of them is a flag the UI never sees.
+function withEvidenceFlags(rows) {
+  const { isMeasurementSeen } = require('./captionLocal.cjs');
+  return (rows || []).map((r) => ({ ...r, seen_is_measurement: isMeasurementSeen(r.seen) }));
 }
 
 // ---------- Accounts (each account holds one token + its pages) ----------
@@ -825,7 +976,9 @@ function resolveMeta(lut, fileName) {
 // something a folder load should make them watch.
 async function autoGenerateCaptions(ids, pageId) {
   const s = await getSettings(pageId);
-  if (!s.ai_enabled || !s.ai_api_key) return { done: 0, grounded: 0, refused: 0, failed: [], ms: 0 };
+  // One rule, in captionCompose, for when a mode is allowed to run at import. The free mode is not:
+  // its cost is a decode per clip, and a folder of 249 clips that may never post should not pay it.
+  if (!captionsAtImport(s)) return { done: 0, grounded: 0, refused: 0, failed: [], ms: 0 };
   const { rows } = await pool.query(
     `select * from queue where id = ANY($1::uuid[]) and user_id = $2 and status = 'queued' and caption = '' order by created_at`,
     [ids, LOCAL_USER]
@@ -867,8 +1020,7 @@ app.post('/api/folder/verify', async (req, res) => {
     const lut = buildMetaLookup(metaMap);
     const usedKeys = new Set();
     const videos = [];
-    for (let i = 0; i < files.length; i++) {
-      const name = files[i];
+    for (const name of files) {
       const fp = path.join(folder, name);
       const hit = resolveMeta(lut, name);
       const m = hit ? hit.val : null;
@@ -876,7 +1028,6 @@ app.post('/api/folder/verify', async (req, res) => {
       let dupOf = null;
       let alreadyPosted = false;
       let previouslyDeleted = false;
-      const renamedTo = `video-${i + 1}.mp4`;
       try {
         const hash = await contentHash(fp, fs.statSync(fp));
         if (existingHashes.has(hash)) dupOf = existingHashes.get(hash);
@@ -884,14 +1035,17 @@ app.post('/api/folder/verify', async (req, res) => {
         // so the preview must apply the same precedence to stay truthful.
         if (postedHashes.has(hash)) alreadyPosted = true;
         else if (deletedHashes.has(hash)) previouslyDeleted = true;
-        else if (!dupOf && postedNames.has(renamedTo)) dupOf = renamedTo;
+        else if (!dupOf && postedNames.has(name)) dupOf = name;
       } catch { /* unreadable file */ }
+      // The exact expression the import will write into the row, so the review step cannot
+      // promise a caption the queue then shows as empty.
+      const willCaption = String((m && m.caption) || '').trim() || captionFromFileName(name);
       videos.push({
         file: name,
-        willBeRenamedTo: renamedTo,
         matched: !!m,
         context: m ? m.context : '',
-        caption: m ? m.caption : '',
+        caption: (m && m.caption) || '',
+        willCaption,
         duplicateOnPage: dupOf,
         alreadyPosted,
         previouslyDeleted,
@@ -944,14 +1098,18 @@ app.post('/api/folder/load', async (req, res) => {
   }
 });
 
-// Core folder import: safe-rename all mp4s to video-N.mp4, dedup against the
-// queue AND the permanent posted_log (so renamed/already-posted content is
-// skipped), admit only enough to refill the page's rolling window, then
-// auto-schedule and AI-caption per page settings.
+// Core folder import: read the mp4s where they already are, dedup against the queue AND
+// the permanent posted_log, admit only enough to refill the page's rolling window, then
+// auto-schedule and caption per page settings.
 //
-// A pass renames files in place, so two overlapping passes would fight over the
-// same video. Passes queue behind each other rather than being rejected — a
-// manual "Load folder" during a background sync should wait its turn, not fail.
+// Files are never renamed. A title that carries its own caption
+// ("Otto_s Frog Chorus Coronation #OttosBadIdeas.mp4") holds the words the owner wrote to
+// be posted, and the pass this replaced renamed every clip to video-N.mp4 - which destroyed
+// exactly the text the queue was about to read.
+//
+// Two overlapping passes would both count the same active rows and admit the same folder
+// twice, so passes queue behind each other rather than being rejected — a manual "Load
+// folder" during a background sync should wait its turn, not fail.
 let importChain = Promise.resolve();
 function importFolder(folder, pageId, page) {
   const run = () => runImportFolder(folder, pageId, page);
@@ -978,51 +1136,7 @@ async function runImportFolder(folder, pageId, page) {
     } catch { /* ignore */ }
   }
 
-  const rename = [];
   const loadLut = buildMetaLookup(metaMap);
-  try {
-    // Pass 1: if file is already named video-N.mp4 in correct order, skip. Otherwise rename to unique temp.
-    const tmpNames = new Array(files.length);
-    for (let i = 0; i < files.length; i++) {
-      const oldName = files[i];
-      const targetName = `video-${i + 1}.mp4`;
-      if (oldName === targetName) { tmpNames[i] = oldName; continue; }
-      const tmp = `__renaming_${i}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`;
-      let lastErr = null;
-      for (let attempt = 0; attempt < 5; attempt++) {
-        try { fs.renameSync(path.join(folder, oldName), path.join(folder, tmp)); lastErr = null; break; }
-        catch (e) { lastErr = e; await new Promise(r => setTimeout(r, 200 * (attempt + 1))); }
-      }
-      if (lastErr) throw lastErr;
-      tmpNames[i] = tmp;
-    }
-    // Pass 2: move temp names to final video-N.mp4
-    const newMetaMap = {};
-    for (let i = 0; i < files.length; i++) {
-      const oldName = files[i];
-      const newName = `video-${i + 1}.mp4`;
-      const hit = resolveMeta(loadLut, oldName);
-      if (hit) newMetaMap[newName] = hit.val;
-      if (tmpNames[i] === newName) { rename.push({ old: oldName, new: newName }); continue; }
-      let lastErr = null;
-      for (let attempt = 0; attempt < 5; attempt++) {
-        try { fs.renameSync(path.join(folder, tmpNames[i]), path.join(folder, newName)); lastErr = null; break; }
-        catch (e) { lastErr = e; await new Promise(r => setTimeout(r, 200 * (attempt + 1))); }
-      }
-      if (lastErr) throw lastErr;
-      rename.push({ old: oldName, new: newName });
-    }
-    metaMap = newMetaMap;
-    if (metaEntry) {
-      const out = {};
-      for (const [k, v] of Object.entries(metaMap)) out[k] = v.caption ? { context: v.context, caption: v.caption } : v.context;
-      try {
-        fs.writeFileSync(path.join(folder, metaEntry.name), JSON.stringify(out, null, 2), 'utf8');
-      } catch { /* non-fatal: metadata already applied to queue */ }
-    }
-  } catch (e) {
-    const err = new Error(`Could not rename videos in folder: ${e.message}`); err.httpStatus = 500; throw err;
-  }
 
   const duplicates = [], tooBig = [], alreadyPosted = [], previouslyDeleted = [];
   const s = await getSettings(pageId);
@@ -1045,12 +1159,11 @@ async function runImportFolder(folder, pageId, page) {
     [LOCAL_USER, pageId]
   );
 
-  // Pass 1 — classify every file without inserting. Content that already owns a
-  // queue row is re-linked here (the folder rename may have moved it underneath
-  // us), so it never competes for a window slot.
+  // Pass 1 — classify every file without inserting. Content that already owns a queue
+  // row is re-linked here, so it never competes for a window slot.
   const candidates = [];
   let readErrors = 0;
-  for (const { old, new: name } of rename) {
+  for (const name of files) {
     const fp = path.join(folder, name);
     let stat, hash;
     try {
@@ -1058,14 +1171,14 @@ async function runImportFolder(folder, pageId, page) {
       if (stat.size > MAX_FOLDER_VIDEO_BYTES) { tooBig.push(name); continue; }
       hash = await contentHash(fp, stat);
     } catch (e) { readErrors++; logWarn('importFolder: could not read file', { error: (e && e.message) || String(e) }); continue; }
-    if (postedHashes.has(hash)) { alreadyPosted.push(`${old} → ${name}`); continue; }
-    if (deletedHashes.has(hash)) { previouslyDeleted.push(`${old} → ${name}`); continue; }
-    // Same file_name (e.g. video-13.mp4) already posted or failed on this page
-    // with a *different* on-disk content (user rotated files): treat as duplicate
+    if (postedHashes.has(hash)) { alreadyPosted.push(name); continue; }
+    if (deletedHashes.has(hash)) { previouslyDeleted.push(name); continue; }
+    // Same file_name already posted or failed on this page with a *different* on-disk
+    // content (the owner replaced the clip under the same title): treat as duplicate
     // so we never get two rows with the same filename in the UI.
-    if (postedNames.has(name)) { duplicates.push(`${old} → ${name}`); continue; }
+    if (postedNames.has(name)) { duplicates.push(name); continue; }
     // Re-sync safety: if this exact content (by hash) is already queued for this
-    // page, the rename may have changed its file path. Refresh the stored path so
+    // page, the file may have been moved underneath us. Refresh the stored path so
     // the scheduler posts the correct physical file instead of a stale one.
     const refreshed = await pool.query(
       `update queue set file_path = $1, file_name = $2
@@ -1073,8 +1186,9 @@ async function runImportFolder(folder, pageId, page) {
        returning id`,
       [fp, name, LOCAL_USER, pageId, hash]
     );
-    if (refreshed.rowCount) { duplicates.push(`${old} → ${name}`); continue; }
-    candidates.push({ name, old, fp, hash, size: stat.size, meta: metaMap[name] });
+    if (refreshed.rowCount) { duplicates.push(name); continue; }
+    const hit = resolveMeta(loadLut, name);
+    candidates.push({ name, fp, hash, size: stat.size, meta: hit ? hit.val : null });
   }
 
   // Pass 2 — admit only enough new content to refill the window. Whatever does not
@@ -1082,18 +1196,24 @@ async function runImportFolder(folder, pageId, page) {
   const plan = planAdmission({ batch: s.import_batch_size, active: activeRows[0].n, items: candidates });
   const byName = new Map(candidates.map(c => [c.name, c]));
   const queued = [];
+  let nameCaptions = 0;
   for (const name of plan.admit) {
     const c = byName.get(name);
     const m = c.meta || { context: '', caption: '' };
+    // metadata.json still wins: it is a caption written for this clip by name. The file's
+    // own title is next, and only the modes that fill an EMPTY box can override it.
+    const fromMeta = String(m.caption || '').trim();
+    const captionText = fromMeta || captionFromFileName(c.name);
     try {
       const { rows } = await pool.query(
         `insert into queue (user_id, file_path, file_name, file_hash, caption, file_size, meta_context, source_folder, page_id)
          values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id, created_at`,
-        [LOCAL_USER, c.fp, c.name, c.hash, String(m.caption || '').slice(0, 2200), c.size, String(m.context || '').slice(0, 2000), folder, pageId]
+        [LOCAL_USER, c.fp, c.name, c.hash, captionText.slice(0, 2200), c.size, String(m.context || '').slice(0, 2000), folder, pageId]
       );
       queued.push(rows[0].id);
+      if (!fromMeta && captionText) nameCaptions++;
     } catch (e) {
-      if (e.code === '23505') duplicates.push(`${c.old} → ${c.name}`);
+      if (e.code === '23505') duplicates.push(c.name);
       else { const err = new Error(e.message); err.httpStatus = 500; throw err; }
     }
   }
@@ -1113,7 +1233,7 @@ async function runImportFolder(folder, pageId, page) {
   if (s.ai_enabled && s.ai_api_key && noCap.length) {
     autoGenerateCaptions(noCap.map(r => r.id), pageId).catch(e => console.error('[AI] batch failed', e.message));
   }
-  return { queued: queued.length, duplicates: duplicates.length, alreadyPosted: alreadyPosted.length, previouslyDeleted: previouslyDeleted.length, scheduled, skipped: nonMp4, tooBig: tooBig.length, errors: readErrors, renamed: rename.length, waiting, batch: s.import_batch_size, aiCaptions: s.ai_enabled ? noCap.length : 0, page: page.name };
+  return { queued: queued.length, duplicates: duplicates.length, alreadyPosted: alreadyPosted.length, previouslyDeleted: previouslyDeleted.length, scheduled, skipped: nonMp4, tooBig: tooBig.length, errors: readErrors, nameCaptions, waiting, batch: s.import_batch_size, aiCaptions: s.ai_enabled ? noCap.length : 0, page: page.name };
 }
 
 // Manual sync trigger: import from the folder linked to this page in settings.
@@ -1161,7 +1281,7 @@ app.get('/api/queue', async (req, res) => {
         seen.set(key, r);
       }
     }
-    res.json({ rows: coalesced });
+    res.json({ rows: withEvidenceFlags(coalesced) });
   } catch (e) { failRoute(req, res, e, 500); }
 });
 
@@ -1200,6 +1320,7 @@ app.get('/api/schedule/preview', async (req, res) => {
   const pageId = String(req.query.pageId || '');
   if (!pageId) return res.status(400).json({ error: 'pageId required' });
   try {
+  const { postedOnZonedDay, pageDailyCapOf, getPostedTimesOnPage, GLOBAL_SPACING_MS } = require('./limits.cjs');
   const numDays = Math.min(60, Math.max(1, Number(req.query.days) || 7));
   const s = await getSettings(pageId);
   const { rows } = await pool.query(
@@ -1234,7 +1355,29 @@ app.get('/api/schedule/preview', async (req, res) => {
       });
     days.push({ date: iso, label, dow, slots, posts });
   }
-  res.json({ days, weekly_enabled: s.weekly_enabled, reels_per_day: s.reels_per_day, timezone: s.timezone });
+  // What the owner is really asking the schedule view: "has this page had its three today, and
+  // when is the next one?" Both counts come from the same rules the post path enforces - the
+  // page's own calendar day in its own timezone, and the same cap function - so the number on
+  // the screen and the number that stops a post cannot disagree. That disagreement is what made
+  // "3 per day" look like a preference the app ignored.
+  const cap = pageDailyCapOf(s);
+  const usedToday = postedOnZonedDay(await getPostedTimesOnPage(pool, LOCAL_USER, pageId), Date.now(), tz);
+  res.json({
+    days,
+    weekly_enabled: s.weekly_enabled,
+    reels_per_day: s.reels_per_day,
+    timezone: s.timezone,
+    today: { posted: usedToday, cap, remaining: Math.max(0, cap - usedToday) },
+    // The window every time below is actually drawn from, so a card that reads 12:02 is not
+    // mistaken for a mistake in the plan.
+    jitter: {
+      min: s.jitter_min, max: s.jitter_max,
+      bigMin: s.jitter_big_min, bigMax: s.jitter_big_max, bigPct: s.jitter_big_pct,
+    },
+    page_gap_minutes: Math.round(GLOBAL_SPACING_MS / 60000),
+    caption_mode: s.ai_caption_mode,
+    ai_frames: s.ai_frames,
+  });
   } catch (e) { failRoute(req, res, e, 500); }
 });
 
@@ -1331,36 +1474,37 @@ async function grantFreshAttempts(ids) {
   await pool.query(`update queue set attempts = 0, error = null where id = ANY($1::uuid[]) and user_id = $2`, [ids, LOCAL_USER]);
 }
 
+// Both manual-posting routes are the same job - "this row, now" - so they share their answer
+// shape. A page that has had its own daily count gets 409 with the numbers on it, because the
+// client has to be able to offer the override rather than print a wall of text; the account
+// ceilings stay 429, because waiting is the only answer to those.
+async function postRowNow(req, res, row) {
+  const b = await budgetBlock(row.page_id);
+  if (b.blocked) return res.status(429).json({ error: b.message, limits: b.limits });
+  try {
+    await grantFreshAttempts([row.id]);
+    await postNow(row.id, { force: req.body?.force === true });
+    res.json({ ok: true });
+  } catch (e) {
+    if (e.pageDailyCap) return res.status(409).json({ error: e.message, pageDailyCap: true, usedToday: e.usedToday, pageCap: e.pageCap });
+    if (e.ipSpacing) return res.status(429).json({ error: e.message, ipSpacing: true, waitMs: e.waitMs });
+    const code = (e.antiBurst || e.busy) ? 429 : e.message === 'Row is already being processed' ? 409 : 400;
+    res.status(code).json({ error: e.message });
+  }
+}
+
 app.post('/api/queue/:id/now', async (req, res) => {
   const pageId = String(req.body?.pageId || '');
   const row = await getRowForPage(req.params.id, pageId);
   if (!row) return res.status(404).json({ error: 'Video not found on this page' });
-  const b = await budgetBlock(pageId);
-  if (b.blocked) return res.status(429).json({ error: b.message, limits: b.limits });
-  try {
-    await grantFreshAttempts([req.params.id]);
-    await postNow(req.params.id);
-    res.json({ ok: true });
-  } catch (e) {
-    const code = (e.antiBurst || e.busy) ? 429 : e.message === 'Row is already being processed' ? 409 : 400;
-    res.status(code).json({ error: e.message });
-  }
+  await postRowNow(req, res, row);
 });
 
 app.post('/api/queue/:id/retry', async (req, res) => {
   const pageId = String(req.body?.pageId || '');
   const row = await getRowForPage(req.params.id, pageId);
   if (!row) return res.status(404).json({ error: 'Video not found on this page' });
-  const b = await budgetBlock(pageId);
-  if (b.blocked) return res.status(429).json({ error: b.message, limits: b.limits });
-  try {
-    await grantFreshAttempts([req.params.id]);
-    await postNow(req.params.id);
-    res.json({ ok: true });
-  } catch (e) {
-    const code = (e.antiBurst || e.busy) ? 429 : e.message === 'Row is already being processed' ? 409 : 400;
-    res.status(code).json({ error: e.message });
-  }
+  await postRowNow(req, res, row);
 });
 
 app.patch('/api/queue/:id/schedule', async (req, res) => {
@@ -1382,6 +1526,62 @@ app.patch('/api/queue/:id/schedule', async (req, res) => {
 // caption_source='', caption_grounded=false and the caption_reason of some earlier failed attempt -
 // so the invariant "a caption says only what the model saw or the owner typed" could not be checked
 // on the more travelled of the two owner doors. It now runs the same five-column statement as
+// The free path to a caption an owner trusts. Everything above this line that writes a caption
+// spends something: the provider bills a flat block of words per image, so on a small account
+// the honest choice has been between guessing and paying. This route is neither. The app already
+// decodes frames locally to ASK the model about them (frameExtract + the ffmpeg bundled in
+// tools/bin), so the same frames shown to the owner instead cost nothing at all - no key, no
+// network call, no token, no queue lock, and no schema change.
+//
+// It is deliberately read-only. What the owner types afterwards goes in through
+// /caption-owner below, which is the same writer the queue's own box uses, so a caption chosen
+// from a frame is stored as the owner's words (`caption_source='owner'`) and is never mistaken
+// for something the AI checked.
+//
+// pageId is required and scoped in the query itself: an id alone must not become a way to read
+// a frame from somebody else's page.
+app.get('/api/queue/:id/frames', async (req, res) => {
+  const pageId = String(req.query?.pageId || '');
+  if (!pageId) return res.status(400).json({ error: 'pageId required' });
+  const row = await getRowForPage(req.params.id, pageId);
+  if (!row) return res.status(404).json({ error: 'Video not found on this page' });
+
+  const { isRemote } = require('./mediaSource.cjs');
+  const filePath = String(row.file_path || '');
+  const remote = isRemote(filePath);
+  if (!filePath) return res.json({ ok: false, reason: 'no-file', frames: [], note: 'This queue row does not say where its video is.' });
+  // The 247-rows-without-files problem, made visible at the moment it matters. A row whose
+  // bytes are not on this machine cannot be decoded by anything - free or paid - so say which
+  // folder it is looking for rather than failing at the ffmpeg layer with a decoder error.
+  if (!remote && !fs.existsSync(filePath)) {
+    return res.json({
+      ok: false, reason: 'missing-file', frames: [],
+      note: `No video file at ${filePath}. It has to be back on this computer before anything can be done with it.`,
+    });
+  }
+
+  const F = require('./frameExtract.cjs');
+  const bins = F.locateBinaries({ env: process.env });
+  const r = await F.extractFrames({
+    ...bins,
+    filePath,
+    // The same folder the caption pass writes to and the retention pass prunes, keyed the same
+    // way: viewing frames twice must not decode the clip twice, and must not start a second
+    // pile of JPEGs nobody cleans up.
+    dir: captionFramesDir(),
+    key: row.file_hash || row.id,
+  });
+  if (!r.ok || !Array.isArray(r.files) || !r.files.length) {
+    return res.json({ ok: false, reason: r.reason || 'no-frames', frames: [], note: r.note || 'No picture could be taken from that video.' });
+  }
+  const want = Math.max(1, Math.min(r.files.length, Number(req.query?.n) || r.files.length));
+  res.json({
+    ok: true, reason: '', frames: r.files.slice(0, want).map(f => ({ dataUrl: f.dataUrl, bytes: f.bytes })),
+    // Stated because it is the point of the route: a frame viewed here is not a caption bought.
+    costTokens: 0, source: remote ? 'storage' : 'local',
+  });
+});
+
 // /caption-owner, through the same writer, with the same page scoping it has always had.
 app.patch('/api/queue/:id/caption', async (req, res) => {
   const pageId = String(req.body?.pageId || '');
@@ -1402,18 +1602,27 @@ app.patch('/api/queue/:id/caption', async (req, res) => {
 // One clip, on request. Answers 200 even when the caption was refused: the reel still posts,
 // and the queue shows why the caption is empty. A 4xx/5xx here would read as "the app broke",
 // which is the opposite of what happened.
+//
+// `engine` is the row's own choice, and it is what lets one page have both buttons: `free` writes
+// on this machine even on a page whose default is the paid model, and `ai` spends even on a page
+// whose default is free. Without it the page's setting would decide what a deliberate press means.
 app.post('/api/queue/:id/ai-caption', async (req, res) => {
   try {
     const pageId = String(req.body?.pageId || '');
     const row = await getRowForPage(req.params.id, pageId);
     if (!row || !['queued', 'failed'].includes(row.status)) return res.status(404).json({ error: 'Video not found on this page' });
-    const r = await runCaption(row, pageId);
+    const r = await runCaption(row, pageId, DEFAULT_CAPTION_DEPS, {}, req.body?.engine);
     res.json({
       ok: r.ok === true,
       reason: r.ok ? '' : r.reason,
       detail: String(r.detail || ''),
       caption: r.caption || '',
       seen: r.seen || '',
+      // Who wrote it, and what it cost. The toast cannot say "nothing was spent" without being
+      // told that, and the row is the only place that knows which engine answered.
+      source: String(r.source || ''),
+      measured: r.measured === true,
+      costTokens: r.costTokens === 0 ? 0 : null,
       // Scrubbed and capped where it is set, in captionCompose.cjs - the route is not the guard, so
       // a caller that pastes this into a toast cannot be handed a key a settings box swallowed.
       modelNote: String(r.modelNote || ''),
@@ -1455,6 +1664,111 @@ app.post('/api/queue/:id/caption-owner', async (req, res) => {
     logError('caption-owner failed', { row: req.params.id, error: e.message });
     if (!res.headersSent) res.status(500).json({ error: 'Could not save the caption on this reel.' });
   }
+});
+
+// The free writer across a whole page, as a job rather than a request.
+//
+// Measured on the owner's own 87-second clip: 0.7s to decode the frames, 4.0s to measure them and
+// 0.9s to read the text off them - about 5.6 seconds a row. A folder of 249 is therefore ~23 minutes
+// of local work, which is not something anybody can ask their browser to wait on; and it is all CPU
+// on a four-core laptop, so running two at once would only make both slower. One job, one page,
+// cancellable, writing rows as it goes so the queue visibly fills up.
+const freeBatch = {
+  running: false, stopping: false, stopped: false, pageId: '',
+  total: 0, done: 0, written: 0, refused: 0, lastReason: '', startedAt: 0, finishedAt: 0,
+};
+const FREE_BATCH_GAP_MS = 200;
+const FREE_BATCH_SCAN_CAP = 1000;
+
+async function freeBatchRemaining(pageId) {
+  const { rows } = await pool.query(
+    `select count(*)::int n from queue where user_id = $1 and page_id = $2 and status in ('queued','failed')
+       and btrim(coalesce(caption, '')) = ''`,
+    [LOCAL_USER, pageId]).catch(() => ({ rows: [{ n: 0 }] }));
+  return Number(rows[0]?.n || 0);
+}
+
+async function runFreeBatch(pageId) {
+  freeBatch.running = true; freeBatch.stopping = false; freeBatch.stopped = false;
+  freeBatch.pageId = pageId; freeBatch.done = 0; freeBatch.written = 0;
+  freeBatch.refused = 0; freeBatch.lastReason = ''; freeBatch.startedAt = Date.now();
+  try {
+    const s = await getSettings(pageId);
+    for (let i = 0; i < FREE_BATCH_SCAN_CAP; i++) {
+      if (freeBatch.stopping) break;
+      // One row at a time, and re-queried each loop: the queue is being edited by a person who is
+      // watching this happen, and a snapshot taken at the start would go stale mid-run.
+      const { rows } = await pool.query(
+        `select * from queue where user_id = $1 and page_id = $2 and status in ('queued','failed')
+           and btrim(coalesce(caption, '')) = '' order by created_at limit 1`,
+        [LOCAL_USER, pageId]);
+      if (!rows.length) break;
+      const targets = freeCaptionTargets(rows, s);
+      if (!targets.length) break;
+      const r = await runCaption(targets[0], pageId, DEFAULT_CAPTION_DEPS, {}, 'free');
+      freeBatch.done++;
+      if (r.ok && r.caption) freeBatch.written++;
+      else { freeBatch.refused++; freeBatch.lastReason = r.reason || 'not-grounded'; }
+      await new Promise((res) => setTimeout(res, FREE_BATCH_GAP_MS));
+    }
+  } catch (e) {
+    freeBatch.lastReason = 'job-error';
+    logWarn('caption-free-all job failed', { page: pageId, error: String(e && e.message || e).slice(0, 200) });
+  } finally {
+    freeBatch.stopped = freeBatch.stopping;
+    freeBatch.stopping = false;
+    freeBatch.running = false;
+    freeBatch.finishedAt = Date.now();
+  }
+}
+
+app.post('/api/queue/caption-free-all', async (req, res) => {
+  try {
+    const pageId = String(req.body?.pageId || '');
+    if (!pageId) return res.status(400).json({ error: 'pageId required' });
+    const s = await getSettings(pageId);
+    if (captionMode(s) !== 'local') {
+      return res.status(400).json({ error: 'This page is not set to "On this PC", so there is nothing free to write. Change the caption mode in Settings, or use the AI button.' });
+    }
+    if (freeBatch.running) {
+      return res.status(409).json({ error: `A free-caption run is already running on ${freeBatch.pageId === pageId ? 'this page' : 'another page'} — ${freeBatch.done} done so far.`, running: true });
+    }
+    const total = await freeBatchRemaining(pageId);
+    freeBatch.total = total;
+    // Started and answered before the work: the queue polls the status route, and the rows arrive
+    // one by one in front of the owner. Nothing here can stop a post, and nothing waits on this.
+    runFreeBatch(pageId).catch(() => {});
+    res.status(202).json({ ok: true, started: true, total, source: 'local', costTokens: 0 });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.get('/api/queue/caption-free-all', async (req, res) => {
+  const pageId = String(req.query?.pageId || freeBatch.pageId || '');
+  const remaining = pageId && !freeBatch.running ? await freeBatchRemaining(pageId) : null;
+  res.json({
+    ok: true,
+    running: freeBatch.running,
+    stopping: freeBatch.stopping,
+    stopped: freeBatch.stopped,
+    pageId: freeBatch.pageId,
+    total: freeBatch.total,
+    done: freeBatch.done,
+    written: freeBatch.written,
+    refused: freeBatch.refused,
+    lastReason: freeBatch.lastReason,
+    remaining: remaining === null ? await freeBatchRemaining(pageId) : remaining,
+    elapsedMs: freeBatch.startedAt ? (freeBatch.finishedAt || Date.now()) - freeBatch.startedAt : 0,
+  });
+});
+
+app.post('/api/queue/caption-free-all/stop', async (req, res) => {
+  // The request asks; the loop notices between rows. It is not abandoned mid-ffmpeg, because a row
+  // that was started must finish or be answered, never left half-written.
+  const wasRunning = freeBatch.running;
+  if (wasRunning) freeBatch.stopping = true;
+  res.json({ ok: true, stopping: wasRunning, running: freeBatch.running });
 });
 
 // Every caption this page is missing, in order, under one run budget.
@@ -1563,7 +1877,7 @@ app.get('/api/queue/search', async (req, res) => {
       `select * from queue where ${where.join(' and ')} order by created_at desc limit $${params.length + 1}`,
       [...params, limit]
     );
-    res.json({ rows });
+    res.json({ rows: withEvidenceFlags(rows) });
   } catch (e) { failRoute(req, res, e, 500); }
 });
 
@@ -2002,7 +2316,9 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: err.message || 'Internal server error', code });
 });
 
-const PORT = process.env.PORT || 8081;
+// APP_ENV picks the default (production 8081, development 8099); an explicit PORT in
+// .env or the process environment still wins, so the installed copy is untouched.
+const PORT = RUNTIME_PORT;
 // One switch stops every loop that acts on its own: scheduling, the token monitor,
 // folder auto-sync, retention and the power watcher.
 const AUTOMATION_OFF = ['0', 'false', 'off', 'no'].includes(String(process.env.FBPOSTER_AUTOMATION || '1').trim().toLowerCase());
@@ -2022,6 +2338,7 @@ init().then(async () => {
     process.exit(3);
   }
   console.log('[FB-POSTER] DB init OK, starting HTTP server...');
+  console.log(`[FB-POSTER] APP_ENV=${APP_ENV}  DB=${rows[0].db}  PORT=${PORT}  v${APP_VERSION} (${APP_CHANNEL})`);
   // Refuse before listening, not after: an instance that comes up open for the few
   // seconds it takes someone to notice is still an instance that was open.
   if (PUBLIC_OPEN) {
@@ -2032,12 +2349,14 @@ init().then(async () => {
     await pool.end().catch(() => {});
     process.exit(4);
   }
-  // Exit 5, not 4: a missing password and a missing storage bucket are different mistakes,
-  // and a supervisor that restarts on either will loop forever on the one that needs a
-  // human to fix the configuration.
+  // Exit 5, not 4: a missing password and an unusable store are different mistakes, and a
+  // supervisor that restarts on either will loop forever on the one that needs a human to
+  // fix the configuration. Storage no longer refuses over missing cloud credentials - a
+  // hosted run with none falls back to the local store - so this guard is for a store that
+  // genuinely cannot be built, not for a credit that ran out.
   if (STORAGE_PROBLEM) {
     console.error('[FB-POSTER] REFUSING TO START: ' + STORAGE_PROBLEM);
-    console.error('[FB-POSTER] A hosted run with nowhere to put a video cannot accept one, and the first upload is the worst moment to discover it.');
+    console.error('[FB-POSTER] The store cannot be built, and the first upload is the worst moment to discover it.');
     await pool.end().catch(() => {});
     process.exit(5);
   }
@@ -2053,6 +2372,7 @@ init().then(async () => {
       // app and look at things.
       console.warn('[FB-POSTER] FBPOSTER_AUTOMATION=0 — nothing will post, refresh tokens, prune or auto-import on its own.');
     } else {
+      setCaptionHook(prepareRowCaption);
       startScheduler();
       console.log('[FB-POSTER] Scheduler started OK');
       reportMissedWhileOffline();
@@ -2062,7 +2382,6 @@ init().then(async () => {
       startFolderSync();
       console.log('[FB-POSTER] Folder auto-sync started OK');
       startRetention();
-      startPowerWatcher();
     }
   });
   httpServer.timeout = 30000;

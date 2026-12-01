@@ -21,6 +21,25 @@ function parseCldUrl(value) {
   return { apiKey: decodeURIComponent(m[1]), apiSecret: decodeURIComponent(m[2]), cloudName: m[3] };
 }
 
+// The same three values a URL carries, accepted loose so a deployment can set them as three
+// variables instead of one. Nothing here is ever logged: a thrown message names the missing
+// field, never the one that was given.
+function requireCreds({ cloudName, apiKey, apiSecret }) {
+  const missing = [
+    !String(cloudName || '').trim() && 'CLOUDINARY_CLOUD_NAME',
+    !String(apiKey || '').trim() && 'CLOUDINARY_API_KEY',
+    !String(apiSecret || '').trim() && 'CLOUDINARY_API_SECRET',
+  ].filter(Boolean);
+  if (missing.length) {
+    throw new Error(`Cloudinary is missing ${missing.join(', ')} - set CLOUDINARY_URL or all three`);
+  }
+  return {
+    cloudName: String(cloudName).trim(),
+    apiKey: String(apiKey).trim(),
+    apiSecret: String(apiSecret).trim(),
+  };
+}
+
 // Cloudinary's signing rule: take the parameters being sent - excluding file, api_key,
 // resource_type, cloud_name, signature and unsigned - sort them by key, join as k=v with
 // &, append the api_secret, and sha1. Getting the exclusion list wrong yields a signature
@@ -68,8 +87,10 @@ function bodyIterator(header, source, trailer) {
   })();
 }
 
-function cloudinary({ url, fetchFn = fetch, base = 'https://api.cloudinary.com', now = () => Math.floor(Date.now() / 1000) }) {
-  const cfg = parseCldUrl(url);
+function cloudinary({ url, cloudName, apiKey, apiSecret, fetchFn = fetch, base = 'https://api.cloudinary.com', now = () => Math.floor(Date.now() / 1000) }) {
+  // A URL is parsed, three loose variables are taken as-is; a URL wins when both are set,
+  // so a deployment cannot configure two accounts and get a coin flip.
+  const cfg = url ? parseCldUrl(url) : requireCreds({ cloudName, apiKey, apiSecret });
   // Videos live under the video resource type: /v1_1/<cloud>/video/upload. Leaving that
   // segment out is a 404 with no hint of what was missing.
   const api = (kind) => `${base}/v1_1/${cfg.cloudName}/video/${kind}`;
@@ -135,4 +156,4 @@ function cloudinary({ url, fetchFn = fetch, base = 'https://api.cloudinary.com',
   };
 }
 
-module.exports = { cloudinary, parseCldUrl, signParams, frameHeader, frameTrailer, bodyIterator, iterateFile, UNSIGNED };
+module.exports = { cloudinary, parseCldUrl, requireCreds, signParams, frameHeader, frameTrailer, bodyIterator, iterateFile, UNSIGNED };

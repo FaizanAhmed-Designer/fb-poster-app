@@ -69,6 +69,30 @@ function defaultSourceEnv() {
   };
 }
 
+// libpq's meanings, mirrored from localdb.cjs so a connection string pasted into the
+// tool does here what it does at the app: the database password rides in the first packet,
+// so a hosted connection that quietly skipped TLS would ship it in plaintext, and a hosted
+// database is exactly where the Facebook page tokens live.
+// The operator's escape hatch wins over the URL, because a proxy or an old pooler can fail
+// verification and the way through must not require editing code at midnight.
+function sslOf(url, cfg) {
+  const noVerify = [cfg && cfg.DATABASE_SSL_NO_VERIFY, process.env.DATABASE_SSL_NO_VERIFY]
+    .map((v) => String(v || '').trim())
+    .includes('1');
+  if (noVerify) return { rejectUnauthorized: false };
+  const m = /[?&]sslmode=([^&#]*)/i.exec(String(url || ''));
+  const mode = m ? (() => { try { return decodeURIComponent(m[1]).toLowerCase(); } catch { return m[1].toLowerCase(); } })() : '';
+  if (mode === 'disable') return undefined;
+  // 'prefer' in libpq falls back to plaintext, which node-postgres cannot do with one
+  // option; encrypting without verifying is the nearer and safer reading of it.
+  if (mode === 'require' || mode === 'prefer' || mode === 'no-verify') return { rejectUnauthorized: false };
+  if (mode === 'verify-ca' || mode === 'verify-full') return { rejectUnauthorized: true };
+  if (mode) return { rejectUnauthorized: true };
+  // No sslmode at all on a URL: hosted providers serve a CA-signed certificate, so the
+  // default is verification ON. The PG_ path below never reaches this branch.
+  return { rejectUnauthorized: true };
+}
+
 function toPg(cfg) {
   // A hosted URL (Neon, Supabase) arrives as one DATABASE_URL instead of the five PG_
   // variables, and requires TLS. The URL is parsed here rather than passed whole so the
@@ -78,21 +102,18 @@ function toPg(cfg) {
   if (cfg.DATABASE_URL) {
     const u = new URL(String(cfg.DATABASE_URL));
     if (!/^postgres(ql)?:$/.test(u.protocol)) throw new Error('DATABASE_URL must be a postgres:// url');
+    if (!u.username) throw new Error('DATABASE_URL has no username - refusing to guess one');
     if (!u.password) throw new Error('DATABASE_URL has no password - refusing to guess one');
-    const sslmode = /[?&]sslmode=([^&#]*)/i.exec(u.search)?.[1] || '';
-    const host = u.hostname;
-    const verify = sslmode === 'verify-ca' || sslmode === 'verify-full';
-    const needsTls = sslmode !== 'disable';
     return {
-      host,
+      host: u.hostname,
       port: Number(u.port || 5432),
-      user: decodeURIComponent(u.username || ''),
+      user: decodeURIComponent(u.username),
       password: decodeURIComponent(u.password),
       database: decodeURIComponent(u.pathname.replace(/^\//, '')) || 'fb_poster',
       connectionTimeoutMillis: 8000,
-      // rejectUnauthorized:false is the libpq "require" posture (encrypt, trust the
-      // server cert); verify-ca/verify-full verify. Only sslmode=disable skips TLS.
-      ssl: needsTls ? { rejectUnauthorized: verify } : undefined,
+      // sslOf reads sslmode exactly as localdb.cjs does, so the two never disagree about
+      // what 'require' means for the same string.
+      ssl: sslOf(String(cfg.DATABASE_URL), cfg),
       // Neon cold-starts can exceed the default; keep it tight but survivable.
       keepAlive: true,
     };
@@ -219,6 +240,9 @@ async function main() {
         PG_PASSWORD: decodeURIComponent(u.password || ''),
         PG_DATABASE: decodeURIComponent(u.pathname.replace(/^\//, '')) || 'fb_poster',
         DATABASE_URL: cfg.DATABASE_URL,
+        // Carried through so toPg()'s sslOf honours it; without this an env file that sets
+        // the escape hatch would lose it the moment the URL was expanded here.
+        DATABASE_SSL_NO_VERIFY: cfg.DATABASE_SSL_NO_VERIFY,
       };
     }
     return cfg;

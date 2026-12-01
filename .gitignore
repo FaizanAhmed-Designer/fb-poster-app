@@ -5,6 +5,14 @@ frames/
 *.log
 *.vbs
 !installer/launcher/*.vbs
+# The one-click launcher is app code, not machine scratch: if it is not in the tree
+# it cannot ship in an update package.
+!start-hidden.vbs
+.update-request.json
+.update-request.json.running
+.update-status.json
+.quit-request.json
+.update-pack/
 test-publish*.cjs
 poster-jwt.cjs
 .trae/
@@ -19,3 +27,4 @@ installer/dist/
 logs/
 source.env
 neon.env
+cloudinary.env

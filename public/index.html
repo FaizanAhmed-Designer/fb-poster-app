@@ -26,6 +26,14 @@
       <span id="statusText">Checking...</span>
       <span id="heartbeatChip" class="chip heartbeat" style="margin-left:10px;" title="System monitor heartbeat">Monitor stopped</span>
       <span id="appVersion" class="sub" style="font-size:11px;opacity:.7;margin-left:10px;"></span>
+      <!-- Always there, whether or not a banner appeared. A version badge a person cannot press
+           is why "where is the update option?" is the question: the banner only shows when a
+           newer build is already known, and on a machine whose feed is unreachable it never
+           does. This is the door that is never missing. -->
+      <button id="updateOpenBtn" class="ghost ghost-sm" type="button" style="margin-left:8px;font-size:11px;padding:2px 8px;" title="Check for updates and see which version is installed">Check for updates</button>
+      <!-- Closing this window does NOT stop posting, and used to leave that unsaid. This is
+           the deliberate way to stop the app, and it states what stopping costs first. -->
+      <button id="quitAppBtn" class="ghost ghost-sm" type="button" style="margin-left:6px;font-size:11px;padding:2px 8px;" title="Stop FB Poster completely">Quit</button>
     </div>
   </header>
 
@@ -57,8 +65,10 @@
         <p id="updateStatus" class="sub" style="font-size:12px;margin-top:10px;"></p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
           <button id="updateCheckNow" class="ghost"><span class="spinner"></span><span class="btn-text">Check now</span></button>
+          <button id="updateApplyBtn" class="primary" hidden><span class="spinner"></span><span class="btn-text">Update Now</span></button>
           <a id="updateDownload" class="primary" href="#" target="_blank" rel="noopener noreferrer" hidden>⬇ Download the new setup.exe</a>
         </div>
+        <p id="updateApplyNote" class="sub" style="font-size:12px;margin-top:8px;" hidden></p>
         <p id="updateIntegrity" class="sub" style="font-size:12px;margin-top:10px;" hidden></p>
       </div>
     </div>
@@ -329,6 +339,37 @@
           </div>
           <div id="weeklyBox" class="weekly-grid" style="display:none;margin-top:12px;"></div>
 
+          <div style="margin-top:16px;">
+            <div style="font-size:13px;font-weight:600;">Human timing</div>
+            <p class="sub" style="margin:4px 0 0;font-size:12px;">Every post moves off the time you picked by a few minutes — half of them earlier, half later — so the page never publishes on the same minute every day. The occasional bigger jump is what stops the spread itself from becoming the pattern.</p>
+            <div class="grid2" style="margin-top:8px;">
+              <label>Normal shift (minutes, ±)
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input type="number" id="jitterMin" min="0" max="60" value="2" style="margin-top:0;">
+                  <span class="sub">to</span>
+                  <input type="number" id="jitterMax" min="0" max="60" value="3" style="margin-top:0;">
+                </div>
+              </label>
+              <label>Rare bigger shift (minutes, ±)
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input type="number" id="jitterBigMin" min="0" max="60" value="10" style="margin-top:0;">
+                  <span class="sub">to</span>
+                  <input type="number" id="jitterBigMax" min="0" max="60" value="15" style="margin-top:0;">
+                </div>
+              </label>
+            </div>
+            <div class="grid2" style="margin-top:8px;">
+              <label>How often the big shift happens (%)
+                <input type="number" id="jitterBigPct" min="0" max="100" value="15">
+              </label>
+              <label>Hard cap per day (blank = reels per day)
+                <input type="number" id="dailyPageCap" min="0" max="20" placeholder="3">
+              </label>
+            </div>
+            <p class="sub" style="margin:6px 0 0;font-size:12px;" id="jitterHint"></p>
+            <p class="sub" style="margin:6px 0 0;font-size:12px;">🛡️ The cap is enforced when a post actually goes out, not only when the plan is made — so <b>Post Now</b> and <b>Post All</b> cannot take a page past it by accident. Pages on one account also wait a few minutes between each other, so 28 pages never publish in the same minute from one connection.</p>
+          </div>
+
           <div class="row-between" style="margin-top:14px;">
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;"><input type="checkbox" id="autoSchedule"> Auto-schedule on folder load</label>
             <div style="display:flex;gap:8px;">
@@ -348,19 +389,36 @@
               <h2>AI Captions (Groq)</h2>
             </div>
           </div>
-          <p class="sub">Captions are written from up to three frames pulled out of each video, so they say what is in it. A caption the app cannot verify is thrown away and the reel still posts — without a caption rather than with an invented one.</p>
+          <p class="sub">Captions are written from frames pulled out of each video, so they say what is actually in it. A caption that claims things the video does not show is replaced by what the model saw — the reel still posts, and it posts with honest text.</p>
           <div class="row-between">
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;"><input type="checkbox" id="aiEnabled"> Enable AI captions on folder load</label>
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;"><input type="checkbox" id="deleteAfterPost" checked> Delete folder video after successful post</label>
           </div>
+          <label style="display:block;margin-top:12px;">Where a caption comes from
+            <select id="aiCaptionMode">
+              <option value="local">On this PC — writes from what it measured, no AI call, costs nothing</option>
+              <option value="vision">What the video shows (reads frames)</option>
+              <option value="custom">My instructions only (no frames, no video reading)</option>
+              <option value="off">Off — I write my own captions</option>
+            </select>
+          </label>
+          <p class="sub" style="margin:6px 0 0;font-size:12px;" id="aiModeHint"><b>On this PC</b> costs nothing: it reads the file with the ffmpeg that ships with FB Poster and writes the caption from what it measured — the length, the light level, how deep the colour is, whether the frame changes sharply — plus the page's own name and folder words. It will never name a thing it could not measure, so it will not say "a lion at sunset"; it says "87 seconds, daylight, nothing cuts it". <b>Frames</b> is the verified option, and the expensive one: the AI service charges a flat block of 2048 words per image whether the picture is busy or not, so one caption at one frame is about 2,545 words and three frames cost about three times one — which is how a 249-clip folder import spent a whole day's budget in a click. <b>My instructions only</b> never looks at the video and never spends that image budget, but it is still an AI call. Pick <b>On this PC</b> if the credits are the problem.</p>
           <div class="grid2" style="margin-top:12px;">
             <label>Vision model (reads the clip)
               <select id="aiVisionModel"></select>
             </label>
-            <label>Text model <span class="sub" style="font-weight:400;">(not used for video captions)</span>
+            <label>Text model (writes from your instructions)
               <select id="aiModel"></select>
             </label>
           </div>
+          <label id="aiFramesRow" style="display:block;margin-top:12px;">Frames read per video
+            <select id="aiFrames">
+              <option value="1">1 — cheapest (about a third of the words)</option>
+              <option value="2">2</option>
+              <option value="3">3 — most to look at</option>
+            </select>
+          </label>
+          <div id="aiBudget" class="chip" style="margin-top:10px;display:none;"></div>
           <p class="sub" style="font-size:12px;" id="aiModelNote">Captions are written from frames pulled out of each video, so they describe what is actually in it.</p>
           <label style="display:block;margin-top:12px;">Groq API Key
             <input type="password" id="aiApiKey" placeholder="gsk_... (get free at console.groq.com)" autocomplete="off">
@@ -440,6 +498,7 @@
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
               <button id="scheduleAll" class="ghost" title="Gives every queued video on this page a time from the Step 1 pattern. Nothing is posted. Use “Start auto-pilot” above unless you only want this one step."><span class="spinner"></span><span class="btn-text">⚡ Apply saved times only</span></button>
               <button id="postAll" class="ghost"><span class="spinner"></span><span class="btn-text">Post one now, rest on schedule</span></button>
+              <button id="freeCaptionAllBtn" class="ghost" title="Writes a caption on this PC for every queued video that has none. No AI call, no credits — each clip is decoded and read locally, so a big queue takes a few minutes and is done in batches."><span class="spinner"></span><span class="btn-text">✍ Free captions for all (no credits)</span></button>
               <button id="aiCaptionAll" class="ghost"><span class="spinner"></span><span class="btn-text">🤖 AI Captions</span></button>
               <button id="clearPosted" class="ghost"><span class="spinner"></span><span class="btn-text">🧹 Clear Posted</span></button>
             </div>
@@ -571,6 +630,7 @@
             </div>
           </details>
           <div id="bulkMsg" class="chip" style="margin:8px 0;"></div>
+          <div id="scheduleSummary" class="chip" style="margin:8px 0;display:none;font-size:12px;"></div>
           <div id="previewGrid"></div>
         </section>
       </section>
@@ -649,7 +709,7 @@
   </div>
 
   <script src="tokenHelp.js?v=1"></script>
-  <script src="app.js?v=25"></script>
+  <script src="app.js?v=26"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {

@@ -1,0 +1,1434 @@
+
+> fb-poster-app@1.1.0 test:integration
+> node --test --test-concurrency=1 "test-integration/*.test.cjs"
+
+✖ asking for a caption on a row that is not there is a 404 (1507.1805ms)
+✖ asking for a caption on a page that does not own the row is a 404 (3.2312ms)
+✖ a row that already posted is not re-captioned (0.2308ms)
+✖ an owner-typed caption is accepted and marked trusted (0.1295ms)
+✖ an empty owner caption is refused with a human sentence (0.125ms)
+✖ a caption typed for a row on another page does not land on this one (0.1287ms)
+✖ a single row with no API key answers 200 and keeps the row honest (0.0891ms)
+✖ the batch refuses to start without a key, and writes nothing (0.1863ms)
+✖ the queue hands the grounding columns to the client without a second query (0.1702ms)
+✖ with no key saved the caption path stops before anything is asked of the machine or the provider (0.1885ms)
+✖ with no ffmpeg the row is left honest, not captioned with fiction (0.1446ms)
+✖ nothing a route can answer with is outside the reasons the queue knows (0.0648ms)
+✖ with a key saved the app really looks at the clip, and a clip it cannot ground stays empty with a named reason (0.057ms)
+✖ typing a caption into the queue box is recorded as the owner typing it (0.0514ms)
+✖ both owner doors leave the row identical, because they run the same statement (0.0531ms)
+✖ an owner edit keeps the observation from an earlier attempt, and a cleared box is honest (0.0756ms)
+✖ a caption typed for a row on another page still does not land, through the manual door (0.0775ms)
+✔ ffmpeg and ffprobe are findable on a machine set up for this feature (6674.518ms)
+✔ a file that is not a video is reported as unreadable (237.3932ms)
+✔ a clip that was deleted from disk is reported as missing-file, not as a broken video (392.318ms)
+  landscape frame: 720x406, 24624 bytes, data URL 32855 chars
+  landscape frame: 720x406, 25179 bytes, data URL 33595 chars
+  landscape frame: 720x406, 26128 bytes, data URL 34863 chars
+✔ a landscape clip is capped on its long edge, not its height (12292.6806ms)
+✔ the frames a caption was written from are pruned on the retention window, and only those (29.1849ms)
+✖ the server boots against a throwaway database and the real one is untouched (2025.5376ms)
+✖ settings need a page, and answer with the batch default the guided setup expects (1.4467ms)
+✖ the import batch size is saved, and a nonsense value is normalised, not stored (0.1989ms)
+✖ a settings save without a time pattern is refused instead of half-saved (0.0985ms)
+✖ auto-pilot cannot be switched on for a page nothing connects, and nothing is saved (0.1393ms)
+✖ re-saving a running auto-pilot is not re-gated, so an update cannot lock a user out (0.0971ms)
+✖ a folder import fills the window and reports the rest as waiting (0.1398ms)
+✖ a second import while the window is full admits nothing new (0.0996ms)
+✖ queue health reports lost files as a blocker and names the folder it lost them from (0.1334ms)
+✖ deleting a queued video logs it, and a later import does not quietly bring it back (0.1273ms)
+✖ deleting the same row twice says so instead of pretending to have removed a file (0.0838ms)
+✖ the update check never reads a failed feed as "up to date", and carries the installer integrity fields (0.0772ms)
+✖ a video streams only to the user whose row it is (0.0544ms)
+✖ a stored video sends the browser to its url instead of 404ing a file that is not here (0.0527ms)
+✖ the admin routes stay closed without the key (0.0458ms)
+✖ the power strip answers what the queue is allowed to show (0.0979ms)
+✖ a second instance sharing this database refuses to start (0.0614ms)
+✖ an unknown api route is a 404, and a broken body is a 4xx rather than a crash (0.0588ms)
+✖ the model list is asked from the account, and with no key the answer says so (0.0542ms)
+✖ the vision model a page picked is stored per page and comes back unchanged (0.0557ms)
+✖ a caption-owner save the database cannot answer is a JSON error, not a hung request (0.0472ms)
+✖ migration v10 adds every grounding column with the right type, nullability and default (1136.2724ms)
+✖ a queue row can be written with grounding fields and read back (1.2925ms)
+✖ new rows default to ungrounded with no caption source (0.2208ms)
+✖ v12 gives a queue row a place to say where its bytes live (0.1251ms)
+✖ a stored row carries its url and its delete id together (0.1442ms)
+✖ a page that never chose a vision model still gets the one that works (0.1009ms)
+✔ the damage diagnosis is the error a red run reports, even when the teardown also fails (11.7163ms)
+✔ teardown still runs to completion after the damage check throws (1.6163ms)
+✔ a teardown failure with no damage still goes red (0.8276ms)
+✔ a clean run tears down in the documented order and throws nothing (0.3102ms)
+ℹ tests 53
+ℹ suites 0
+ℹ pass 9
+ℹ fail 44
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 35298.9668
+
+✖ failing tests:
+
+test at test-integration\captions.test.cjs:54:1
+✖ asking for a caption on a row that is not there is a 404 (1507.1805ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:59:1
+✖ asking for a caption on a page that does not own the row is a 404 (3.2312ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:68:1
+✖ a row that already posted is not re-captioned (0.2308ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:74:1
+✖ an owner-typed caption is accepted and marked trusted (0.1295ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:83:1
+✖ an empty owner caption is refused with a human sentence (0.125ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:91:1
+✖ a caption typed for a row on another page does not land on this one (0.1287ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:98:1
+✖ a single row with no API key answers 200 and keeps the row honest (0.0891ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:114:1
+✖ the batch refuses to start without a key, and writes nothing (0.1863ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:122:1
+✖ the queue hands the grounding columns to the client without a second query (0.1702ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:133:1
+✖ with no key saved the caption path stops before anything is asked of the machine or the provider (0.1885ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:150:1
+✖ with no ffmpeg the row is left honest, not captioned with fiction (0.1446ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:166:1
+✖ nothing a route can answer with is outside the reasons the queue knows (0.0648ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:176:1
+✖ with a key saved the app really looks at the clip, and a clip it cannot ground stays empty with a named reason (0.057ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:220:1
+✖ typing a caption into the queue box is recorded as the owner typing it (0.0514ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:231:1
+✖ both owner doors leave the row identical, because they run the same statement (0.0531ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:243:1
+✖ an owner edit keeps the observation from an earlier attempt, and a cleared box is honest (0.0756ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\captions.test.cjs:255:1
+✖ a caption typed for a row on another page still does not land, through the manual door (0.0775ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:87:1
+✖ the server boots against a throwaway database and the real one is untouched (2025.5376ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:96:1
+✖ settings need a page, and answer with the batch default the guided setup expects (1.4467ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:105:1
+✖ the import batch size is saved, and a nonsense value is normalised, not stored (0.1989ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:121:1
+✖ a settings save without a time pattern is refused instead of half-saved (0.0985ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:129:1
+✖ auto-pilot cannot be switched on for a page nothing connects, and nothing is saved (0.1393ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:137:1
+✖ re-saving a running auto-pilot is not re-gated, so an update cannot lock a user out (0.0971ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:150:1
+✖ a folder import fills the window and reports the rest as waiting (0.1398ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:166:1
+✖ a second import while the window is full admits nothing new (0.0996ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:175:1
+✖ queue health reports lost files as a blocker and names the folder it lost them from (0.1334ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:187:1
+✖ deleting a queued video logs it, and a later import does not quietly bring it back (0.1273ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:205:1
+✖ deleting the same row twice says so instead of pretending to have removed a file (0.0838ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:213:1
+✖ the update check never reads a failed feed as "up to date", and carries the installer integrity fields (0.0772ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:238:1
+✖ a video streams only to the user whose row it is (0.0544ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:257:1
+✖ a stored video sends the browser to its url instead of 404ing a file that is not here (0.0527ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:276:1
+✖ the admin routes stay closed without the key (0.0458ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:285:1
+✖ the power strip answers what the queue is allowed to show (0.0979ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:294:1
+✖ a second instance sharing this database refuses to start (0.0614ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:301:1
+✖ an unknown api route is a 404, and a broken body is a 4xx rather than a crash (0.0588ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:315:1
+✖ the model list is asked from the account, and with no key the answer says so (0.0542ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:329:1
+✖ the vision model a page picked is stored per page and comes back unchanged (0.0557ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\routes.test.cjs:370:1
+✖ a caption-owner save the database cannot answer is a JSON error, not a hung request (0.0472ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\schema.test.cjs:29:1
+✖ migration v10 adds every grounding column with the right type, nullability and default (1136.2724ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\schema.test.cjs:49:1
+✖ a queue row can be written with grounding fields and read back (1.2925ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\schema.test.cjs:63:1
+✖ new rows default to ungrounded with no caption source (0.2208ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\schema.test.cjs:72:1
+✖ v12 gives a queue row a place to say where its bytes live (0.1251ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\schema.test.cjs:86:1
+✖ a stored row carries its url and its delete id together (0.1442ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }
+
+test at test-integration\schema.test.cjs:102:1
+✖ a page that never chose a vision model still gets the one that works (0.1009ms)
+  error: connection is insecure (try using `sslmode=require`)
+      at parseErrorMessage (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:306:11)
+      at Parser.handlePacket (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:143:27)
+      at Parser.parse (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\parser.js:37:38)
+      at Socket.<anonymous> (D:\fb-poster-app-clean\node_modules\pg-protocol\dist\index.js:12:42)
+      at Socket.emit (node:events:514:28)
+      at addChunk (node:internal/streams/readable:568:12)
+      at readableAddChunkPushByteMode (node:internal/streams/readable:519:3)
+      at Readable.push (node:internal/streams/readable:399:5)
+      at TCP.onStreamRead (node:internal/stream_base_commons:189:23) {
+    length: 73,
+    severity: 'ERROR',
+    code: '28000',
+    detail: undefined,
+    hint: undefined,
+    position: undefined,
+    internalPosition: undefined,
+    internalQuery: undefined,
+    where: undefined,
+    schema: undefined,
+    table: undefined,
+    column: undefined,
+    dataType: undefined,
+    constraint: undefined,
+    file: undefined,
+    line: undefined,
+    routine: undefined
+  }

@@ -27,6 +27,21 @@ const DEFAULT_SETTINGS = {
   timezone: 'Europe/London',
   ai_prompt: '',
   import_batch_size: require('./importWindow.cjs').DEFAULT_IMPORT_BATCH,
+  // One decoded frame, not three. The provider bills a flat 2048 tokens for an image whatever
+  // is in it, so the frame count is the one dial an owner has that changes what a caption costs
+  // - and three frames was ~7,400 tokens against an 8,000 token/minute ceiling, which is a
+  // folder import discovering the ceiling by being refused.
+  ai_frames: 1,
+  ai_caption_mode: 'vision',
+  // The second jitter tier. A post that always lands within 3 minutes of a round time is
+  // itself a pattern; one that is usually 2 minutes out and occasionally 12 is not.
+  jitter_big_min: 10,
+  jitter_big_max: 15,
+  jitter_big_pct: 15,
+  // null = "the page's own reels_per_day is the ceiling". The column exists because the plan
+  // already had a per-day number and it was only ever a planning preference: Post Now and Post
+  // All went straight past it.
+  daily_page_cap: null,
 };
 
 // A model id is chosen by the account, not by this file. `AI_MODELS` used to be the gate and it
@@ -56,6 +71,38 @@ const ALLOWED_TIMEZONES = [
 
 function validTimezone(tz) {
   return typeof tz === 'string' && ALLOWED_TIMEZONES.includes(tz);
+}
+
+// The caption modes, and nothing else. An unreadable value is the default rather than the closest
+// guess: a page cannot be left in a mode this app does not implement. `local` is the one that makes
+// no request at all - the caption is written on this machine from measured facts, so it is also the
+// only mode that works with no API key and no budget.
+const CAPTION_MODES = ['vision', 'custom', 'off', 'local'];
+function validCaptionMode(m) {
+  return CAPTION_MODES.includes(String(m || '').trim().toLowerCase()) ? String(m).trim().toLowerCase() : 'vision';
+}
+
+// A whole number inside a range, where 0 is a legitimate answer (unlike `num`, which treats
+// anything non-positive as "absent"). Out of range or unparseable lands on the default, so a
+// hand-edited settings row cannot ask for a jitter of forty hours.
+function clampInt(v, lo, hi, def) {
+  // Absent and zero are different facts, and `Number(null)` is 0. Without this guard a client
+  // that omitted a field would be stored as the lowest value the range allows.
+  if (v === null || v === undefined || v === '') return def;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return def;
+  const i = Math.round(n);
+  return Math.min(hi, Math.max(lo, i));
+}
+
+// A nullable ceiling: absent, blank or unparseable is null, which the scheduler reads as "use
+// reels_per_day". An explicit 0 is NOT null - it is a page the owner stopped posting - so it is
+// clamped to the low end rather than falling through to the default.
+function nullableInt(v, lo, hi) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(hi, Math.max(lo, Math.round(n)));
 }
 
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -111,7 +158,7 @@ function mergeSettings(row) {
       : r.weekly_pattern;
     weekly = validateWeeklyPattern(parsed);
   }
-  return {
+  const out = {
     reels_per_day: Math.min(4, Math.max(1, num(r.reels_per_day, DEFAULT_SETTINGS.reels_per_day))),
     min_gap_minutes: Math.min(240, Math.max(60, minGap)),
     jitter_min: jitterMin,
@@ -129,11 +176,63 @@ function mergeSettings(row) {
     timezone: validTimezone(r.timezone) ? r.timezone : DEFAULT_SETTINGS.timezone,
     ai_prompt: typeof r.ai_prompt === 'string' ? r.ai_prompt.slice(0, 2000) : DEFAULT_SETTINGS.ai_prompt,
     import_batch_size: require('./importWindow.cjs').normalizeBatchSize(r.import_batch_size),
+    ai_frames: clampInt(r.ai_frames, 1, 3, DEFAULT_SETTINGS.ai_frames),
+    ai_caption_mode: validCaptionMode(r.ai_caption_mode),
+    jitter_big_min: clampInt(r.jitter_big_min, 0, 60, DEFAULT_SETTINGS.jitter_big_min),
+    jitter_big_max: clampInt(r.jitter_big_max, 0, 60, DEFAULT_SETTINGS.jitter_big_max),
+    jitter_big_pct: clampInt(r.jitter_big_pct, 0, 100, DEFAULT_SETTINGS.jitter_big_pct),
+    daily_page_cap: nullableInt(r.daily_page_cap, 0, 20),
   };
+  // A jitter range is only meaningful ordered, and the two tiers are one ruler: the big window
+  // cannot sit below the small one it is drawn instead of.
+  if (out.jitter_big_max < out.jitter_big_min) {
+    const swap = out.jitter_big_min;
+    out.jitter_big_min = out.jitter_big_max;
+    out.jitter_big_max = swap;
+  }
+  if (out.jitter_big_min < out.jitter_max) {
+    // A big tier that overlaps the small one is not "big", so the window is SHIFTED up rather
+    // than clamped at both ends. Clamping a 10-15 tier against a small tier that reaches 20
+    // would collapse it to one fixed offset and silently take the randomness out of the tier the
+    // owner added it for; sliding the same 5-minute width up to 20-25 keeps what they asked for.
+    const deficit = out.jitter_max - out.jitter_big_min;
+    out.jitter_big_min = Math.min(60, out.jitter_big_min + deficit);
+    out.jitter_big_max = Math.min(60, Math.max(out.jitter_big_max + deficit, out.jitter_big_min));
+  }
+  return out;
 }
 
 function minutesToMs(m) { return m * 60 * 1000; }
 function randInt(a, b) { return Math.floor(Math.random() * (b - a + 1)) + a; }
+
+// How far a slot is allowed to move, in either direction.
+//
+// Two tiers, because one range cannot make a shape that is irregular without being random:
+// 85% of posts nudge by the small window the owner set (2-3 minutes), and `jitter_big_pct` of
+// them jump by the big one (10-15). A single ±15-minute range would look, to anything watching
+// the page, like a 15-minute-wider version of the same clockwork; a mixture of two scales is
+// what a person glancing at their phone actually produces.
+//
+// The sign is the part that matters most. `slot + randInt(0, 15) * 60000` - what this did
+// before - never moves a post earlier than its round time, so 12:00 became "12:00 to 12:15" and
+// the mode of the distribution stayed exactly on the hour. Half of all posts now land before
+// their slot.
+//
+// Sub-minute scatter is included so that no post ever lands on a whole minute at all. `rnd` is
+// injectable because a planner that cannot be seeded cannot be tested for its distribution.
+function jitterOffsetMs(s, rnd = Math.random) {
+  const big = s.jitter_big_pct > 0 && s.jitter_big_max > 0 && rnd() * 100 < s.jitter_big_pct;
+  const tier = big ? [s.jitter_big_min, s.jitter_big_max] : [s.jitter_min || 0, s.jitter_max || 0];
+  const [lo, hi] = tier[1] >= tier[0] ? tier : [tier[1], tier[0]];
+  // Zero means the owner asked for their exact times and gets them. The scatter below is part
+  // of the jitter, not a tax on every schedule: adding seconds to a page that set its jitter
+  // windows to zero would be this file deciding it knows better than the person who turned it
+  // off. With two tiers, "no jitter at all" is both windows at zero (or the big tier's draw at
+  // 0%), and that is what a page that never opted in gets.
+  if (hi <= 0) return 0;
+  const ms = randInt(lo, hi) * 60000 + Math.floor(rnd() * 45000);
+  return rnd() < 0.5 ? -ms : ms;
+}
 
 // Returns the offset (ms) of a timezone at a given instant: (wall-clock-as-UTC) - instant.
 function tzOffsetMs(tz, date) {
@@ -214,6 +313,7 @@ function slotsForDay(s, dow) {
 // (don't post after). Returns as many slots as fit (may be < count if endDate caps it).
 function planSchedule(s, count, now, opts = {}) {
   const tz = s.timezone || null;
+  const rnd = typeof opts.rnd === 'function' ? opts.rnd : Math.random;
   const startBoundary = opts.startDate ? new Date(opts.startDate) : now;
   const effectiveNow = startBoundary > now ? startBoundary : now;
   const endBoundary = opts.endDate ? new Date(opts.endDate) : null;
@@ -230,7 +330,18 @@ function planSchedule(s, count, now, opts = {}) {
       const [h, m] = t.split(':').map(Number);
       const slot = zonedSlot(dayObj, h, m, tz);
       if (slot > effectiveNow) {
-        let cand = new Date(slot.getTime() + randInt(s.jitter_min, s.jitter_max) * 60000);
+        const off = jitterOffsetMs(s, rnd);
+        let cand = new Date(slot.getTime() + off);
+        // A moved post has to stay on the day it was planned for. Pushed back through midnight
+        // it would land behind the backlog it is meant to follow; pushed forward through it, it
+        // is tomorrow's post arriving today. Either way the honest answer is the round slot - one
+        // time exactly on the minute is not a pattern, and a post in the wrong day is.
+        const slotDay = zonedDayParts(slot, tz);
+        const candDay = zonedDayParts(cand, tz);
+        if (candDay.date !== slotDay.date || candDay.month !== slotDay.month || candDay.year !== slotDay.year) cand = new Date(slot);
+        // Never earlier than the moment the plan was made. An overdue slot is already in the
+        // past and does not get moved further into it.
+        if (cand.getTime() <= effectiveNow.getTime()) cand = new Date(effectiveNow.getTime() + 60000);
         if (prev) {
           const minAt = prev.getTime() + minutesToMs(s.min_gap_minutes);
           if (cand.getTime() < minAt) cand = new Date(minAt);
@@ -303,4 +414,5 @@ module.exports = {
   validTime, validTimezone, validatePattern, validateWeeklyPattern, sortTimes,
   mergeSettings, slotsForDay, planSchedule, capacityInRange, nextFreeStart,
   zonedSlot, formatInZone, zonedDayParts,
+  DEFAULT_SETTINGS, CAPTION_MODES, validCaptionMode, clampInt, nullableInt, jitterOffsetMs,
 };

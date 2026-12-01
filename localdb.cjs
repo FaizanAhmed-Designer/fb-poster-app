@@ -424,6 +424,61 @@ const MIGRATIONS = [
     // duplicate shield that does this on a desktop reads a hash of local bytes.
     await p.query(`create index if not exists queue_page_hash_idx on queue (user_id, page_id, file_hash)`);
   },
+  async (p) => {
+    // v13 - the caption and scheduling settings the owner asked for, and the table that makes
+    // the provider's own limits visible instead of guessing at them.
+    //
+    // Additive only, and deliberately not touching `accounts`, `fb_pages` or any token column:
+    // 28 connected pages and their access tokens are the thing this database cannot be rebuilt
+    // from, so every statement below is `add column if not exists` or `create table if not
+    // exists`, each of which is a no-op on a row it should not affect and re-runs clean.
+    //
+    // `ai_frames` defaults to 1 rather than 3 because the provider bills a flat 2048 tokens per
+    // image whoever the picture is: three frames is ~7,400 tokens against an 8,000 token/minute
+    // ceiling, which is one caption per minute and a folder import against a 200,000 token/day
+    // budget. It is per-page and it is in Settings, so an owner who wants three can have three.
+    await p.query(`alter table page_settings add column if not exists ai_frames int not null default 1`);
+    // 'vision' | 'custom' | 'off'. The default is what every page does today.
+    await p.query(`alter table page_settings add column if not exists ai_caption_mode text not null default 'vision'`);
+    // The second, rarer jitter tier: most posts move by a couple of minutes, some by ten to
+    // fifteen, so the spread of post times is not itself a pattern.
+    await p.query(`alter table page_settings add column if not exists jitter_big_min int not null default 10`);
+    await p.query(`alter table page_settings add column if not exists jitter_big_max int not null default 15`);
+    // How often the big tier is drawn, out of 100.
+    await p.query(`alter table page_settings add column if not exists jitter_big_pct int not null default 15`);
+    // A hard per-page daily ceiling. NULL means "whatever reels_per_day says"; the point of the
+    // column is that the cap is enforced at post time, not only at planning time, so "Post Now"
+    // and "Post All" cannot walk a page past it.
+    await p.query(`alter table page_settings add column if not exists daily_page_cap int`);
+
+    // One row per model, holding the last thing the provider said about its own limits. This is
+    // what lets Settings answer "why is there no caption" with a number instead of "the AI
+    // service did not answer", and it is a NEW table, so the migration cannot disturb a single
+    // existing row.
+    await p.query(`create table if not exists ai_budget (
+      model text primary key,
+      kind text not null default 'none',
+      http_status int not null default 0,
+      message text not null default '',
+      limit_tokens int,
+      remaining_tokens int,
+      daily_limit_tokens int,
+      daily_used_tokens int,
+      resets_at timestamptz,
+      seen_at timestamptz not null default now()
+    )`);
+  },
+  async (p) => {
+    // v14 - the AI daily budget figures survive a good answer.
+    //
+    // The provider only ever states its daily ceiling inside a 429, so a successful caption answer
+    // carries no daily numbers. Storing that answer as a complete row replaced the daily columns
+    // with nulls and Settings went blank at exactly the moment the owner resumed posting. One new
+    // nullable column, on a table this app created for itself: no existing row is touched, no
+    // existing column changes meaning, and `accounts`, `fb_pages` and every access token are not
+    // named here at all.
+    await p.query(`alter table ai_budget add column if not exists daily_seen_at timestamptz`);
+  },
 ];
 
 async function runMigrations(pool) {

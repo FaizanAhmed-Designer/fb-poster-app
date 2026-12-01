@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
-const { usageInWindow, antiBurstWaitMs, ANTI_BURST_MIN_MS, LIMIT, BLOCK_AT, HOURLY_LIMIT, WINDOW_MS, HOUR_MS, postDecision } = require('../limits.cjs');
+const { usageInWindow, antiBurstWaitMs, ANTI_BURST_MIN_MS, GLOBAL_SPACING_MS, LIMIT, BLOCK_AT, HOURLY_LIMIT, WINDOW_MS, HOUR_MS, postDecision, postedOnZonedDay, pageDailyCapOf } = require('../limits.cjs');
 
 test('usageInWindow counts only posts within the window', () => {
   const now = Date.parse('2026-08-19T12:00:00Z');
@@ -167,4 +167,92 @@ test('postDecision simulation: 50 backlogged videos never exceed hourly or daily
     assert.ok(in24h <= limit24h, `daily cap exceeded: ${in24h}`);
   }
   assert.ok(posts.length > 0);
+});
+
+// ---------------------------------------------------------------- the page's own day
+
+// "Only 3 videos per page per day" is a promise about a DAY, and a rolling 24-hour window is
+// not one. Three reels at 23:00, 23:20 and 23:40 Monday are still inside Tuesday's window, so
+// a rolling count gives the owner two posts Monday and none Tuesday and cannot explain why.
+test('postedOnZonedDay counts the page\'s own calendar day, not a rolling 24 hours', () => {
+  const tz = 'Europe/London';
+  // August, so BST: 22:00Z is 23:00 local. The three posts are 23:00, 23:20 and 23:40 on Monday.
+  const mondayLate = ['2026-08-03T22:00:00Z', '2026-08-03T22:20:00Z', '2026-08-03T22:40:00Z'];
+  const nowTuesdayMorning = Date.parse('2026-08-04T09:00:00Z');
+  assert.equal(postedOnZonedDay(mondayLate, nowTuesdayMorning, tz), 0,
+    'three posts made an hour before local midnight are not Tuesday\'s three posts');
+  assert.equal(postedOnZonedDay(mondayLate, Date.parse('2026-08-03T22:50:00Z'), tz), 3,
+    'and they are Monday\'s, in full');
+  assert.equal(postedOnZonedDay([...mondayLate, '2026-08-04T08:00:00Z'], nowTuesdayMorning, tz), 1);
+  // Local midnight, not the UTC hour: 23:30Z on the 4th is 19:30 EDT on the 4th, so a "now" on
+  // the 5th must not count it, and a "now" on the 4th must.
+  assert.equal(postedOnZonedDay(['2026-08-04T23:30:00Z'], Date.parse('2026-08-05T09:00:00Z'), 'America/New_York'), 0);
+  assert.equal(postedOnZonedDay(['2026-08-04T23:30:00Z'], Date.parse('2026-08-04T23:00:00Z'), 'America/New_York'), 1);
+  for (const junk of [null, undefined, [], ['not a date'], [NaN]]) {
+    assert.equal(postedOnZonedDay(junk, nowTuesdayMorning, tz), 0, 'garbage counts as nothing, never as a crash');
+  }
+  assert.equal(postedOnZonedDay(['2026-08-03T12:00:00Z'], Date.parse('2026-08-03T13:00:00Z'), null), 1,
+    'no timezone is the machine\'s own day, which is what a desktop without a setting has');
+});
+
+test('the page cap is the owner\'s override when they set one, and their own plan when they did not', () => {
+  assert.equal(pageDailyCapOf({ reels_per_day: 3 }), 3, 'no explicit cap: the number of slots they plan is the number they get');
+  assert.equal(pageDailyCapOf({ reels_per_day: 4, daily_page_cap: 3 }), 3, 'an override below the plan binds');
+  assert.equal(pageDailyCapOf({ reels_per_day: 1, daily_page_cap: 5 }), 5, 'and above it does not silently cut planning short');
+  assert.equal(pageDailyCapOf({ reels_per_day: 2, daily_page_cap: null }), 2);
+  assert.equal(pageDailyCapOf({ reels_per_day: 2, daily_page_cap: undefined }), 2);
+  assert.equal(pageDailyCapOf({ reels_per_day: 2, daily_page_cap: '' }), 2,
+    'a cleared box is "no override", not zero - Number(null) is 0 and 0 is a legal cap here');
+  assert.equal(pageDailyCapOf({ reels_per_day: 2, daily_page_cap: 0 }), 0, 'a page parked on purpose is a 0-cap page, not an unconfigured one');
+  assert.equal(pageDailyCapOf({}), 3, 'a settings row with neither is the app default, not "unlimited"');
+  assert.equal(pageDailyCapOf({ daily_page_cap: 'three' }), 3, 'a garbage override falls back to the default rather than to zero');
+  assert.equal(pageDailyCapOf({ daily_page_cap: 999 }), 20, 'and it is bounded, because an unbounded cap is not a cap');
+});
+
+const OK_LIMITS = { used24h: 0, limit24h: LIMIT, used1h: 0, limit1h: HOURLY_LIMIT };
+
+test('a page at its own daily count is refused before any account ceiling is mentioned', () => {
+  const d = postDecision({ ...OK_LIMITS, usedToday: 3, pageCap: 3, now: 1000 });
+  assert.equal(d.allowed, false);
+  assert.equal(d.reason, 'page_daily_cap');
+  assert.equal(d.pageCap, 3, 'the number the UI prints comes back with the refusal');
+  // The ordering is the point. At 5 posts of a 30/day account the honest sentence is about the
+  // page, and a "daily limit" refusal there is a false statement about the owner's account.
+  assert.equal(postDecision({ ...OK_LIMITS, used24h: 5, usedToday: 3, pageCap: 3, now: 1000 }).reason, 'page_daily_cap');
+  // Under the cap, nothing changes for every caller that never passed these fields.
+  assert.equal(postDecision({ ...OK_LIMITS, now: 1000 }).reason, 'ok');
+  assert.equal(postDecision({ ...OK_LIMITS, usedToday: 2, pageCap: 3, now: 1000 }).reason, 'ok');
+  assert.equal(postDecision({ ...OK_LIMITS, usedToday: undefined, pageCap: undefined, now: 1000 }).reason, 'ok',
+    'an absent cap is no cap at all, not a zero one');
+});
+
+test('two pages of one account cannot publish at the same moment', () => {
+  assert.ok(GLOBAL_SPACING_MS > 0, 'the cross-page gap is on by default - 28 pages behind one IP is this install');
+  const now = 10_000_000;
+  // A different page posted 90 seconds ago. `lastPostAt` (this page's own) is old, so only the
+  // global timestamp can see it.
+  const d = postDecision({ ...OK_LIMITS, lastPostAt: now - 60 * 60_000, globalLastPostAt: now - 90_000, now });
+  assert.equal(d.allowed, false);
+  assert.equal(d.reason, 'ip_spacing');
+  assert.ok(d.waitMs > 0 && d.waitMs <= GLOBAL_SPACING_MS, JSON.stringify(d));
+  assert.equal(postDecision({ ...OK_LIMITS, lastPostAt: now - 60 * 60_000, globalLastPostAt: now - GLOBAL_SPACING_MS - 1, now }).reason, 'ok');
+  assert.equal(postDecision({ ...OK_LIMITS, lastPostAt: now - 60 * 60_000, now }).reason, 'ok',
+    'and no global timestamp at all is a first post, not a wait of the whole spacing');
+  // anti_burst is the per-page rule and stays the more specific answer when both bite.
+  assert.equal(postDecision({ ...OK_LIMITS, lastPostAt: now - 1000, globalLastPostAt: now - 1000, now }).reason, 'anti_burst');
+});
+
+test('a page cap refusal explains itself in the number the owner set', () => {
+  // The route contract: 409 plus the two counts, so the client can offer the override instead
+  // of printing a paragraph. Asserted against the source because server.cjs has no exports.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.cjs'), 'utf8');
+  assert.match(server, /e\.pageDailyCap[\s\S]{0,220}usedToday[\s\S]{0,120}pageCap/);
+  assert.match(server, /status\(409\)\.json\(\{ error: e\.message, pageDailyCap/, 'not a 400 - the client must be able to tell a choice from a mistake');
+  const sched = fs.readFileSync(path.join(__dirname, '..', 'scheduler.cjs'), 'utf8');
+  assert.match(sched, /err\.pageDailyCap = true/);
+  assert.match(sched, /err\.ipSpacing = true/);
+  assert.match(sched, /postNow\(rowId, \{ force = false \} = \{\}\)/, 'the escape hatch is a named parameter, not a flag on the row');
+  assert.match(sched, /pageGuard\(row, \{ force: opts\.force === true \}\)/, 'and it is threaded to the one guard it releases');
 });

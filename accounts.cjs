@@ -1,7 +1,7 @@
 const { pool } = require('./localdb.cjs');
 const { resolvePageToken } = require('./fb.cjs');
 const { resolveApiKey } = require('./aicaption.cjs');
-const { mergeSettings, validatePattern, validateWeeklyPattern, validTimezone, validModelId, DEFAULT_SETTINGS } = require('./scheduling.cjs');
+const { mergeSettings, validatePattern, validateWeeklyPattern, validTimezone, validModelId, validCaptionMode, clampInt, nullableInt, DEFAULT_SETTINGS } = require('./scheduling.cjs');
 
 const LOCAL_USER = 'local-user';
 
@@ -204,7 +204,10 @@ async function savePageSettings(pageId, body, userId = LOCAL_USER) {
   const pattern = validatePattern(body.pattern);
   if (!pattern) throw new Error('Pattern required — at least one valid time like 12:00');
   const jitterMin = Math.min(120, Math.max(0, Number(body.jitter_min) || 0));
-  const s = {
+  // Normalised through mergeSettings, the same function every READ goes through, rather than
+  // clamped a second time here. Two copies of a range are how a saved value and a scheduled
+  // value drift apart, and the drift only shows up as a page posting at the wrong time.
+  const s = mergeSettings({
     reels_per_day: Math.min(4, Math.max(1, Number(body.reels_per_day) || 3)),
     min_gap_minutes: Math.min(240, Math.max(60, Number(body.min_gap_minutes) || 120)),
     jitter_min: jitterMin,
@@ -227,10 +230,23 @@ async function savePageSettings(pageId, body, userId = LOCAL_USER) {
     timezone: validTimezone(body.timezone) ? body.timezone : DEFAULT_SETTINGS.timezone,
     ai_prompt: typeof body.ai_prompt === 'string' ? body.ai_prompt.slice(0, 2000) : '',
     import_batch_size: require('./importWindow.cjs').normalizeBatchSize(body.import_batch_size),
-  };
+    // How many decoded frames go to the model. The provider bills a flat 2048 tokens per image,
+    // so this is the difference between a folder import fitting in a day's budget and one that
+    // spends its whole budget before the third clip.
+    ai_frames: clampInt(body.ai_frames, 1, 3, DEFAULT_SETTINGS.ai_frames),
+    // 'vision' reads the clip, 'custom' writes from the owner's own prompt without looking at it,
+    // 'off' asks nothing of anyone. Anything else is 'vision' - a page cannot be left in a mode
+    // this app does not implement.
+    ai_caption_mode: validCaptionMode(body.ai_caption_mode),
+    jitter_big_min: clampInt(body.jitter_big_min, 0, 60, DEFAULT_SETTINGS.jitter_big_min),
+    jitter_big_max: clampInt(body.jitter_big_max, 0, 60, DEFAULT_SETTINGS.jitter_big_max),
+    jitter_big_pct: clampInt(body.jitter_big_pct, 0, 100, DEFAULT_SETTINGS.jitter_big_pct),
+    // Explicit null clears the override and puts the page back under its own reels_per_day.
+    daily_page_cap: nullableInt(body.daily_page_cap, 0, 20),
+  });
   await pool.query(
-    `insert into page_settings (user_id, page_id, reels_per_day, min_gap_minutes, jitter_min, jitter_max, pattern, auto_schedule, ai_enabled, ai_model, ai_vision_model, delete_after_post, weekly_enabled, weekly_pattern, sync_folder, timezone, ai_prompt, import_batch_size, updated_at)
-     values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18, now())
+    `insert into page_settings (user_id, page_id, reels_per_day, min_gap_minutes, jitter_min, jitter_max, pattern, auto_schedule, ai_enabled, ai_model, ai_vision_model, delete_after_post, weekly_enabled, weekly_pattern, sync_folder, timezone, ai_prompt, import_batch_size, ai_frames, ai_caption_mode, jitter_big_min, jitter_big_max, jitter_big_pct, daily_page_cap, updated_at)
+     values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24, now())
      on conflict (user_id, page_id) do update set
        reels_per_day = excluded.reels_per_day,
        min_gap_minutes = excluded.min_gap_minutes,
@@ -248,11 +264,18 @@ async function savePageSettings(pageId, body, userId = LOCAL_USER) {
        timezone = excluded.timezone,
        ai_prompt = excluded.ai_prompt,
        import_batch_size = excluded.import_batch_size,
+       ai_frames = excluded.ai_frames,
+       ai_caption_mode = excluded.ai_caption_mode,
+       jitter_big_min = excluded.jitter_big_min,
+       jitter_big_max = excluded.jitter_big_max,
+       jitter_big_pct = excluded.jitter_big_pct,
+       daily_page_cap = excluded.daily_page_cap,
        updated_at = now()`,
     [userId, pageId, s.reels_per_day, s.min_gap_minutes, s.jitter_min, s.jitter_max, JSON.stringify(s.pattern),
      s.auto_schedule, s.ai_enabled, s.ai_model, s.ai_vision_model, s.delete_after_post, s.weekly_enabled,
      s.weekly_pattern ? JSON.stringify(s.weekly_pattern) : null, s.sync_folder, s.timezone, s.ai_prompt,
-     s.import_batch_size]
+     s.import_batch_size, s.ai_frames, s.ai_caption_mode, s.jitter_big_min, s.jitter_big_max,
+     s.jitter_big_pct, s.daily_page_cap]
   );
   return s;
 }

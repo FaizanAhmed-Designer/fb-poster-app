@@ -91,21 +91,50 @@ test('a caption full of specifics nobody saw is rejected', () => {
     tags: ['#yacht', '#amalfi', '#luxury', '#travel', '#ocean'],
   });
   assert.equal(r.ok, false);
-  assert.ok(r.reasons.some(x => /supported by what it saw/i.test(x)), JSON.stringify(r.reasons));
+  // Both halves are named: the fabricated NAMES, and the fact that nothing in the caption is
+  // a thing from the frames. The old single "only 3 of 11 words" sentence described neither.
+  assert.ok(r.reasons.some(x => /claims .*Amalfi.*Mario/i.test(x)), JSON.stringify(r.reasons));
+  assert.ok(r.reasons.some(x => /not about what it saw/i.test(x)), JSON.stringify(r.reasons));
+  // And the reel still gets a caption: the observation itself, which cannot be a fabrication.
+  assert.equal(r.repaired.caption, SEEN);
+  assert.ok(r.repaired.notes.some(n => /posted what it saw/i.test(n)), JSON.stringify(r.repaired.notes));
 });
 
-test('tags must come from the observation and stay inside 3 to 5', () => {
+// The contract change this whole task exists for. A hashtag the frames do not support used to
+// delete the caption beside it: "tag #mud is not in what it saw" was the reason the owner saw,
+// and what the reel lost was every word the model had written about the clip it saw correctly.
+test('a bad hashtag costs the hashtag, never the caption', () => {
+  const caption = 'A golden retriever puppy at sunset on the wide beach.';
+  const r = G.checkGrounding({ seen: SEEN, caption, tags: ['#puppy', '#mud', '#grassland'] });
+  assert.equal(r.ok, true, `the caption is honest about the frames: ${JSON.stringify(r.reasons)}`);
+  assert.ok(!r.repaired.tags.includes('#mud'), 'what is not in the observation is not posted');
+  assert.ok(!r.repaired.tags.includes('#grassland'), 'nor is the second invention');
+  assert.ok(r.repaired.tags.includes('#puppy'), 'what is backed survives');
+  assert.ok(r.repaired.notes.some(n => /dropped #mud, #grassland/i.test(n)), JSON.stringify(r.repaired.notes));
+  assert.equal(r.repaired.caption, caption, 'and the caption is untouched by any of it');
+
+  // The floor is met from the observation rather than from an invention.
+  assert.ok(r.repaired.tags.length >= G.MIN_TAGS, `topped up to the floor: ${JSON.stringify(r.repaired.tags)}`);
+  assert.ok(r.repaired.tags.length <= G.MAX_TAGS, `never past the cap: ${JSON.stringify(r.repaired.tags)}`);
+});
+
+test('tags are bounded and backed by repair, and the bounds are reported as notes', () => {
+  // Too few: not a refusal, a top-up from the observation.
   const shortTags = G.checkGrounding({ seen: SEEN, caption: 'a golden retriever puppy at sunset on the beach', tags: ['#dog'] });
-  assert.equal(shortTags.ok, false);
-  assert.ok(shortTags.reasons.some(x => /at least 3/.test(x)), JSON.stringify(shortTags.reasons));
+  assert.equal(shortTags.ok, true, JSON.stringify(shortTags.reasons));
+  assert.equal(shortTags.repaired.tags.length, G.MIN_TAGS, JSON.stringify(shortTags.repaired.tags));
 
+  // Too many: trimmed to the cap, and the owner is told how many arrived.
   const manyTags = G.checkGrounding({ seen: SEEN, caption: 'a golden retriever puppy at sunset', tags: ['#puppy', '#beach', '#sunset', '#sea', '#sand', '#dog'] });
-  assert.equal(manyTags.ok, false);
-  assert.ok(manyTags.reasons.some(x => /no more than 5/.test(x)), JSON.stringify(manyTags.reasons));
+  assert.equal(manyTags.ok, true, JSON.stringify(manyTags.reasons));
+  assert.equal(manyTags.repaired.tags.length, G.MAX_TAGS, JSON.stringify(manyTags.repaired.tags));
+  assert.ok(manyTags.repaired.notes.some(n => /sent 6 hashtags and the cap is 5/.test(n)), JSON.stringify(manyTags.repaired.notes));
 
+  // Invented: named in the note, absent from the post.
   const invented = G.checkGrounding({ seen: SEEN, caption: 'a golden retriever puppy at sunset', tags: ['#puppy', '#beach', '#italy'] });
-  assert.equal(invented.ok, false);
-  assert.ok(invented.reasons.some(x => /not in what it saw/.test(x)), JSON.stringify(invented.reasons));
+  assert.equal(invented.ok, true, JSON.stringify(invented.reasons));
+  assert.ok(invented.repaired.notes.some(n => /#italy/.test(n) && /not in what it saw/.test(n)), JSON.stringify(invented.repaired.notes));
+  assert.ok(!invented.repaired.tags.includes('#italy'));
 });
 
 test('an empty or absurdly long caption is rejected', () => {
@@ -176,20 +205,26 @@ test('assembleCaption bounds the hashtag wall itself, not only checkGrounding', 
 // fails until the finding it names is fixed.
 // ---------------------------------------------------------------------------
 
-test('repeating an invented word does not buy support', () => {
-  // Important 1. `support` counted every *occurrence* of a caption word against the
-  // number of *distinct* unmatched words, so saying "Yacht" three times raised the
-  // score without adding evidence. The same eleven words, unrepeated, were already
-  // rejected - which is the proof the gate was being defeated by repetition alone.
+test('repeating an invented name does not make it observed', () => {
+  // Important 1, restated for the gate that replaced the 50% floor. The old bug was that
+  // `support` counted every *occurrence* against the number of *distinct* unmatched words, so
+  // saying "Yacht" three times raised the score without adding evidence. Repetition is still
+  // worthless: a name that appears four times and was never in the frames is still a name
+  // that was never in the frames, and the caption is still replaced rather than trimmed.
   const invented = ['Yacht', 'Amalfi', 'luxury', 'captain', 'Mario', 'dusk', 'travel', 'ocean', 'golden', 'retriever', 'puppy'];
   const repeated = [...invented.slice(0, 8), ...invented.slice(0, 8), ...invented.slice(0, 8), ...invented.slice(8)].join(' ');
   const r = G.checkGrounding({ seen: SEEN, caption: repeated, tags: ['#puppy', '#beach', '#sunset'] });
   assert.equal(r.ok, false, 'a fiction caption must not pass just because its words repeat');
-  // and the reason printed to the owner has to state a true count: Task 6 surfaces it
-  // and Task 8 audits it. 19 of 27 is a lie; 3 of 11 is the real support.
-  const reason = r.reasons.find(x => /supported by what it saw/i.test(x));
+  // The reason names the inventions rather than reporting a score the owner cannot act on.
+  const reason = r.reasons.find(x => /claims/i.test(x));
   assert.ok(reason, JSON.stringify(r.reasons));
-  assert.match(reason, /only 3 of 11\b/, reason);
+  assert.match(reason, /Amalfi/, reason);
+  assert.match(reason, /Mario/, reason);
+  // "golden retriever puppy" IS observed, so this caption passes the subject check and fails
+  // only on the names - which is why the repair replaces it wholesale instead of trimming it:
+  // trimming would keep the fabrications and drop the honest words around them.
+  assert.equal(r.repaired.caption, SEEN, 'the observation is what gets posted, not the fiction');
+  assert.ok(!/Amalfi|Mario/i.test(r.repaired.caption));
 });
 
 test('plural and inflected tags are the observed thing, not an invention', () => {
@@ -223,23 +258,29 @@ test('the caption gate reads inflected forms too, which is what its comment prom
 test('a compound tag has to be made entirely of observed things', () => {
   // Important 3. The five-character prefix rule was the mirror image of finding 2:
   // any tag that *begins* with an observed word survived, and then `assembleCaption`
-  // put it verbatim into the posted tag line. The unobserved half is the claim.
+  // put it verbatim into the posted tag line. The unobserved half is the claim - so it is
+  // still refused. What changed is the consequence: the tag goes, the caption stays.
   const villa = G.checkGrounding({
     seen: SEEN,
     caption: 'a golden retriever puppy at sunset on the beach',
     tags: ['#beachfrontvilla', '#sunsetvibes', '#puppy'],
   });
-  assert.equal(villa.ok, false);
-  assert.ok(villa.reasons.some(x => /beachfrontvilla/.test(x)), JSON.stringify(villa.reasons));
-  assert.ok(villa.reasons.some(x => /sunsetvibes/.test(x)), JSON.stringify(villa.reasons));
+  assert.equal(villa.ok, true, JSON.stringify(villa.reasons));
+  assert.deepEqual(villa.repaired.tags.filter(t => /villa|vibes/.test(t)), [],
+    `the unobserved half of a compound tag is still a claim: ${JSON.stringify(villa.repaired.tags)}`);
+  const named = villa.repaired.notes.join(' ');
+  assert.ok(named.includes('#beachfrontvilla'), named);
+  assert.ok(named.includes('#sunsetvibes'), named);
 
-  // Both halves observed is not a claim about anything nobody saw.
+  // Both halves observed is not a claim about anything nobody saw, so it is kept as written.
   const compound = G.checkGrounding({
     seen: SEEN,
     caption: 'a golden retriever puppy at sunset on the beach',
     tags: ['#sunsetbeach', '#goldenretriever', '#puppy'],
   });
   assert.equal(compound.ok, true, JSON.stringify(compound.reasons));
+  assert.deepEqual(compound.repaired.tags, ['#sunsetbeach', '#goldenretriever', '#puppy']);
+  assert.equal(compound.repaired.changed, false, 'nothing had to be fixed, and the result says so');
 });
 
 test('the owner note cannot be padded into a licence for anything', () => {
@@ -256,7 +297,8 @@ test('the owner note cannot be padded into a licence for anything', () => {
     ownerNote: spam,
   });
   assert.equal(clean.ok, false, 'words past the cap must not become evidence');
-  assert.ok(clean.reasons.some(x => /supported by what it saw/i.test(x)), JSON.stringify(clean.reasons));
+  assert.ok(clean.reasons.some(x => /not about what it saw/i.test(x)), JSON.stringify(clean.reasons));
+  assert.ok(clean.reasons.some(x => /claims .*Amalfi/i.test(x)), JSON.stringify(clean.reasons));
 
   // same for the custom prompt box: it is bounded here, not trusted downstream
   const p = G.buildVisionPrompt({ pageName: 'P', frameCount: 1, ownerNote: spam, customPrompt: `${filler} never invent a location` });
@@ -311,16 +353,21 @@ test('a caption of nothing but filler words is not a grounded caption', () => {
 });
 
 test('every invented tag is named, not just the first', () => {
-  // Minor 8. `break` stopped at the first offender, so the reason Task 6 shows and
-  // Task 8 audits described one of three inventions and implied the others were fine.
+  // Minor 8. `break` stopped at the first offender, so the note the owner reads described one
+  // of three inventions and implied the others were fine. They now live in `repaired.notes`
+  // rather than in `reasons` - a tag is not a verdict - but they still all have to be listed,
+  // and none of them may reach the posted line.
   const r = G.checkGrounding({
     seen: SEEN,
     caption: 'a golden retriever puppy at sunset on the beach',
     tags: ['#italy', '#yacht', '#amalfi'],
   });
-  assert.equal(r.ok, false);
-  const named = r.reasons.filter(x => /not in what it saw/.test(x)).join(' ');
+  assert.equal(r.ok, true, `the caption was honest; only its tags were not: ${JSON.stringify(r.reasons)}`);
+  const named = r.repaired.notes.join(' ');
   for (const t of ['#italy', '#yacht', '#amalfi']) assert.ok(named.includes(t), `missing ${t}: ${named}`);
+  assert.deepEqual(r.repaired.tags.filter(t => /italy|yacht|amalfi/.test(t)), [],
+    `an invention must not be posted just because it was reported: ${JSON.stringify(r.repaired.tags)}`);
+  assert.ok(r.repaired.tags.length >= G.MIN_TAGS, 'and the line is still filled to the floor from the observation');
 });
 
 test('the same hashtag twice is one hashtag, whatever case the model used', () => {
@@ -335,15 +382,17 @@ test('the same hashtag twice is one hashtag, whatever case the model used', () =
     'A golden retriever puppy at sunset.\n\n#puppy #beach #sunset');
 });
 
-test('the arriving-tag cap is a bound with a reason, and it still rejects a wall', () => {
-  // Minor 10. `slice(0, MAX_TAGS + 2)` was an untested magic +2. The +2 is there so a
-  // reply that overshoots a little still trips the "no more than 5" rule with the real
-  // number in the message, while nothing unbounded reaches checkGrounding.
+test('the arriving-tag cap is a bound, and a wall is trimmed rather than posted', () => {
+  // Minor 10. `slice(0, MAX_TAGS + 2)` was an untested magic +2. The +2 is there so a reply
+  // that overshoots still arrives whole enough for the note to state the real count, while
+  // nothing unbounded reaches checkGrounding.
   const flooded = G.normaliseParsed({ seen: SEEN, caption: 'x', tags: Array.from({ length: 40 }, (_, i) => `#tag${i}`) });
   assert.equal(flooded.tags.length, G.MAX_TAGS + 2, 'the bound exists to stop an unbounded reply being echoed');
   const r = G.checkGrounding({ seen: SEEN, caption: 'a golden retriever puppy at sunset', tags: flooded.tags });
-  assert.equal(r.ok, false);
-  assert.ok(r.reasons.some(x => /no more than 5 hashtags, got 7/.test(x)), JSON.stringify(r.reasons));
+  assert.equal(r.ok, true, `the caption was fine, and a wall of tags is no longer a reason to lose it: ${JSON.stringify(r.reasons)}`);
+  assert.ok(r.repaired.notes.some(n => /sent 7 hashtags and the cap is 5/.test(n)), JSON.stringify(r.repaired.notes));
+  assert.equal(r.repaired.tags.length, G.MIN_TAGS, JSON.stringify(r.repaired.tags));
+  assert.deepEqual(r.repaired.tags.filter(t => /^#tag\d+$/.test(t)), [], 'none of the wall is posted');
 });
 
 // ---------------------------------------------------------------------------
@@ -366,8 +415,13 @@ test('an observed word backs only its own inflections, never a neighbouring word
     caption: 'a dog on the beach at sunset with a car',
     tags: ['#dogcare', '#winning', '#dogpine', '#dogmates', '#doghate'],
   });
-  assert.equal(neighbours.ok, false);
-  const named = neighbours.reasons.filter(x => /not in what it saw/.test(x)).join(' ');
+  // The verdict changed and the soundness did not: a folded tag is dropped from the posted
+  // line rather than costing the caption beside it. What must never happen is one of these
+  // reaching `assembleCaption`, because that is the string that goes to Facebook.
+  assert.equal(neighbours.ok, true, JSON.stringify(neighbours.reasons));
+  assert.deepEqual(neighbours.repaired.tags.filter(t => /care|winning|pine|mates|hate/.test(t)), [],
+    `a folded neighbouring word is not the observed thing: ${JSON.stringify(neighbours.repaired.tags)}`);
+  const named = neighbours.repaired.notes.join(' ');
   for (const t of ['#dogcare', '#winning', '#dogpine', '#dogmates', '#doghate']) {
     assert.ok(named.includes(t), `missing ${t}: ${named}`);
   }
@@ -375,25 +429,14 @@ test('an observed word backs only its own inflections, never a neighbouring word
   // The reason `-ing` is deleted rather than guarded: folding it needs a lexicon, or it
   // folds a word onto a different one. `evening` is the progressive of a verb nobody
   // uses here, and `even` is a separate word; an observed evening must not licence it.
-  // Same shape, same refusal: `mates` is `mate` plus a plural -s, not the observed `mat`.
+  // Same shape, same drop: `mates` is `mate` plus a plural -s, not the observed `mat`.
   const ing = G.checkGrounding({
     seen,
     caption: 'a dog on the beach at sunset with a car',
     tags: ['#even', '#beach', '#sunset'],
   });
-  assert.equal(ing.ok, false, JSON.stringify(ing.reasons));
-  assert.ok(ing.reasons.some(x => /#even\b/.test(x)), JSON.stringify(ing.reasons));
-
-  // The same folding reached the caption gate, where it bought support the caption had
-  // not earned: once `care` is made into the observed `car`, three of these six words
-  // trace to the observation, which is exactly 0.5 and passes. Two of six is the truth.
-  const support = G.checkGrounding({
-    seen,
-    caption: 'sunset, beach, care, yacht, amalfi, captain',
-    tags: ['#beach', '#sunset', '#dog'],
-  });
-  assert.equal(support.ok, false, JSON.stringify(support.reasons));
-  assert.ok(support.reasons.some(x => /only 2 of 6\b/.test(x)), JSON.stringify(support.reasons));
+  assert.ok(!ing.repaired.tags.includes('#even'), JSON.stringify(ing.repaired.tags));
+  assert.ok(ing.repaired.notes.some(n => /#even\b/.test(n)), JSON.stringify(ing.repaired.notes));
 
   // and the round-1 requirement still holds, both halves of it: a plural tag is the
   // observed thing, and a compound tag still has to be made entirely of observed things.
@@ -403,13 +446,14 @@ test('an observed word backs only its own inflections, never a neighbouring word
     tags: ['#puppies', '#beaches', '#sunset'],
   });
   assert.equal(puppy.ok, true, JSON.stringify(puppy.reasons));
+  assert.deepEqual(puppy.repaired.tags, ['#puppies', '#beaches', '#sunset'], 'inflections are kept as written');
   const villa = G.checkGrounding({
     seen: 'a golden retriever puppy running through shallow sea water at sunset, wide beach',
     caption: 'A golden retriever puppy at sunset on the wide beach',
     tags: ['#puppies', '#beaches', '#beachfrontvilla'],
   });
-  assert.equal(villa.ok, false);
-  assert.ok(villa.reasons.some(x => /beachfrontvilla/.test(x)), JSON.stringify(villa.reasons));
+  assert.ok(!villa.repaired.tags.includes('#beachfrontvilla'), JSON.stringify(villa.repaired.tags));
+  assert.ok(villa.repaired.notes.some(n => /beachfrontvilla/.test(n)), JSON.stringify(villa.repaired.notes));
 });
 
 test('the owner-input clamp cuts on a word boundary, so no fragment becomes evidence', () => {
@@ -427,10 +471,11 @@ test('the owner-input clamp cuts on a word boundary, so no fragment becomes evid
     tags: ['#puppy', '#sunset', '#beach'],
     ownerNote: note,
   });
-  assert.equal(r.ok, false, 'a partial owner word is not an observed one');
-  assert.ok(r.reasons.some(x => /#beach\b/.test(x)), JSON.stringify(r.reasons));
-  assert.ok(r.reasons.some(x => /supported by what it saw/.test(x)) === false,
-    'the caption itself is still well supported; only the tag was invented');
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.ok(!r.repaired.tags.includes('#beach'), 'a partial owner word is not an observed one');
+  assert.ok(r.repaired.notes.some(n => /#beach\b/.test(n)), JSON.stringify(r.repaired.notes));
+  assert.equal(r.repaired.caption, 'A golden retriever puppy at sunset by the beach',
+    'the caption itself is still well supported; only the tag was minted from a truncated word');
 
   const p = G.buildVisionPrompt({ pageName: 'P', frameCount: 1, ownerNote: note });
   assert.ok(p.includes(pad), 'every owner word that fits whole is still quoted');
@@ -513,31 +558,38 @@ test('neutralizing is idempotent - the capped text is not re-capped forever', ()
 // no caption at all and no explanation. The owner's intent now reaches the gate, which is the
 // only place that can honour it without forking the tag rule into the caller.
 
-test('an owner who asked for no tags is not in breach of the tag floor', () => {
+test('the tag floor is filled from the observation, and an owner who asked for none gets none', () => {
   const caption = 'First time the puppy met the sea. Shallow water, sunset.';
+  // Silence about tags used to be a refusal - "needs at least 3 hashtags, got 0" - and the
+  // reel lost the caption beside it. Now the shortfall is made up from the observation.
   const floor = G.checkGrounding({ seen: SEEN, caption, tags: [] });
-  assert.equal(floor.ok, false, 'the default is unchanged: silence about tags means 3 to 5');
-  assert.match(floor.reasons.join(' '), /at least/);
+  assert.equal(floor.ok, true, JSON.stringify(floor.reasons));
+  assert.equal(floor.repaired.tags.length, G.MIN_TAGS, JSON.stringify(floor.repaired.tags));
+  assert.ok(floor.repaired.notes.some(n => /added .* from what it saw/.test(n)), JSON.stringify(floor.repaired.notes));
 
+  // The owner's own "no hashtags" is still honoured absolutely.
   const released = G.checkGrounding({ seen: SEEN, caption, tags: [], tagsRequired: false });
   assert.equal(released.ok, true, released.reasons.join('; '));
+  assert.deepEqual(released.repaired.tags, [], 'no tags asked, no tags posted');
 });
 
-test('turning the floor off does not turn the ceiling or the backing off', () => {
+test('asking for no tags means none, not a trimmed-down wall', () => {
   const caption = 'First time the puppy met the sea. Shallow water, sunset.';
   const wall = G.checkGrounding({ seen: SEEN, caption, tags: ['#puppy', '#beach', '#sea', '#sand', '#water', '#sunset'], tagsRequired: false });
-  assert.equal(wall.ok, false, 'a page that asked for none cannot be answered with six');
-  assert.match(wall.reasons.join(' '), /no more than/);
+  assert.equal(wall.ok, true, JSON.stringify(wall.reasons));
+  assert.deepEqual(wall.repaired.tags, [], 'a page that asked for none cannot be answered with six');
 
+  // An unbacked tag is not posted either - the backing rule was never the thing `tagsRequired`
+  // turned off, and honouring "none" must not become a licence to smuggle one.
   const unbacked = G.checkGrounding({ seen: SEEN, caption, tags: ['#yacht'], tagsRequired: false });
-  assert.equal(unbacked.ok, false, 'an optional tag is still checked against the observation');
-  assert.match(unbacked.reasons.join(' '), /#yacht/);
+  assert.equal(unbacked.ok, true, JSON.stringify(unbacked.reasons));
+  assert.deepEqual(unbacked.repaired.tags, [], JSON.stringify(unbacked.repaired.tags));
 });
 
 test('the caption rules are untouched by the tag ruling', () => {
   const r = G.checkGrounding({ seen: SEEN, caption: 'A luxury yacht cruise on the Amalfi Coast with Captain Mario.', tags: [], tagsRequired: false });
   assert.equal(r.ok, false);
-  assert.match(r.reasons.join(' '), /not supported by what it saw/);
+  assert.match(r.reasons.join(' '), /claims|not about what it saw/);
 });
 
 test('an owner asking for no tags is recognised in the shapes an owner actually types', () => {

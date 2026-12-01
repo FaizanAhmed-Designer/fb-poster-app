@@ -1,8 +1,15 @@
-// Talking to Groq. One module, two paths:
+// Talking to Groq. One module, three paths:
 //   - generateCaption(): the legacy text-only call. It still writes captions for callers
 //     that have no frames, but it may no longer invent a subject from a file name.
 //   - captionFromFrames(): the vision call. Up to three decoded frames go with the prompt,
 //     and every reply says which model was asked and which one answered.
+//   - captionFromPrompt(): the owner's own instructions, as a text call. No frames, no
+//     observation, no grounding gate - it is the mode that costs nothing of the vision
+//     budget, which is a separate budget from the text model's at the provider.
+//
+// The two new paths share postChat(), so a rate limit means the same thing whichever one
+// hit it. generateCaption() keeps its older retry loop: its three call sites assert on the
+// thrown error, and postChat returns errors instead of throwing them.
 //
 // The vision PROMPT is not built here. captionGrounding.buildVisionPrompt owns it, so a
 // caption and the gate that checks it are written against one set of rules; a second
@@ -12,6 +19,7 @@
 // measures the result, so it lives there and this module only calls it on text on its way
 // out. Nothing below rewrites a rule.
 const { MIN_TAGS, MAX_TAGS, neutralizeHashtagDemand } = require('./captionGrounding.cjs');
+const { readProviderLimit, describeBudget } = require('./aiBudget.cjs');
 
 const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_MODELS_URL = 'https://api.groq.com/openai/v1/models';
@@ -29,6 +37,9 @@ const MAX_IMAGES = 3;
 // A provider-said wait is honoured, not multiplied: these sleeps happen inside a batch
 // posting loop, where a provider confidently advertising "retry in 300s" for every
 // rate-limited clip would stall the whole queue. Ceiling on the WAIT, not on the retrying.
+// It applies only to the PER-MINUTE class of throttle. The per-day one is not waited out at
+// any length - postChat answers it immediately with an `ai-budget:` error, because it lifts
+// in hours and every retry spent on it is a retry the next clip cannot have.
 const MAX_RETRY_WAIT_MS = 30_000;
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -255,15 +266,98 @@ async function listModels({ apiKey, fetchImpl = fetch } = {}) {
   return (body.data || []).map(m => String(m.id)).sort();
 }
 
-// One vision call. Returns { parsed, modelUsed, modelNote } or { parsed: null,
-// error } - never a half answer, and never a different model than asked for
-// without saying which one answered.
-// `promptText` is accepted as an alias for `prompt` because the orchestrator hands the
-// built text over under that name; an empty text part would silently strip the rules the
-// caption is supposed to follow.
+// One HTTP conversation with the provider, shared by the vision path and the text path so
+// that a rate limit means the same thing whichever of them hit it. Returns a single shape:
+// { parsed, modelUsed, modelNote, error, budget } - never a half answer, and never a
+// different model than asked for without saying which one answered.
+//
+// `budget` is the provider's own rate-limit state, read on EVERY answer including the
+// successful ones, because the per-minute numbers ride along on a 200 too and the batch
+// loop paces itself from them instead of discovering the ceiling by being refused.
+async function postChat({ apiKey, model, messages, temperature, maxTokens, fetchImpl, sleepImpl, retries, fallbackModel }) {
+  let asked = model;
+  let note = '';
+  let budget = null;
+  let lastMessage = '';
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetchImpl(GROQ_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({ model: asked, messages, temperature, max_tokens: maxTokens, response_format: { type: 'json_object' } }),
+        signal: AbortSignal.timeout(75_000),
+      });
+      const body = await res.json().catch(() => ({}));
+      const msg = res.ok ? '' : String(body?.error?.message || `Groq HTTP ${res.status}`);
+      const snapshot = readProviderLimit({ status: res.status, headers: res.headers, message: msg });
+      budget = snapshot;
+      if (!res.ok) {
+        lastMessage = msg;
+        // Only a reply that says THIS MODEL IS GONE justifies asking a different one. The
+        // old pattern included a bare `model`, so any 400 or 500 whose text happened to
+        // contain that word was answered with a substitution and the real error - the one
+        // the owner could act on - never surfaced.
+        const gone = res.status === 404 || /does not exist|not found|decommissioned/i.test(msg);
+        if (gone && asked !== fallbackModel) {
+          note = `"${asked}" was not available, so "${fallbackModel}" answered instead.`;
+          asked = fallbackModel;
+          attempt = -1;   // restart the retry budget on the model that is known to exist
+          continue;       // safe: the next pass cannot re-enter this branch, asked === fallbackModel
+        }
+        // A DAILY ceiling is not a transient one. It lifts in hours, so spending three
+        // attempts and two waits on it is how a folder import used up its whole batch
+        // budget to arrive at "gave up after retries" - a sentence that hides the only
+        // fact the owner could have acted on. Answer at once, with the provider's own
+        // numbers, and let the batch stop instead of hammering.
+        if (snapshot.kind === 'per-day') {
+          return {
+            parsed: null, modelUsed: asked, modelNote: note, budget,
+            error: `ai-budget: ${describeBudget(snapshot) || msg.slice(0, 200)}`,
+          };
+        }
+        // Rate limits are the retry case. The wait is skipped on the last attempt, because
+        // there is nothing left to wait for - it would only delay the answer. And it is
+        // capped: retry-after is honoured, not multiplied by the backoff exponent up to some
+        // absurd length, because this sleep happens inside a loop over a queue of clips.
+        if (res.status === 429 || res.status === 503) {
+          if (attempt < retries) {
+            const advertised = snapshot.retryAfterMs ?? (snapshot.perMinute?.resetMs ?? null);
+            const backoff = advertised != null ? advertised : 1000 * Math.pow(2, attempt);
+            await sleepImpl(Math.min(backoff, MAX_RETRY_WAIT_MS));
+          }
+          continue;
+        }
+        return { parsed: null, error: `provider-error: ${msg.slice(0, 200)}`, modelUsed: asked, modelNote: note, budget };
+      }
+      const content = body?.choices?.[0]?.message?.content;
+      if (!content) return { parsed: null, error: 'provider-error: empty response', modelUsed: asked, modelNote: note, budget };
+      // A reply with no JSON in it is a permanent answer, not a transient one: retrying it
+      // buys three 75s timeouts to say the same thing.
+      try {
+        return { parsed: extractJson(content), modelUsed: asked, modelNote: note, budget };
+      } catch (e) {
+        return { parsed: null, error: `provider-error: ${String(e.message || e).slice(0, 200)}`, modelUsed: asked, modelNote: note, budget };
+      }
+    } catch (e) {
+      lastMessage = String(e.message || e);
+      budget = budget || readProviderLimit({ status: 0, headers: null, message: lastMessage });
+      if (attempt === retries) return { parsed: null, error: `provider-error: ${lastMessage.slice(0, 200)}`, modelUsed: asked, modelNote: note, budget };
+      await sleepImpl(1000 * Math.pow(2, attempt));
+    }
+  }
+  // Reachable only by exhausting the retry budget on a throttle. It carries the provider's
+  // own last words: "gave up after retries" on its own told the owner nothing about a daily
+  // token ceiling that had already been spent, which is what 16 of the 23 recorded caption
+  // failures on this machine actually were.
+  return {
+    parsed: null, modelUsed: asked, modelNote: note, budget,
+    error: `rate-limited: gave up after ${retries + 1} attempts${lastMessage ? ` — the AI service said: ${lastMessage.slice(0, 160)}` : ''}`,
+  };
+}
+
 async function captionFromFrames({ apiKey, model = VISION_MODEL, images = [], prompt, promptText, fetchImpl = fetch, sleepImpl = sleep, retries = 2 } = {}) {
-  if (!apiKey) return { parsed: null, error: 'no-api-key', modelNote: 'Add your Groq API key in Settings.' };
-  if (!Array.isArray(images) || !images.length) return { parsed: null, error: 'no-frames', modelNote: 'No frame could be read from the video.' };
+  if (!apiKey) return { parsed: null, error: 'no-api-key', modelNote: 'Add your Groq API key in Settings.', budget: null };
+  if (!Array.isArray(images) || !images.length) return { parsed: null, error: 'no-frames', modelNote: 'No frame could be read from the video.', budget: null };
   // Checked before anything goes out: a frame that is not a data URL is a caller mistake
   // (the frame objects instead of their .dataUrl, or an undefined entry that would be
   // dropped by JSON.stringify and leave the model answering about a video it cannot see).
@@ -274,9 +368,9 @@ async function captionFromFrames({ apiKey, model = VISION_MODEL, images = [], pr
     // arguments would otherwise print an API key fragment on screen.
     const count = images.filter(notUsable).length;
     const firstAt = images.findIndex(notUsable);
-    return { parsed: null, error: `images-not-usable: every image must be a data:image URL from frameExtract - ${count} of ${images.length} are not (first at index ${firstAt}, type ${typeof images[firstAt]}; the value is not echoed)`, modelNote: '' };
+    return { parsed: null, error: `images-not-usable: every image must be a data:image URL from frameExtract - ${count} of ${images.length} are not (first at index ${firstAt}, type ${typeof images[firstAt]}; the value is not echoed)`, modelNote: '', budget: null };
   }
-  if (images.length > MAX_IMAGES) return { parsed: null, error: `too many images - the API takes at most ${MAX_IMAGES}`, modelNote: '' };
+  if (images.length > MAX_IMAGES) return { parsed: null, error: `too many images - the API takes at most ${MAX_IMAGES}`, modelNote: '', budget: null };
   // The prompt arrives already built - by captionGrounding.buildVisionPrompt, with the
   // owner's saved instructions echoed into it. captionGrounding owns this cap now (it defines
   // MIN_TAGS/MAX_TAGS and its gate measures the result); calling it again here on arrival is
@@ -288,66 +382,38 @@ async function captionFromFrames({ apiKey, model = VISION_MODEL, images = [], pr
   if (text.neutralized.length) {
     console.warn(`[AI] capped a hashtag count in the vision prompt to ${MIN_TAGS} to ${MAX_TAGS}: ${text.neutralized.map(p => `"${p}"`).join(', ')}`);
   }
-  const messages = buildVisionMessages({ prompt: text.text, images });
-  let asked = model, note = '';
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      const res = await fetchImpl(GROQ_URL, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({ model: asked, messages, temperature: 0.7, max_tokens: 700, response_format: { type: 'json_object' } }),
-        signal: AbortSignal.timeout(75_000),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = body?.error?.message || `Groq HTTP ${res.status}`;
-        // Only a reply that says THIS MODEL IS GONE justifies asking a different one. The
-        // old pattern included a bare `model`, so any 400 or 500 whose text happened to
-        // contain that word was answered with a substitution and the real error - the one
-        // the owner could act on - never surfaced.
-        const gone = res.status === 404 || /does not exist|not found|decommissioned/i.test(msg);
-        if (gone && asked !== VISION_MODEL) {
-          note = `"${asked}" was not available, so "${VISION_MODEL}" answered instead.`;
-          asked = VISION_MODEL;
-          attempt = -1;   // restart the retry budget on the model that is known to exist
-          continue;       // safe: the next pass cannot re-enter this branch, asked === VISION_MODEL
-        }
-        // Rate limits are the retry case. The wait is skipped on the last attempt, because
-        // there is nothing left to wait for - it would only delay the answer. And it is
-        // capped: retry-after is honoured, not multiplied by the backoff exponent up to some
-        // absurd length, because this sleep happens inside a loop over a queue of clips.
-        if (res.status === 429 || res.status === 503) {
-          if (attempt < retries) {
-            const ra = (Number(res.headers && res.headers.get('retry-after')) || 1) * 1000;
-            await sleepImpl(Math.min(ra * Math.pow(2, attempt), MAX_RETRY_WAIT_MS));
-          }
-          continue;
-        }
-        return { parsed: null, error: `provider-error: ${String(msg).slice(0, 200)}`, modelUsed: asked, modelNote: note };
-      }
-      const content = body?.choices?.[0]?.message?.content;
-      if (!content) return { parsed: null, error: 'provider-error: empty response', modelUsed: asked, modelNote: note };
-      // A reply with no JSON in it is a permanent answer, not a transient one: retrying it
-      // buys three 75s timeouts to say the same thing.
-      try {
-        return { parsed: extractJson(content), modelUsed: asked, modelNote: note };
-      } catch (e) {
-        return { parsed: null, error: `provider-error: ${String(e.message || e).slice(0, 200)}`, modelUsed: asked, modelNote: note };
-      }
-    } catch (e) {
-      if (attempt === retries) return { parsed: null, error: `provider-error: ${String(e.message || e).slice(0, 200)}`, modelUsed: asked, modelNote: note };
-      await sleepImpl(1000 * Math.pow(2, attempt));
-    }
-  }
-  return { parsed: null, error: 'provider-error: gave up after retries', modelUsed: asked, modelNote: note };
+  return postChat({
+    apiKey, model, temperature: 0.7, maxTokens: 700, fetchImpl, sleepImpl, retries,
+    fallbackModel: VISION_MODEL,
+    messages: buildVisionMessages({ prompt: text.text, images }),
+  });
 }
 
-// Task 5's contract is the seven below it owns: VISION_MODEL, TEXT_MODEL,
-// RETIRED_DEFAULT_MODEL, MAX_IMAGES, buildVisionMessages, captionFromFrames, listModels.
-// neutralizeHashtagDemand is NOT here any more - it lives with the bounds it enforces, in
-// captionGrounding, and Task 5 should import it from there.
+// The custom-prompt path: a TEXT call, no images, so nothing is billed at the provider's
+// flat 2048-tokens-per-image and the account's separate text budget is the one being spent.
+// It is not a lesser version of captionFromFrames that skipped a step - it is the mode an
+// owner picks when they would rather the caption come from their own instructions than from
+// three frames, and it is the only mode that fits an account whose vision budget is small.
+// The reply has no `seen` field, because there was nothing to observe.
+async function captionFromPrompt({ apiKey, model = TEXT_MODEL, prompt, fetchImpl = fetch, sleepImpl = sleep, retries = 2 } = {}) {
+  if (!apiKey) return { parsed: null, error: 'no-api-key', modelNote: 'Add your Groq API key in Settings.', budget: null };
+  const text = neutralizeHashtagDemand(String(prompt || ''));
+  if (!text.text.trim()) return { parsed: null, error: 'no-prompt: the custom prompt is empty', modelNote: '', budget: null };
+  if (text.neutralized.length) {
+    console.warn(`[AI] capped a hashtag count in the custom prompt to ${MIN_TAGS} to ${MAX_TAGS}: ${text.neutralized.map(p => `"${p}"`).join(', ')}`);
+  }
+  return postChat({
+    apiKey, model, temperature: 0.8, maxTokens: 1200, fetchImpl, sleepImpl, retries,
+    fallbackModel: TEXT_MODEL,
+    messages: [{ role: 'user', content: text.text }],
+  });
+}
+
+// neutralizeHashtagDemand is NOT exported from here - it lives with the bounds it enforces,
+// in captionGrounding. Callers import it from there so the cap and the gate that measures its
+// result cannot drift apart.
 module.exports = {
   generateCaption, formatCaption, buildPrompt,
   VISION_MODEL, TEXT_MODEL, RETIRED_DEFAULT_MODEL, MAX_IMAGES,
-  buildVisionMessages, captionFromFrames, listModels, resolveApiKey,
+  buildVisionMessages, captionFromFrames, captionFromPrompt, listModels, resolveApiKey,
 };

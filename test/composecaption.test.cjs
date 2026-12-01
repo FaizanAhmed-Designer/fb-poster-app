@@ -12,6 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const C = require('../captionCompose.cjs');
+const G = require('../captionGrounding.cjs');
 const {
   composeCaptionForRow, runCaptionBatch, GROUND_REASONS, DEFAULT_DEPS,
   captionFramesDir, CAPTION_CLIP_BUDGET_MS, CAPTION_BATCH_BUDGET_MS, CAPTION_ROW_GAP_MS,
@@ -59,24 +60,49 @@ test('the provider error is carried through, not swallowed', async () => {
   assert.match(r.detail, /401/);
 });
 
-test('a caption the frames do not support is discarded rather than shortened', async () => {
+test('a caption the frames do not support is replaced by the observation, not thrown away', async () => {
+  // The contract that cost this feature its whole point: a fabricated caption used to be
+  // discarded along with the observation beside it, so the reel posted no text at all. The
+  // observation is the one thing on the page that cannot be a fiction, so it is what goes.
   const r = await composeCaptionForRow(ROW, SETTINGS, {
     frames: frames(),
     model: model({ ...GOOD, caption: 'Luxury yacht cruise on the Amalfi Coast with Captain Mario at dusk.', tags: ['#yacht', '#amalfi', '#luxury', '#sea'] }),
   });
-  assert.equal(r.ok, false);
-  assert.equal(r.reason, 'not-grounded');
-  assert.equal(r.caption, '', 'nothing reaches the queue that was not supported');
-  assert.equal(r.seen, GOOD.seen, 'but the observation is kept, so the owner can see what it saw');
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.reason, '');
+  assert.match(r.caption, /golden retriever puppy/, 'what it saw is what gets posted');
+  assert.ok(!/amalfi|mario|yacht/i.test(r.caption), `the fiction is gone: ${r.caption}`);
+  assert.ok(!/#(yacht|amalfi|luxury)\b/.test(r.caption), 'and none of the unbacked hashtags rides along');
+  assert.equal(r.seen, GOOD.seen);
+  assert.match(r.modelNote, /posted what it saw/i, 'the owner is told the caption was replaced, not written');
 });
 
-test('too many tags is a grounding failure, not something to trim silently', async () => {
+test('a caption nothing can rescue is still refused, and the reason is the real one', async () => {
+  // The repair is not a rubber stamp. There is still a refusal at the end of it, and it is the
+  // one case where nothing honest exists to post: an observation with no checkable words in it
+  // cannot be salvaged into a caption either, so the row keeps no text and says why.
+  const r = await composeCaptionForRow(ROW, SETTINGS, {
+    frames: frames(),
+    model: model({ seen: 'a b c', caption: 'Luxury yacht cruise on the Amalfi Coast with Captain Mario.', tags: ['#a', '#b', '#c'] }),
+  });
+  assert.equal(r.ok, false);
+  assert.equal(r.caption, '', 'nothing reaches the queue that was not supported');
+  assert.equal(r.reason, 'not-grounded');
+  assert.match(r.detail, /no observation/i, 'and it is the missing observation that is named, not the caption');
+});
+
+test('too many tags is trimmed, with the real count reported', async () => {
+  // Trimming WAS silent and that was the complaint; refusing was the second one. Now the wall
+  // comes down to the cap and the caption beside it survives intact.
   const r = await composeCaptionForRow(ROW, SETTINGS, {
     frames: frames(),
     model: model({ ...GOOD, tags: ['#puppy', '#beach', '#sunset', '#sea', '#sand', '#dog'] }),
   });
-  assert.equal(r.ok, false);
-  assert.equal(r.reason, 'not-grounded');
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.match(r.caption, /First time the puppy met the sea/);
+  const line = r.caption.split('\n\n').pop().split(' ');
+  assert.equal(line.length, 5, `the cap is 5, got ${line.length}`);
+  assert.match(r.modelNote, /6 hashtags/, 'the owner is told what the reply actually sent');
 });
 
 test('a reply with no observation cannot become a caption at all', async () => {
@@ -106,7 +132,11 @@ test('an owner note is passed into the prompt and can rescue a detail', async ()
 // purpose - a reason name must not be invented at a call site, it has to be added here, where
 // Task 6's UI mapping and Task 8's audit can see it.
 test('every reason the feature can produce is a known one', () => {
-  assert.deepEqual([...GROUND_REASONS].sort(), ['caption-timeout', 'missing-file', 'no-api-key', 'no-ffmpeg', 'no-frames', 'not-grounded', 'provider-error', 'unreadable-video'].sort());
+  assert.deepEqual([...GROUND_REASONS].sort(), [
+    'ai-budget', 'caption-off', 'caption-timeout', 'missing-file', 'no-api-key', 'no-ffmpeg',
+    'no-frames', 'no-prompt', 'no-words', 'not-grounded', 'provider-error', 'rate-limited',
+    'unreadable-video',
+  ].sort());
 });
 
 // ---------------------------------------------------------------- every other outcome
@@ -252,30 +282,35 @@ test('asking for none does not mean accepting a wall: tags the owner refused are
   assert.ok(!r.caption.includes('#'), `the model ignored the instruction, the tag line still goes: ${r.caption}`);
 });
 
-test('"no more than 5 hashtags" is a count, not a demand for none, so the floor still applies', async () => {
+test('"no more than 5 hashtags" is a count, not a demand for none, so tags are still asked for', async () => {
   const r = await composeCaptionForRow(ROW, { ...SETTINGS, ai_prompt: 'No more than 5 hashtags.' }, {
     frames: frames(),
     model: model({ ...GOOD, tags: [] }),
   });
-  assert.equal(r.ok, false);
-  assert.equal(r.reason, 'not-grounded', 'the app floor of 3 is what this owner is short of');
+  // The shortfall is made up from the observation instead of refusing the caption beside it.
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.match(r.caption, /#puppy/, JSON.stringify(r.caption));
+  assert.match(r.modelNote, /added/, 'and the owner is told the tags were not the model\'s');
 });
 
-test('an owner who said nothing still has to clear the 3-to-5 tag rule', async () => {
+test('an owner who said nothing gets a tag line made up from what was seen', async () => {
   const r = await composeCaptionForRow(ROW, SETTINGS, { frames: frames(), model: model({ ...GOOD, tags: [] }) });
-  assert.equal(r.ok, false);
-  assert.equal(r.reason, 'not-grounded');
-  assert.match(r.detail, /at least 3/i);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.ok(/#[a-z]/.test(r.caption), `the tag line is filled from the observation: ${r.caption}`);
 });
 
 test('the zero-tag ruling does not loosen the caption rule', async () => {
+  // An owner who asked for no hashtags still does not get a caption about a yacht when the
+  // frames showed a puppy. The consequence changed from "post nothing" to "post what it saw";
+  // the rule that a fabricated caption is never posted is untouched.
   const r = await composeCaptionForRow(ROW, { ...SETTINGS, ai_prompt: 'no hashtags' }, {
     frames: frames(),
     model: model({ ...GOOD, caption: 'Luxury yacht cruise on the Amalfi Coast with Captain Mario at dusk.', tags: [] }),
   });
-  assert.equal(r.ok, false);
-  assert.equal(r.reason, 'not-grounded');
-  assert.equal(r.caption, '');
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.ok(!r.caption.includes('#'), 'the owner asked for none, so none are posted');
+  assert.match(r.caption, /golden retriever puppy/, 'and it is the observation, not the fiction');
+  assert.ok(!/amalfi|mario/i.test(r.caption));
 });
 
 // ---------------------------------------------------------------- RULING-16: deadlines
@@ -414,10 +449,19 @@ test('an empty batch reports zeros instead of throwing', async () => {
 
 // The brief's `DEFAULT_CAPTION_DEPS = { frames, model }`, pinned as the whole seam: a third
 // production dependency would mean a third thing a hermetic test cannot stub.
-test('the production deps are exactly the two seams', () => {
-  assert.deepEqual(Object.keys(DEFAULT_DEPS).sort(), ['frames', 'model']);
+test('the production deps are the two vision seams, the text-only one, the measuring one and the reading one', () => {
+  assert.deepEqual(Object.keys(DEFAULT_DEPS).sort(), ['frames', 'measure', 'model', 'screen', 'textModel']);
   assert.equal(typeof DEFAULT_DEPS.frames, 'function');
   assert.equal(typeof DEFAULT_DEPS.model, 'function');
+  // `textModel` is separate from `model` rather than `model` with an empty image list, because
+  // captionFromFrames refuses an empty image list - and it must keep refusing it, or a page
+  // with no ffmpeg would silently get a caption written about a video nobody looked at.
+  assert.equal(typeof DEFAULT_DEPS.textModel, 'function');
+  // `measure` is the local mode's only ask of the outside world, and it is a fourth seam rather
+  // than a call inside the writer so the writer stays a string machine: every caption outcome in
+  // this file is tested without a decoder, and the mode that costs no tokens is the one mode with
+  // no transport dependency at all.
+  assert.equal(typeof DEFAULT_DEPS.measure, 'function');
 });
 
 // ---------------------------------------------------------------- frames get their own dir
@@ -767,7 +811,7 @@ test('an owner sentence that means "no hashtags" in the way owners type keeps it
   }
 });
 
-test('a page that asked for hashtags is still asked for 3 to 5, and still gated on them', async () => {
+test('a page that asked for hashtags is asked for 3 to 5, and given them from the observation', async () => {
   let prompt = '';
   const r = await composeCaptionForRow(ROW, SETTINGS, {
     frames: frames(),
@@ -777,8 +821,12 @@ test('a page that asked for hashtags is still asked for 3 to 5, and still gated 
     },
   });
   assert.match(prompt, /Use exactly 3 to 5 hashtags/);
-  assert.equal(r.ok, false, 'the floor is still the floor when the owner never opted out');
-  assert.equal(r.reason, 'not-grounded');
+  // The instruction and the consequence used to disagree: the prompt asked for tags, the model
+  // sent none, and the floor then deleted the caption that had arrived. The line is made up
+  // from the observation now, which is what the floor was ever trying to guarantee.
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.caption.split('\n\n').pop().split(' ').length, 3, JSON.stringify(r.caption));
+  assert.match(r.modelNote, /added/, 'the tags were the app\'s, not the model\'s, and that is said out loud');
 });
 
 test('a model note that repeats a key cannot reach the client through it', async () => {
@@ -795,6 +843,91 @@ test('a model note that repeats a key cannot reach the client through it', async
   assert.ok(!r.modelNote.includes(secret), `modelNote goes straight to the client: ${r.modelNote}`);
   assert.ok(!/gsk_/.test(r.modelNote), r.modelNote);
   assert.ok(r.modelNote.length <= 400, `and it is bounded like every other string the queue renders (${r.modelNote.length})`);
+});
+
+// The handler is a browser closure, so the convention above asserts on its text. That convention
+// has a blind spot: a reference to a variable that does not exist reads as perfectly good words.
+// Extracting the handler and calling it with its bindings supplied makes the same mistake throw
+// here that it throws in the browser, which is the only way to prove the refusal toast is built
+// from what the route actually answered. The text compiled below is this repo's own client file
+// read off disk - nothing from outside the repository reaches `new Function`.
+async function pressCaption({ response, engine = 'ai', boxText = '', source, answer = true }) {
+  const appjs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const at = appjs.indexOf('const askCaption =');
+  const end = appjs.indexOf('const aiBtn =', at);
+  assert.ok(at > -1 && end > at, 'the per-row caption handler exists and has a real end');
+  const calls = [];
+  const toasts = [];
+  const asks = [];
+  const btn = { disabled: false, textContent: '' };
+  const ta = { value: boxText };
+  const row = {
+    dataset: { id: '17', source },
+    querySelector: (sel) => (sel === '[data-field=caption]' ? ta
+      : sel === '[data-act=freecap]' || sel === '[data-act=ai]' ? btn : null),
+  };
+  const factory = new Function('row', 'id', 'api', 'showToast', 'confirm', 'state', 'captionRefusalMessage', 'refreshQueue',
+    `${appjs.slice(at, end)}; return askCaption;`);
+  const askCaption = factory(row, '17',
+    async (url, opts) => { calls.push([url, opts && opts.body]); return response; },
+    (msg, kind) => toasts.push([msg, kind]),
+    (question) => { asks.push(question); return answer; },
+    { currentPageId: 'p1' },
+    (r) => `why:${r && r.reason}`,
+    () => {});
+  await askCaption(engine)();
+  return { calls, toasts, asks, box: ta.value, btn };
+}
+
+test('a refused caption is explained with the reason the route sent', async () => {
+  const out = await pressCaption({ response: { ok: false, saved: false, reason: 'no-words' } });
+  assert.equal(out.toasts.length, 1, `one toast, and it is: ${JSON.stringify(out.toasts)}`);
+  assert.equal(out.toasts[0][1], 'warning', 'a refusal is not a success');
+  assert.equal(out.toasts[0][0], 'why:no-words',
+    'the sentence comes from the answer body - the client has nothing else that knows the reason');
+  assert.equal(out.box, '', 'and a refusal writes nothing into the caption box');
+});
+
+test('a caption that saved is put in the box and toasted as the engine that wrote it', async () => {
+  const out = await pressCaption({ response: { ok: true, saved: true, caption: 'Written on the PC' }, engine: 'free' });
+  assert.equal(out.box, 'Written on the PC');
+  assert.equal(out.toasts.length, 1);
+  assert.equal(out.toasts[0][1], 'success');
+  assert.match(out.toasts[0][0], /no credits/, 'the free press says it spent nothing');
+});
+
+test('a line the owner typed is not replaced without asking, and Cancel keeps it', async () => {
+  const out = await pressCaption({
+    response: { ok: true, saved: true, caption: 'Written on the PC' },
+    boxText: 'What I saw in the clip', source: 'owner', answer: false,
+  });
+  assert.equal(out.asks.length, 1, 'the replace is said out loud before it happens');
+  assert.equal(out.calls.length, 0, 'and Cancel means the request is never made - no credits spent, no work done');
+  assert.equal(out.box, 'What I saw in the clip', 'the owner keeps their line');
+  assert.equal(out.toasts.length, 0, 'a Cancel is not an event worth a toast');
+});
+
+test('text written by either engine is replaced without a question', async () => {
+  for (const source of ['local', 'vision', '']) {
+    const out = await pressCaption({
+      response: { ok: true, saved: true, caption: 'A newer line' },
+      boxText: 'An older generated line', source,
+    });
+    assert.equal(out.asks.length, 0, `a press that replaces ${source || 'unvouched'} text does not ask`);
+    assert.equal(out.box, 'A newer line', `${source}: the box carries the new caption`);
+  }
+});
+
+// The guard above can only ask if the row it is bound to says whose text is in the box. The badge
+// already renders that answer; this is the same fact on the element the handler reads.
+test('the rendered row carries whose caption the box is showing', () => {
+  const appjs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const at = appjs.indexOf('function rowHtml(r)');
+  const open = appjs.indexOf('return `<div class="qrow"', at);
+  assert.ok(open > at, 'the row markup starts from rowHtml');
+  const line = appjs.slice(open, appjs.indexOf('\n', open));
+  assert.match(line, /data-source="\$\{esc\(r\.caption_source \|\| ''\)\}"/,
+    'the source is escaped into the attribute and blank when nobody has vouched for the caption');
 });
 
 // ---------------------------------------------------------------- the client's own honesty (round 1, Important 5)
@@ -818,7 +951,10 @@ test('the queue client reports a refusal as a refusal, and does not blank the ow
   const capfixAt = appjs.indexOf('data-act=capfix', at);
   assert.ok(capfixAt > at, 'the capfix binding follows the AI request, so the handler has a real end');
   const handler = appjs.slice(at, capfixAt);
-  const refusal = handler.search(/if\s*\(\s*!r\.ok\s*\)/);
+  // The response is called `wrote`, not `r`: this handler sits in the row-binding loop, where the
+  // row is `row` and no `r` is in scope at all. The executed tests above are what keep that honest
+  // - a shape match on the wrong name would pass while the browser threw.
+  const refusal = handler.search(/if\s*\(\s*!wrote\.ok\s*\)/);
   assert.ok(refusal > -1, 'the handler must branch on the answer: a 200 with ok:false is a refusal, not a success');
   const successToast = handler.indexOf('AI caption generated');
   const textareaWrite = handler.indexOf('ta.value');
@@ -839,5 +975,185 @@ test('every ratified reason has a sentence the client can show, including captio
     // test/setupguide.test.cjs for why the action is separable at all).
     assert.match(block, new RegExp(`'${reason}'\\s*:\\s*\\{\\s*why:\\s*'[^']{15,}`), `'${reason}' would render blank or a bare machine word`);
   }
-  assert.equal(GROUND_REASONS.size, 8, 'the ratified set is eight, and the map must cover all of them');
+  assert.equal(GROUND_REASONS.size, 13, 'the ratified set is thirteen (twelve plus `no-words`, the free mode\'s one refusal), and the map must cover all of them');
+});
+
+// ---------------------------------------------------------------- the three caption modes
+//
+// The owner asked for a second way to generate: "sometimes I want it from the custom prompt
+// only". That is a different job, not a vision call with a step skipped - it spends a different
+// budget, it has no observation to be checked against, and its authority is the owner's own
+// sentence rather than the frames. These tests pin all three of those.
+
+test('the mode is normalised, so a typo cannot silently mean something else', () => {
+  assert.equal(C.captionMode({}), 'vision', 'no setting at all is the behaviour every page has today');
+  assert.equal(C.captionMode({ ai_caption_mode: 'VISION' }), 'vision');
+  assert.equal(C.captionMode({ ai_caption_mode: ' custom ' }), 'custom');
+  assert.equal(C.captionMode({ ai_caption_mode: 'off' }), 'off');
+  assert.equal(C.captionMode({ ai_caption_mode: 'everywhere' }), 'vision', 'an unknown mode is the default, not a crash');
+  assert.equal(C.captionMode(null), 'vision');
+});
+
+test('off asks nothing of anyone: no key, no ffmpeg, no tokens', async () => {
+  let framesAsked = 0, modelAsked = 0, textAsked = 0;
+  const r = await composeCaptionForRow(ROW, { ai_caption_mode: 'off' }, {
+    frames: async () => { framesAsked++; return { ok: true, files: ONE_FRAME }; },
+    model: async () => { modelAsked++; return { parsed: GOOD }; },
+    textModel: async () => { textAsked++; return { parsed: GOOD }; },
+  });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'caption-off');
+  assert.deepEqual([framesAsked, modelAsked, textAsked], [0, 0, 0]);
+  assert.match(r.detail, /switched off/i, 'and the row says that is a choice, not a failure');
+});
+
+test('custom sends no frames at all, so the vision budget is untouched', async () => {
+  let framesAsked = 0, visionAsked = 0;
+  const seen = [];
+  const r = await composeCaptionForRow(ROW, { ...SETTINGS, ai_caption_mode: 'custom', ai_prompt: 'Write two lines about the ocean.' }, {
+    frames: async () => { framesAsked++; return { ok: true, files: ONE_FRAME }; },
+    model: async () => { visionAsked++; return { parsed: GOOD }; },
+    textModel: async (args) => {
+      seen.push(args);
+      return { parsed: { caption: 'The ocean keeps its own hours.\n\nCome and sit with it.', tags: ['#ocean', '#calm', '#morning'] }, modelUsed: 'openai/gpt-oss-120b', modelNote: '', budget: null };
+    },
+  });
+  assert.deepEqual([framesAsked, visionAsked], [0, 0], 'a page on the text mode must never reach ffmpeg or the vision model');
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].images, undefined, 'no images are handed to the text call either');
+  assert.match(seen[0].prompt, /two lines about the ocean/);
+  assert.equal(r.source, 'custom', 'the row records who wrote this');
+});
+
+test('a custom caption is not grounded, because nothing was observed', async () => {
+  const r = await composeCaptionForRow(ROW, { ...SETTINGS, ai_caption_mode: 'custom', ai_prompt: 'p' }, {
+    textModel: async () => ({ parsed: { caption: 'A luxury yacht cruise on the Amalfi Coast.', tags: ['#yacht', '#coast', '#dusk'] }, modelUsed: 'm', modelNote: '' }),
+  });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.seen, '', 'there is no observation to claim');
+  // The gate that exists to catch a caption at odds with the clip cannot apply to a mode that
+  // never looks at the clip. Recording this as grounded would be the exact lie the column
+  // prevents, so the answer is the honest one: the owner's instructions are the authority here.
+  assert.equal(captionOutcome(ROW, r).grounded, false);
+  assert.equal(captionOutcome(ROW, r).source, 'custom');
+});
+
+test('custom with nothing to write from is named, and nothing is sent', async () => {
+  let asked = 0;
+  const r = await composeCaptionForRow({ ...ROW, meta_context: '' }, { ...SETTINGS, ai_caption_mode: 'custom', ai_prompt: '   ' }, {
+    textModel: async () => { asked++; return { parsed: GOOD }; },
+  });
+  assert.equal(asked, 0);
+  assert.equal(r.reason, 'no-prompt');
+  assert.match(r.detail, /Settings/, 'the owner is told which box to fill');
+});
+
+test("the row's own note reaches the prompt-only mode", async () => {
+  let prompt = '';
+  await composeCaptionForRow({ ...ROW, meta_context: 'a rescue dog at the beach' }, { ...SETTINGS, ai_caption_mode: 'custom', ai_prompt: 'Two short lines.' }, {
+    textModel: async (a) => { prompt = a.prompt; return { parsed: { caption: 'A day at the sea. Nothing much to say about it.', tags: ['#sea', '#day', '#calm'] } }; },
+  });
+  assert.match(prompt, /Two short lines\./);
+  assert.match(prompt, /a rescue dog at the beach/, 'without it a folder of different clips all get the same paragraph');
+});
+
+test('a prompt-only caption that is too long is cut on a line, not refused', async () => {
+  const long = 'Ocean line.\n'.repeat(600);
+  const r = await composeCaptionForRow(ROW, { ...SETTINGS, ai_caption_mode: 'custom', ai_prompt: 'p' }, {
+    textModel: async () => ({ parsed: { caption: long, tags: ['#ocean', '#calm', '#dusk'] } }),
+  });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.ok(r.caption.length <= G.MAX_CUSTOM_CAPTION_CHARS + 40, `bounded: ${r.caption.length}`);
+  assert.match(r.caption.split('\n\n').shift(), /…$/, 'and the cut is marked, so it does not read as the model ending mid-sentence');
+});
+
+test('the two throttle classes arrive as two reasons, because they need two answers', async () => {
+  const daily = await composeCaptionForRow(ROW, SETTINGS, {
+    frames: frames(),
+    model: async () => ({ parsed: null, error: 'ai-budget: the AI word budget for today is used up (199,287 of 200,000)', modelNote: '' }),
+  });
+  assert.equal(daily.reason, 'ai-budget');
+  assert.match(daily.detail, /199,287/, "the provider's own number is what the owner acts on");
+
+  const minute = await composeCaptionForRow(ROW, SETTINGS, {
+    frames: frames(),
+    model: async () => ({ parsed: null, error: 'rate-limited: gave up after 3 attempts', modelNote: '' }),
+  });
+  assert.equal(minute.reason, 'rate-limited');
+  assert.notEqual(minute.reason, daily.reason, 'one is a minute and one is the rest of the day');
+});
+
+test('ai_frames is the cost dial the owner can actually turn', async () => {
+  const THREE = [{ dataUrl: 'data:image/jpeg;base64,AA==' }, { dataUrl: 'data:image/jpeg;base64,BB==' }, { dataUrl: 'data:image/jpeg;base64,CC==' }];
+  const sent = [];
+  const deps = { frames: async () => ({ ok: true, files: THREE }), model: async (a) => { sent.push(a.images.length); return { parsed: GOOD, modelUsed: 'm', modelNote: '' }; } };
+  for (const [setting, expected] of [[{}, 3], [{ ai_frames: 1 }, 1], [{ ai_frames: 2 }, 2], [{ ai_frames: 9 }, 3], [{ ai_frames: 0 }, 3], [{ ai_frames: -4 }, 3], [{ ai_frames: 'two' }, 3]]) {
+    sent.length = 0;
+    await composeCaptionForRow(ROW, { ...SETTINGS, ...setting }, deps);
+    assert.equal(sent[0], expected, `ai_frames ${JSON.stringify(setting.ai_frames)} sends ${expected}`);
+  }
+  assert.equal(C.frameCount({ ai_frames: 2 }, 1), 1, 'and it never asks for more frames than the decoder produced');
+});
+
+test('the vision path reports the repair, so a replaced caption is never mistaken for the model’s own', async () => {
+  const r = await composeCaptionForRow(ROW, SETTINGS, {
+    frames: frames(),
+    model: model({ ...GOOD, caption: 'Something about Captain Mario and the Amalfi Coast at dusk.', tags: ['#puppy', '#mud'] }),
+  });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.ok(Array.isArray(r.notes) && r.notes.length, 'the notes are structured, not only folded into prose');
+  assert.ok(r.notes.some(n => /posted what it saw/.test(n)), JSON.stringify(r.notes));
+  assert.ok(r.notes.some(n => /dropped #mud/.test(n)), JSON.stringify(r.notes));
+  assert.match(r.modelNote, /posted what it saw/, 'and the string the queue renders carries them');
+});
+
+// ---------------------------------------------------------------- the batch stops on a ceiling
+
+test('a daily ceiling stops the run and stamps every row it will never reach', async () => {
+  const rows = [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }];
+  const composed = [], stamped = [];
+  const report = await runCaptionBatch(rows, {
+    gapMs: 0,
+    composeOne: async (row) => {
+      composed.push(row.id);
+      if (row.id === 'b') return { ok: false, reason: 'ai-budget', caption: '', seen: '', detail: 'the AI word budget for today is used up (199,287 of 200,000 tokens)' };
+      return { ok: true, reason: '', caption: 'fine', seen: GOOD.seen, detail: '' };
+    },
+    refuseOne: async (row, result) => { stamped.push([row.id, result.reason]); },
+  });
+  assert.deepEqual(composed, ['a', 'b'], 'the run ends at the ceiling instead of spending three more clips on it');
+  assert.equal(report.stopped, 'ai-budget');
+  // Only c and d are stamped here: `b` was answered by composeOne, and in production that seam
+  // writes its own row. The loop's job is the rows that never got a compose at all - which is
+  // exactly what used to be left with last run's silence.
+  assert.deepEqual(stamped, [['c', 'ai-budget'], ['d', 'ai-budget']]);
+  assert.equal(report.done, 4);
+  assert.deepEqual(report.failed.map(f => f.reason), ['ai-budget', 'ai-budget', 'ai-budget']);
+});
+
+test('a per-minute throttle does NOT stop the run - the next clip may well answer', async () => {
+  const composed = [];
+  const report = await runCaptionBatch([{ id: 'a' }, { id: 'b' }], {
+    gapMs: 0,
+    composeOne: async (row) => {
+      composed.push(row.id);
+      if (row.id === 'a') return { ok: false, reason: 'rate-limited', caption: '', seen: '', detail: 'gave up after 3 attempts' };
+      return { ok: true, reason: '', caption: 'fine', seen: GOOD.seen, detail: '' };
+    },
+    refuseOne: async () => {},
+  });
+  assert.deepEqual(composed, ['a', 'b']);
+  assert.equal(report.stopped, '', 'a wait that lifts in seconds is not a reason to abandon a folder');
+  assert.equal(report.grounded, 1);
+});
+
+test('the wall clock still exits the run the way it always did', async () => {
+  const report = await runCaptionBatch([{ id: 'a' }, { id: 'b' }], {
+    gapMs: 0, budgetMs: 0,
+    composeOne: async () => ({ ok: true, reason: '', caption: 'x', seen: '', detail: '' }),
+    refuseOne: async () => {},
+  });
+  assert.equal(report.stopped, '', 'the wall clock is a different exit from the budget ceiling');
+  assert.equal(report.refused, 2);
 });

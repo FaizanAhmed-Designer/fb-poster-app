@@ -8,13 +8,12 @@ const server = fs.readFileSync(path.join(ROOT, 'server.cjs'), 'utf8');
 const sched = fs.readFileSync(path.join(ROOT, 'scheduler.cjs'), 'utf8');
 const appjs = fs.readFileSync(path.join(ROOT, 'public', 'app.js'), 'utf8');
 const html = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
-const watcher = fs.readFileSync(path.join(ROOT, 'installer', 'launcher', 'Watch-PowerState.ps1'), 'utf8');
 
 test('the version endpoint prefers a live feed and never fails silently', () => {
   assert.match(server, /const feedUrl = process\.env\.UPDATE_FEED_URL \|\| '';/);
   assert.match(server, /via: feedUrl \? 'feed' : 'github'/);
   assert.match(server, /const bundled = live \? null : readLatestRelease\(\);/, 'a failed live check falls back to the shipped snapshot');
-  assert.match(server, /source: live \? \(releaseCache\.via === 'feed' \? 'feed' : 'github'\)/, 'the answer must say where it came from');
+  assert.match(server, /source: best === local \? 'local' : \(live \? \(releaseCache\.via === 'feed' \? 'feed' : 'github'\)/, 'the answer must say where it came from');
   assert.match(server, /error: releaseCache\.error/, 'and must say so when the check failed');
   assert.match(server, /if \(req\.query\.refresh === '1' \|\| stale\) refreshReleaseCache\(\);/, 'endpoint stays instant; the check runs in the background');
 });
@@ -24,32 +23,58 @@ test('nothing downloads or runs an update by itself', () => {
   // installer, and the person chooses to run it.
   assert.doesNotMatch(server, /spawn\([^)]*Setup/i, 'the app must never launch an installer');
   assert.doesNotMatch(server, /fb-poster-setup[^"']*\.exe/i, 'nor fetch the installer binary');
-  assert.match(server, /function startPowerWatcher/, 'the only thing it spawns is the power helper');
   assert.match(appjs, /link\.href = v\.url/, 'the UI hands over a link, not an executor');
 });
 
-test('the machine is held awake only for the duration of a post', () => {
-  assert.match(sched, /keepAwake\.acquire\(`posting \$\{row\.file_name\}`\)/);
-  assert.match(sched, /finally \{\s*keepAwake\.release\(\);\s*\}/, 'every exit path — success, failure, throw — must release it');
-  assert.match(sched, /process\.on\('exit', fn\)/, 'and the assertion must die with the app');
+// ---------------------------------------------------------------- the machine is never held back
+//
+// These four tests used to pin the opposite contract: that the app held the machine awake,
+// started a power watcher, reported it on /api/power and told the owner not to sleep. The
+// owner asked for all of it gone - "it doesn't stop pc from shutdown, sleep, hibernate" and
+// "don't give multiple reminder". The reason removal is safe rather than careless is the last
+// test below: a lost upload was never actually at risk, because the resumable session is
+// persisted, so the real cost of powering off is a late post.
+
+test('nothing in the app asks Windows to stay awake', () => {
+  assert.equal(fs.existsSync(path.join(ROOT, 'powerKeepAwake.cjs')), false,
+    'the module is gone, not merely unused - a file that can hold a laptop awake should not exist in an app that promised not to');
+  assert.equal(fs.existsSync(path.join(ROOT, 'installer', 'launcher', 'Watch-PowerState.ps1')), false,
+    'and the helper that objected to a shutdown is gone with it');
+  assert.doesNotMatch(sched, /SetThreadExecutionState|keepAwake|KeepAwake/, 'the scheduler cannot hold anything');
+  assert.doesNotMatch(sched, /powerKeepAwake/, 'not even by requiring it');
+  assert.doesNotMatch(server, /SetThreadExecutionState|powerWatcher|PowerWatcher/);
 });
 
-test('the shutdown watcher is started, stopped, and reported', () => {
-  assert.match(server, /startPowerWatcher\(\);/);
-  assert.match(server, /stopPowerWatcher\(\);/);
-  assert.match(server, /shutdownWarning: !!powerWatcher/);
-  assert.match(server, /FBPOSTER_POWER_WATCHER/, 'a user must be able to turn it off');
-  assert.match(server, /if \(!fs\.existsSync\(script\)\) return;/, 'a missing helper must not break startup');
+test('the upload path releases the machine by simply never claiming it', () => {
+  // The old finally-block released the assertion. There is no assertion to release, and this
+  // asserts the replacement guarantee instead: the row always goes back to 'queued' on a
+  // throw, so whatever interrupted the upload - sleep, shutdown, a crash - leaves a row the
+  // next tick can pick up rather than one stuck in 'processing'.
+  assert.match(sched, /update queue set status = 'queued', started_at = null where id = \$1 and status = 'processing'/);
+  assert.match(sched, /finally \{\s*await releasePostLock\(\);\s*\}/, 'the cross-process lock is still released on every path');
 });
 
-test('the watcher warns about an interrupted upload and can be declined', () => {
-  assert.match(watcher, /Set-Thread|Get-PosterStatus|\/api\/power/, 'it must consult the app before saying anything');
-  assert.match(watcher, /WindowsShutDown/, 'it reacts to the session closing, not ordinary window closes');
-  assert.match(watcher, /is uploading a video RIGHT NOW|upload in progress/i);
-  assert.match(watcher, /DialogResult\]::Retry/, 'Retry = the user chose to stay open');
-  assert.match(watcher, /\$sender\.Cancel = \$true/);
-  assert.match(watcher, /Honest limits/i, 'the file states what it cannot do');
-  assert.match(watcher, /cannot[\s\S]{0,120}block a shutdown/, 'the sentence may wrap across comment lines');
+test('an interrupted upload resumes from its byte offset, so powering off costs a delay not a post', () => {
+  const outcome = fs.readFileSync(path.join(ROOT, 'postOutcome.cjs'), 'utf8');
+  assert.match(outcome, /upload_video_id = \$5, upload_offset = \$6, upload_session_at = \$7/);
+  assert.match(outcome, /keeps an in-progress resumable upload alive/i, 'the file says why the session columns exist');
+  assert.match(sched, /upload_offset/, 'and the scheduler writes the offset as the upload progresses');
+});
+
+test('/api/power cannot report that the machine is being held awake', () => {
+  // Deleting a field is the honest version of deleting a behaviour. A client that kept
+  // reading `keepAwake` would render advice the app can no longer honour.
+  //
+  // Scoped to the route body on purpose. The comment above the response explains why the
+  // fields are gone using their own names, and a whole-file `doesNotMatch` would then fail
+  // on the documentation of the removal rather than on the removal.
+  const at = server.indexOf("app.get('/api/power'");
+  assert.ok(at > -1, '/api/power exists');
+  const body = server.slice(at, server.indexOf('\n});', at));
+  assert.doesNotMatch(body, /keepAwake\s*:/, 'no keepAwake in the response at all');
+  assert.doesNotMatch(body, /shutdownWarning\s*:/, 'and no shutdown-warning either');
+  assert.match(body, /No \`keepAwake\` and no \`shutdownWarning\`/, 'the reason stays in the file where someone will look for it');
+  assert.doesNotMatch(appjs, /p\.keepAwake|\.shutdownWarning/, 'no client reads the removed fields');
 });
 
 test('a gap in service is reported to the user, not discovered later', () => {
@@ -59,17 +84,27 @@ test('a gap in service is reported to the user, not discovered later', () => {
   assert.match(server, /oldest first/i, 'the message must say how it will be handled');
 });
 
-test('the queue tells the user when the PC has to be awake', () => {
+test('the queue states a fact about scheduling and never instructs the owner', () => {
   assert.match(html, /id="powerStrip"/);
-  assert.match(appjs, /Uploading right now/);
-  assert.match(appjs, /Next video <b>\$\{esc\(p\.nextDue\.fileName\)\}<\/b> posts at/);
-  assert.match(appjs, /do not let it sleep|Keep the PC awake/i);
+  // Scoped to the function that writes the sentence, for the same reason as above: the
+  // comment explaining the removal quotes the sentence it removed.
+  const at = appjs.indexOf('async function refreshPowerStrip');
+  assert.ok(at > -1, 'the scheduler line still exists');
+  const fn = appjs.slice(at, appjs.indexOf('\n}', at));
+  assert.match(fn, /Uploading now/, 'the uploading state is still shown - it is information, not a nag');
+  assert.match(fn, /Next: <b>\$\{esc\(p\.nextDue\.fileName\)\}<\/b> at/);
+  // No sentence the owner can read may command them about their own machine.
+  assert.doesNotMatch(fn, /do not let it sleep|keep the pc awake|stay awake|do not put the pc|shut it down/i,
+    'no rendered sentence may tell the owner what to do with their power settings');
+  assert.doesNotMatch(fn, /Normal sleep is fine/, 'the app has no opinion about sleeping the PC, so it should not offer one');
+  assert.match(fn, /posts while FB Poster is running/, 'the one condition it does control is named honestly');
+  assert.match(fn, /resumes from where it stopped/, 'and the cost of powering off is stated, so silence is not read as safety');
   assert.match(appjs, /setInterval\(refreshPowerStrip, 30000\)/);
 });
 
 test('/api/power answers the questions the UI actually asks', () => {
   assert.match(server, /app\.get\('\/api\/power'/);
-  for (const field of ['posting:', 'keepAwake:', 'minutesAway:', 'overdue:']) {
+  for (const field of ['posting:', 'minutesAway:', 'overdue:']) {
     assert.ok(server.includes(field), `/api/power must expose ${field}`);
   }
 });

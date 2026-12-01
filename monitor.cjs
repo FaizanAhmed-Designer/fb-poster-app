@@ -18,9 +18,9 @@ let lastTickAt = null;
 let lastTickOk = true;
 let tickCount = 0;
 
-async function recordEvent({ kind, severity = 'info', title, message = '', detail = {} }) {
+async function recordEvent({ kind, severity = 'info', title, message = '', detail = {} }, db = pool) {
   try {
-    await pool.query(
+    await db.query(
       `insert into monitor_events (kind, severity, title, message, detail)
        values ($1, $2, $3, $4, $5::jsonb)`,
       [kind, severity, title, message, JSON.stringify(detail)]
@@ -47,16 +47,23 @@ async function getNextAvailableSlot(userId, pageId, now = new Date()) {
   return new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 12, 0, 0);
 }
 
-async function recoverMissedPosts() {
+// `deps` exists so the recovery statements can be driven in a test without a database,
+// a page-settings read, or a webhook: every one of those has a production default, and a
+// caller that passes nothing (the monitor tick) behaves exactly as it did before.
+async function recoverMissedPosts(deps = {}) {
+  const db = deps.pool || pool;
+  const nextSlot = deps.nextSlot || getNextAvailableSlot;
+  const notify = deps.notify || notifyChannels;
+  const record = deps.recordEvent || ((event) => recordEvent(event, db));
   const recovered = [];
   try {
-    const { rows } = await pool.query(
+    const { rows } = await db.query(
       `select distinct user_id, page_id from queue
        where status = 'queued' and scheduled_for is not null and scheduled_for <= now() - interval '30 minutes'`
     );
     for (const { user_id, page_id } of rows) {
       try {
-        const { rows: missed } = await pool.query(
+        const { rows: missed } = await db.query(
           `select * from queue where status = 'queued' and scheduled_for is not null and scheduled_for <= now() - interval '30 minutes'
            and user_id = $1 and page_id = $2 order by scheduled_for limit 1`,
           [user_id, page_id]
@@ -65,9 +72,9 @@ async function recoverMissedPosts() {
 
         const row = missed[0];
         const missedMinutes = Math.round((Date.now() - new Date(row.scheduled_for).getTime()) / 60000);
-        const next = await getNextAvailableSlot(user_id, page_id);
-        await pool.query(
-          `update queue set scheduled_for = $3, error = $4, started_at = null where id = $1 and status = 'queued' and scheduled_for <= now() - interval '30 minutes'`,
+        const next = await nextSlot(user_id, page_id);
+        await db.query(
+          `update queue set scheduled_for = $2, error = $3, started_at = null where id = $1 and status = 'queued' and scheduled_for <= now() - interval '30 minutes'`,
           [row.id, next.toISOString(), 'Missed post recovered by monitor']
         );
         recovered.push({
@@ -76,10 +83,10 @@ async function recoverMissedPosts() {
           missed_minutes: missedMinutes,
           rescheduled_for: next.toISOString(),
         });
-        notifyChannels('Easy FB Poster', `Missed post recovered: ${row.file_name} rescheduled to ${next.toLocaleString()}`);
+        notify('Easy FB Poster', `Missed post recovered: ${row.file_name} rescheduled to ${next.toLocaleString()}`);
       } catch (e) {
         logError('[MONITOR] missed post recovery failed', { error: e.message, user_id, page_id });
-        await recordEvent({
+        await record({
           kind: 'recovery_error',
           severity: 'error',
           title: `Recovery failed for ${user_id}/${page_id}`,
@@ -89,7 +96,7 @@ async function recoverMissedPosts() {
       }
     }
     if (recovered.length) {
-      await recordEvent({
+      await record({
         kind: 'recovery',
         severity: 'warn',
         title: `Recovered ${recovered.length} missed post${recovered.length === 1 ? '' : 's'}`,
@@ -99,7 +106,7 @@ async function recoverMissedPosts() {
     }
   } catch (e) {
     logError('[MONITOR] recoverMissedPosts failed', { error: e.message });
-    await recordEvent({
+    await record({
       kind: 'recovery',
       severity: 'error',
       title: 'Missed post scan failed',

@@ -21,9 +21,13 @@ test('storageFor picks the storage the mode asks for', () => {
   const hosted = storageFor({ APP_MODE: 'hosted', CLOUDINARY_URL: 'cloudinary://k:s@cloud' });
   assert.equal(hosted.kind, 'cloudinary');
 
-  // Named here rather than discovered later: this failure used to surface as a 500 from
-  // /api/upload, after the video had already been written to the container's disk.
-  assert.throws(() => storageFor({ APP_MODE: 'hosted' }), /CLOUDINARY_URL/);
+  // Cloud storage is optional now: a hosted run with no credentials falls back to the local
+  // store instead of throwing. Paid credits were the single point of failure, and once they
+  // were spent the run would not start at all - so the answer is a working local store.
+  const fell = storageFor({ APP_MODE: 'hosted' });
+  assert.equal(fell.kind, 'local', 'hosted with no cloud credentials lands on the local store');
+  assert.equal(storageFor({ APP_MODE: 'hosted', CLOUDINARY_CLOUD_NAME: 'half' }).kind, 'local',
+    'a partial set of credentials is not a half-configured cloud run - it is a local run');
 });
 
 test('cleanup removes a remote asset by its ref, not by its url', async () => {
@@ -107,12 +111,15 @@ test('/uploads/:id hands a browser to the asset instead of sending a file that i
   assert.match(route, /res\.sendFile/, 'the desktop path is untouched');
 });
 
-test('a hosted start without storage is refused before anything is bound', () => {
+test('a hosted start without cloud storage falls back to local before the socket is bound', () => {
   const s = read('server.cjs');
-  const refuse = s.search(/STORAGE_OFF|storageFor\(|HOSTED_STORAGE/i);
+  const decide = s.search(/storageFor\(/);
   const listen = s.indexOf('app.listen(PORT, HOST');
-  assert.ok(refuse > 0, 'the storage decision is made at boot');
+  assert.ok(decide > 0, 'the storage decision is made at boot');
   assert.ok(listen > 0);
-  assert.match(s, /process\.exit\([45]\)/, 'a distinct exit code for a misconfigured hosted run');
-  assert.ok(s.indexOf('process.exit(') < listen || refuse < listen, 'the refusal happens before the socket');
+  // The local fallback is what a hosted run with no Cloudinary credits gets now. The exit
+  // codes that remain are the public-bind guard and the port-in-use guard - a missing
+  // storage bucket no longer stops the app from starting.
+  assert.ok(decide < listen, 'storage is resolved before the socket is bound, so a fallback is in place before a request can arrive');
+  assert.doesNotMatch(s, /STORAGE_PROBLEM[^;]{0,120}CLOUDINARY/i, 'no cloud-credential refusal remains on the boot path');
 });

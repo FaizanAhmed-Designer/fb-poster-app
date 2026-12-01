@@ -1,6 +1,6 @@
 {
   "name": "fb-poster-app",
-  "version": "1.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "commonjs",
   "engines": {
@@ -8,8 +8,10 @@
   },
   "scripts": {
     "start": "node server.cjs",
-    "dev": "node server.cjs",
+    "dev": "node -e \"process.env.APP_ENV='development';require('./server.cjs')\"",
+    "start:dev": "node -e \"process.env.APP_ENV='development';require('./server.cjs')\"",
     "test": "node --test \"test/**/*.cjs\"",
+    "test:hermetic": "node --test \"test/**/*.cjs\"",
     "test:integration": "node --test --test-concurrency=1 \"test-integration/*.test.cjs\""
   },
   "dependencies": {

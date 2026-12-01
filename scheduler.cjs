@@ -2,18 +2,14 @@ const fs = require('fs');
 const { pool } = require('./localdb.cjs');
 const { postWithRetry, isRateLimit } = require('./publisher.cjs');
 const { notifyChannels } = require('./notify.cjs');
-const { getUsage24h, getUsage1h, getLastPostAt, antiBurstWaitMs, ANTI_BURST_MIN_MS, postDecision } = require('./limits.cjs');
+const { getUsage24h, getUsage1h, getLastPostAt, antiBurstWaitMs, ANTI_BURST_MIN_MS, GLOBAL_SPACING_MS, postDecision, postedOnZonedDay, getPostedTimesOnPage, pageDailyCapOf } = require('./limits.cjs');
 const { planSchedule, nextFreeStart } = require('./scheduling.cjs');
 const { recordFailure } = require('./postOutcome.cjs');
-const { createKeepAwake } = require('./powerKeepAwake.cjs');
 
-// Windows would happily sleep through a 2GB upload. Hold the machine awake only
-// while a post is actually in flight, and release the moment it is not.
-const keepAwake = createKeepAwake({
-  onExit: (fn) => { try { process.on('exit', fn); } catch {} },
-  log: (m) => logWarn(`[SCHED] ${m}`),
-});
-function isKeepingAwake() { return keepAwake.isActive(); }
+// The machine is never held awake. An upload that loses to sleep or a shutdown is not lost:
+// the resumable session writes `upload_offset`/`upload_video_id` as it goes, and the next tick
+// picks the same byte offset back up, so the cost of the owner powering off is a late post -
+// not a failed one, and not a dialog every 5 minutes.
 const { validateVideo } = require('./validateVideo.cjs');
 const { isRemote, sourceFor, rowProblem } = require('./mediaSource.cjs');
 const { storageFor } = require('./storage/index.cjs');
@@ -31,6 +27,33 @@ const { getUploadStatus, getVideoPermalink } = require('./fb.cjs');
 const { getPageSettings, resolvePageAcrossAccounts } = require('./accounts.cjs');
 const license = require('./licenseClient.cjs');
 const { logInfo, logWarn, logError } = require('./logger.cjs');
+const { advisoryLockKey } = require('./localdb.cjs');
+
+// Cross-process posting lock. The single-flight gate above only sees this process;
+// a dev instance pointed at the same database as prod (operator mistake, restore
+// rehearsal, migration dry-run) would otherwise post the same reel twice, since the
+// instance lock at boot only stops the second copy from starting at all. The lock is
+// session-scoped on a dedicated client, so a crash releases it when the session dies.
+let postLockClient = null;
+const POST_LOCK_KEY = advisoryLockKey('fb-poster-scheduler-post');
+async function acquirePostLock() {
+  const client = await pool.connect();
+  try {
+    const { rows } = await client.query('select pg_try_advisory_lock($1) as got', [POST_LOCK_KEY]);
+    if (!rows[0].got) { client.release(); return null; }
+    postLockClient = client;
+    return client;
+  } catch (e) {
+    client.release();
+    throw e;
+  }
+}
+async function releasePostLock() {
+  if (!postLockClient) return;
+  const c = postLockClient; postLockClient = null;
+  try { await c.query('select pg_advisory_unlock($1)', [POST_LOCK_KEY]); } catch { /* session teardown releases it */ }
+  try { c.release(); } catch { /* already gone */ }
+}
 
 async function logPosted(row, permalink = null) {
   try {
@@ -152,9 +175,41 @@ async function handleFailure(row, err, session) {
 const postGate = createSingleFlight();
 function isPosting() { return postGate.isBusy(); }
 
+// The one thing this file is allowed to be handed from the outside: a last chance to put a caption
+// on a row before it goes out. It is a hook rather than a require('./captionCompose.cjs') because
+// the caption step owns ffmpeg, the settings read and the row write, and none of those belong in
+// the posting loop - but the posting loop is the moment a free-mode row is still editable.
+//
+// It is optional, and it is wrapped, for the same reason the caption routes answer 200 with a
+// reason instead of 5xx: a reel must not fail to post because the sentence about it could not be
+// written. Nothing here can stop a post.
+let captionHook = null;
+function setCaptionHook(fn) { captionHook = typeof fn === 'function' ? fn : null; }
+
+async function prepareCaption(row) {
+  if (!captionHook || !row) return;
+  try {
+    const written = await captionHook(row);
+    // The hook writes the row, but the object about to be posted is this one. Without the merge the
+    // caption would reach the database and still not be on the reel - a sentence written for a post
+    // that already left without it.
+    if (written && typeof written === 'object') Object.assign(row, written);
+  } catch (e) {
+    logWarn('[SCHED] the caption step did not run; the reel posts as it is',
+      { rowId: row.id, error: String((e && e.message) || e).slice(0, 160) });
+  }
+}
+
 async function processRow(row, opts = {}) {
   return postGate.run(async () => {
-    keepAwake.acquire(`posting ${row.file_name}`);
+    // Hold the cross-process lock for the whole upload. If another instance holds it
+    // (dev touching prod's database), this tick simply skips: its own scheduler will
+    // pick the row up on a later tick once the lock is free.
+    const lock = await acquirePostLock();
+    if (!lock) {
+      logWarn('[SCHED] another instance is posting on this database — skipping this tick');
+      return false;
+    }
     try {
       return await doProcessRow(row, opts);
     } catch (err) {
@@ -166,21 +221,81 @@ async function processRow(row, opts = {}) {
       } catch (e2) { logError('[SCHED] failed to revert stuck row', { error: e2.message, rowId: row.id }); }
       throw err;
     } finally {
-      keepAwake.release();
+      await releasePostLock();
     }
   });
+}
+
+// The gate every path to a post goes through - the scheduler tick, "Post Now" and "Post All" -
+// which is the whole point of putting it here rather than only in runDue. A per-day ceiling that
+// lives in the planner is a preference: pressing the button around it is what turned "3 videos a
+// day per page" into "3 a day unless I feel like it", and on 28 pages behind one IP that is the
+// shape an abuse detector sees.
+//
+// `force` is the owner's escape, and it is deliberate rather than silent: the route that sets it
+// asks first, in a sentence that names the page and the number, because "Post Now" on a page that
+// has had its three today is a thing a person may legitimately want to do and must not be able to
+// do by accident.
+async function pageGuard(row, { force = false } = {}) {
+  const errs = [];
+  if (force) return errs;
+  let s = null;
+  try {
+    s = await getPageSettings(row.page_id, row.user_id);
+  } catch (e) {
+    // Fail OPEN on a settings read that did not work: the account-level ceilings below and in
+    // runDue still hold, and a database that blinked must not stop someone's queue in silence.
+    logError('[SCHED] page cap check could not read settings, continuing', { error: e.message, rowId: row.id });
+    return errs;
+  }
+  try {
+    const times = await getPostedTimesOnPage(pool, row.user_id, row.page_id);
+    const usedToday = postedOnZonedDay(times, Date.now(), s.timezone);
+    const cap = pageDailyCapOf(s);
+    if (usedToday >= cap) {
+      const err = new Error(`This page has already had its ${cap} post${cap === 1 ? '' : 's'} today. The next slot is tomorrow.`);
+      err.pageDailyCap = true;
+      err.usedToday = usedToday;
+      err.pageCap = cap;
+      errs.push(err);
+    }
+  } catch (e) {
+    logError('[SCHED] page cap check failed, continuing', { error: e.message, rowId: row.id });
+  }
+  return errs;
 }
 
 async function doProcessRow(row, opts = {}) {
   const enforceAntiBurst = opts.enforceAntiBurst !== false;
   if (enforceAntiBurst) {
-    const lastPostAt = await getLastPostAt(pool, row.user_id, Date.now(), row.page_id);
+    const blocked = await pageGuard(row, { force: opts.force === true });
+    if (blocked.length) throw blocked[0];
+
+    const [lastPostAt, globalLastPostAt] = await Promise.all([
+      getLastPostAt(pool, row.user_id, Date.now(), row.page_id),
+      getLastPostAt(pool, row.user_id, Date.now(), null),
+    ]);
     const wait = antiBurstWaitMs(lastPostAt, Date.now(), ANTI_BURST_MIN_MS);
     if (wait > 0) {
       const mins = Math.ceil(wait / 60000);
       const err = new Error(`Anti-burst protection: last post was too recent. Wait ${mins} more minute(s) to protect your account.`);
       err.antiBurst = true;
       err.waitMs = wait;
+      throw err;
+    }
+    // The cross-page gap. Without it, "Post All" on 28 pages is 28 uploads from one machine in
+    // one session, each one legal under its own page's rules, and the account-level signal
+    // Facebook watches is not per page.
+    //
+    // Deliberately NOT covered by `force`. Forcing past a page's own daily count is the owner
+    // choosing to publish one more reel; forcing past the IP gap is choosing to make twenty of
+    // them arrive at once, which is the one thing they asked must not happen.
+    const gap = antiBurstWaitMs(globalLastPostAt, Date.now(), GLOBAL_SPACING_MS);
+    if (gap > 0) {
+      const mins = Math.ceil(gap / 60000);
+      const err = new Error(`Another page on this account just posted. Wait ${mins} more minute(s) so the pages do not all publish at once from one connection.`);
+      err.ipSpacing = true;
+      err.waitMs = gap;
       throw err;
     }
   }
@@ -441,22 +556,36 @@ async function runDue() {
   for (const { user_id, page_id } of groups) {
     if (isPosting()) break; // a post is running; wait for the next tick
     try {
-      // Single account-safety gate: enforces Facebook's daily(30) + hourly(6) ceilings
-      // AND the anti-burst spacing in one place, scoped to this page. Protects the
-      // account during normal auto-posting and during catch-up after downtime.
-      const [u24, u1h, lastPostAt] = await Promise.all([
+      // Single account-safety gate: the page's own per-day ceiling, Facebook's daily(30) +
+      // hourly(6) ceilings, the per-page anti-burst spacing and the cross-page IP gap, in one
+      // place. Protects the account during normal auto-posting and during catch-up after
+      // downtime.
+      const s = await getPageSettings(page_id, user_id).catch(() => null);
+      const [u24, u1h, lastPostAt, globalLastPostAt, postedTimes] = await Promise.all([
         getUsage24h(pool, user_id, Date.now(), page_id),
         getUsage1h(pool, user_id, Date.now(), page_id),
         getLastPostAt(pool, user_id, Date.now(), page_id),
+        // The cross-page gap deliberately has no pageId: it is the only rule here that can see
+        // that this account has 28 pages and just published four of them in ninety seconds.
+        getLastPostAt(pool, user_id, Date.now(), null),
+        getPostedTimesOnPage(pool, user_id, page_id),
       ]);
+      const usedToday = s ? postedOnZonedDay(postedTimes, Date.now(), s.timezone) : 0;
       const decision = postDecision({
         used24h: u24.used, limit24h: u24.limit,
         used1h: u1h.used, limit1h: u1h.limit,
         blockAt24h: u24.blockAt, blockAt1h: u1h.blockAt,
         lastPostAt, now: Date.now(), spacingMs: ANTI_BURST_MIN_MS,
+        usedToday, pageCap: s ? pageDailyCapOf(s) : undefined,
+        globalLastPostAt, globalSpacingMs: GLOBAL_SPACING_MS,
       });
       if (!decision.allowed) {
-        console.log(`[SCHED] hold ${user_id}/${page_id}: ${decision.reason} (24h ${u24.used}/${u24.limit}, 1h ${u1h.used}/${u1h.limit})`);
+        const extra = decision.reason === 'page_daily_cap'
+          ? ` — this page has had its ${decision.usedToday}/${decision.pageCap} for today`
+          : decision.reason === 'ip_spacing'
+            ? ` — another page posted ${Math.ceil(decision.waitMs / 60000)} min ago`
+            : '';
+        console.log(`[SCHED] hold ${user_id}/${page_id}: ${decision.reason}${extra} (24h ${u24.used}/${u24.limit}, 1h ${u1h.used}/${u1h.limit})`);
         continue;
       }
       const { rows: due } = await pool.query(
@@ -466,6 +595,7 @@ async function runDue() {
         [user_id, page_id]
       );
       if (!due.length) continue;
+      await prepareCaption(due[0]);
       await processRow(due[0]);
     } catch (e) {
       if (e.busy) break;
@@ -513,13 +643,19 @@ setInterval(() => {
   }
 }, TICK_MS).unref();
 
-async function postNow(rowId) {
+async function postNow(rowId, { force = false } = {}) {
   const { rows } = await pool.query('select * from queue where id = $1', [rowId]);
   if (!rows.length) throw new Error('Row not found');
   // Manual posts (including "Post All") still respect the anti-burst spacing AND the
   // global single-flight lock, so the account can never be hit by concurrent uploads.
-  const took = await processRow(rows[0]);
+  //
+  // `force` releases ONE of those: the page's own per-day count. It does not reach the
+  // per-page anti-burst wait, the cross-page IP gap or the single-flight lock, because those
+  // are the rules that stop a block, and the thing the owner is choosing to override is a
+  // number they set for how often they like to post - not whether they can be banned.
+  await prepareCaption(rows[0]);
+  const took = await processRow(rows[0], { force });
   if (!took) throw new Error('Row is already being processed');
 }
 
-module.exports = { startScheduler, stopScheduler, runDue, postNow, processRow, isPosting, isKeepingAwake };
+module.exports = { startScheduler, stopScheduler, runDue, postNow, processRow, isPosting, setCaptionHook };

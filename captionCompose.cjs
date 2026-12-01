@@ -5,8 +5,10 @@
 //
 // Two rules this module exists to enforce, and every branch below is written around them:
 //
-//   1. A caption that the frames do not support is never written. `ok: false` therefore always
-//      carries `caption: ''` - the caller cannot accidentally post what this refused. The
+//   1. A caption is only written when it can be traced to what the app actually knows. For the
+//      vision mode that means the frames; for the custom-prompt mode it means the owner's own
+//      instructions, which need no tracing because the owner wrote them. `ok: false` still
+//      carries `caption: ''` - the caller cannot accidentally post what this refused - and the
 //      observation (`seen`) IS kept even on a refusal, because "here is what the app thought it
 //      saw" is the sentence an owner needs in order to type the real one.
 //   2. A missing caption never blocks a post. Nothing here returns anything a caller could
@@ -14,17 +16,30 @@
 //      function therefore never rejects, whatever its deps do - including when a dep breaks the
 //      contract it was given. It is also bounded in time, so a wedged provider or a hung ffmpeg
 //      cannot hold an import open (RULING-16).
+//
+// A refusal is now rarer than it was, and deliberately so. The gate used to throw away a caption
+// whose wording did not overlap the observation's, and 22 of the 23 recorded attempts on this
+// machine ended with the reel posting no caption at all. It repairs first: an unsupported
+// hashtag is dropped rather than taking the sentence with it, and a caption that claims names
+// nobody saw is replaced by the observation itself. Only a row with nothing honest to say is
+// refused.
 const path = require('path');
 const grounding = require('./captionGrounding.cjs');
 const { VISION_MODEL } = require('./aicaption.cjs');
 
-// The eight reasons a row can carry. Seven are the plan's; `caption-timeout` is the one
-// RULING-16 needed, because a deadline is neither a provider outage nor an ungrounded caption,
-// and "the caption budget for this run ran out" must be readable on the row.
+// The reasons a row can carry. `caption-off` and `no-prompt` are the two modes that need no
+// provider at all; `ai-budget` and `rate-limited` are the two the provider's own 429 splits -
+// a daily ceiling that lifts in hours versus a per-minute one that lifts in seconds, which the
+// batch loop has to tell apart because only one of them is worth another clip's tokens.
 const GROUND_REASONS = new Set([
   'no-ffmpeg', 'missing-file', 'unreadable-video', 'no-frames',
   'no-api-key', 'provider-error', 'not-grounded', 'caption-timeout',
+  'ai-budget', 'rate-limited', 'caption-off', 'no-prompt', 'no-words',
 ]);
+
+// Who can legitimately be named in `caption_source`. A value outside this list is never written,
+// because a source column that can be guessed at is a source column nobody can trust.
+const CAPTION_WRITERS = ['vision', 'custom', 'local'];
 
 // Worst case that can still succeed, worked out against this machine's binaries and the retry
 // arithmetic in aicaption.cjs. It is NOT one retry chain:
@@ -88,8 +103,19 @@ function errorText(err) {
   return String(err.stderr ?? err.message ?? '');
 }
 
-const blank = () => ({ ok: false, reason: '', detail: '', caption: '', seen: '', modelNote: '', modelUsed: '' });
+const blank = () => ({ ok: false, reason: '', detail: '', caption: '', seen: '', modelNote: '', modelUsed: '', notes: [], budget: null });
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// The frames this page wants, clamped to what the provider accepts. `ai_frames` is the owner's
+// cost dial, and it is the only one that matters on a small account: Groq bills a flat 2048
+// tokens per image whoever the picture is, so three frames is ~7,400 tokens of an 8,000
+// token/minute ceiling and one caption is therefore nearly a full minute of budget. One frame
+// is the same model looking at the same clip, and a third of the price.
+function frameCount(settings, available) {
+  const asked = Number(settings && settings.ai_frames);
+  const n = Number.isFinite(asked) && asked > 0 ? Math.round(asked) : 3;
+  return Math.max(1, Math.min(3, Math.min(n, available)));
+}
 
 // The production seams. Both are required lazily so that importing this module - which the test
 // suite does for every outcome below - never loads a child_process runner or a transport.
@@ -109,22 +135,287 @@ const DEFAULT_DEPS = {
   model(args) {
     return require('./aicaption.cjs').captionFromFrames(args);
   },
+  // The custom-prompt mode's seam: a text call, no images, so none of the vision budget is
+  // spent. It is a separate dep rather than `model` with an empty image list, because an empty
+  // image list is the shape captionFromFrames refuses - and it should keep refusing it.
+  textModel(args) {
+    return require('./aicaption.cjs').captionFromPrompt(args);
+  },
+  // The local mode's seam: measure this file with the same binaries the frame viewer already
+  // uses. It is a dep rather than a call inside the writer so that every outcome above can be
+  // tested without a decoder, and so a machine missing ffmpeg degrades to a words-only caption
+  // instead of a refusal.
+  async measure({ row }) {
+    const F = require('./frameExtract.cjs');
+    const L = require('./captionLocal.cjs');
+    const bins = F.locateBinaries({ env: process.env });
+    return L.measureFacts({ ...bins, filePath: (row && row.file_path) || '' });
+  },
+  // The other half of the free caption's evidence: the words already printed on the frames ffmpeg
+  // decoded a moment ago. Windows' own OCR, one call, no network, nothing installed.
+  async screen({ files }) {
+    const O = require('./frameOcr.cjs');
+    return O.readFrameText({ framePaths: (files || []).map((f) => f && f.path).filter(Boolean) });
+  },
 };
 
 // Everything that can succeed or fail on its own terms. Total by construction: each seam is
 // wrapped, so the only thing that can reject out of here is the deadline in the caller.
+//
+// The three modes are what the owner picks in Settings, and they are genuinely different jobs:
+//
+//   vision  - decode frames, ask the vision model what it sees, gate what it writes against
+//             that. Costs the most per clip, and is the only mode that can catch a caption
+//             about a clip it is not.
+//   custom  - no frames at all. The owner's saved instructions are the whole brief, and the
+//             text model answers them. Nothing is gated against an observation because there
+//             is no observation; only the shape rules apply. This is the mode for an account
+//             whose vision budget is small, and for a page whose owner would rather write the
+//             brief than have the app interpret the clip.
+//   off     - no provider call. The row keeps whatever caption it has.
+function captionMode(settings) {
+  const m = String((settings && settings.ai_caption_mode) || 'vision').trim().toLowerCase();
+  return (m === 'custom' || m === 'off' || m === 'local') ? m : 'vision';
+}
+
+// Which engine one explicit press asks for. The page's saved mode decides what happens by itself
+// (at post time, or on a batch); a button says what the owner wants for THIS row, and the two are
+// not the same question. `ai` never means "nothing", and `free` never means "spend".
+function captionRequestMode(pageMode, engine) {
+  const base = captionMode({ ai_caption_mode: pageMode });
+  const e = String(engine || '').trim().toLowerCase();
+  if (e === 'free') return 'local';
+  if (e === 'ai') return (base === 'local' || base === 'off') ? 'vision' : base;
+  return base;
+}
+
+// The custom-prompt mode's brief. The page's saved instructions are the base, and the row's own// metadata note is appended when there is one: without it a folder of 25 different clips gets
+// 25 variations on the same paragraph, which is not what "generate from the custom prompt" is
+// for - it is for not making the app guess at the picture from three frames.
+function customBrief(row, settings) {
+  const note = String((row && row.meta_context) || '').trim();
+  const brief = String((settings && settings.ai_prompt) || '').trim();
+  if (brief && note) return `${brief}\n\nAbout this clip: ${note}`;
+  return brief || note;
+}
+
+// The provider's own error prefixes, mapped in one place so the vision path and the text path
+// tell the row the same story about the same 429. Order matters only between the two throttle
+// classes and the caller-fault buckets, which share nothing.
+function transportReason(err) {
+  const e = String(err ?? '');
+  if (e.startsWith('ai-budget:')) return 'ai-budget';
+  if (e.startsWith('rate-limited:')) return 'rate-limited';
+  if (e.startsWith('no-api-key')) return 'no-api-key';
+  if (e.startsWith('no-prompt')) return 'no-prompt';
+  if (e.startsWith('no-frames') || CALLER_FAULT_PREFIXES.some((p) => e.startsWith(p))) return 'no-frames';
+  return 'provider-error';
+}
+
+function transportDetail(err) {
+  return scrubSecret(String(err ?? '').replace(/^(provider-error|ai-budget|rate-limited|no-api-key|no-frames|no-prompt|images-not-usable|too many images):\s*/i, ''));
+}
+
+// The local mode's whole ask of the outside world: is the file there, and what do its pixels read?
+// Both answers come from the bundled ffmpeg, both are read-only, and a failure of either is a
+// caption written from the page's own words rather than a row with no caption. Nothing in here can
+// spend a token: `model` and `textModel` are not read on this path at all.
+async function composeLocalCaption(r, s, deps = {}, opts = {}) {
+  const out = blank();
+  const L = require('./captionLocal.cjs');
+  if (typeof deps.frames !== 'function') {
+    out.reason = 'provider-error';
+    out.detail = 'the local caption mode needs a frames() dep to know whether the file is there';
+    return out;
+  }
+  // The page's own words, and only these, may act as the subject of the sentence.
+  const given = (Array.isArray(s.folderWords) && s.folderWords.length)
+    ? s.folderWords
+    : L.folderWords(s.sync_folder || r.source_folder || '');
+  // The same owner-veto the paid path reads: RULING-15 is a rule about what the owner asked for,
+  // not about which engine writes the caption.
+  const tagsRequired = !grounding.ownerAskedForNoTags(`${String(r.meta_context ?? '')}\n${String(s.ai_prompt ?? '')}`);
+
+  let fr;
+  try {
+    fr = await deps.frames({ row: r, dir: opts.framesDir || captionFramesDir(), settings: s });
+  } catch (e) {
+    fr = { ok: false, reason: 'no-frames', note: errorText(e) };
+  }
+  fr = fr || {};
+
+  let facts = null;
+  let screen = null;
+  // No frames means no file, and measuring or reading a file that is not there is a second wasted
+  // decode - which is the common case on this machine, where most queued rows live on another computer.
+  if (fr.ok && Array.isArray(fr.files) && fr.files.length) {
+    if (typeof deps.measure === 'function') {
+      try { facts = await deps.measure({ row: r, files: fr.files, settings: s }); } catch { facts = null; }
+    }
+    // The words burned into the picture. Read off the frames that were just decoded, so this costs
+    // one PowerShell call over three small JPEGs (~74 ms each measured) and no video decode at all.
+    // The cleaner lives with the reader, not with the writer: what counts as a handle, a URL or a
+    // broken glyph is a fact about OCR output, so only the module that reads it decides.
+    if (typeof deps.screen === 'function') {
+      const O = require('./frameOcr.cjs');
+      let ocr = null;
+      // Only the outside call is wrapped. Cleaning its answer is pure code inside this repo, and a
+      // bug there must surface as a red test rather than as a caption that quietly lost its subject -
+      // which is how this seam first broke, behind a catch that swallowed a "not a function" from the
+      // wrong module and left every caption looking merely generic.
+      try { ocr = await deps.screen({ row: r, files: fr.files, settings: s }); } catch { ocr = null; }
+      ocr = ocr || {};
+      if (ocr.ok && Array.isArray(ocr.frameText)) screen = O.cleanScreenText(ocr.frameText);
+    }
+  }
+
+  const w = L.writeLocalCaption({
+    pageName: s.pageName || '', folderWords: given, facts,
+    screen: screen && screen.ok ? screen : null,
+    seed: r.id || r.file_hash || '', tagsRequired,
+  });
+  if (!w.ok) {
+    out.reason = 'no-words';
+    out.detail = 'This page has no name and no sync folder, so there is nothing this app is allowed to say about the clip. Write the caption yourself, or pick the AI mode.';
+    return out;
+  }
+  out.ok = true;
+  out.reason = '';
+  out.caption = grounding.assembleCaption({ caption: w.caption, tags: w.tags });
+  out.seen = w.seen;
+  out.source = 'local';
+  out.measured = w.measured;
+  // Whether the video named its own subject, or this is only a caption about the picture. The queue
+  // and the row note both have to be able to tell those apart; neither may infer it from the words.
+  out.hasSubject = w.hasSubject === true;
+  out.costTokens = 0;
+  // Which kind of caption landed in the row, recorded while it is still knowable: a measured one
+  // and a words-only one mean different things, and afterwards nobody could tell them apart.
+  out.detail = w.measured ? ''
+    : (fr.ok
+      ? 'The video would not decode, so this caption is not measured.'
+      : `There was no file to measure (${scrubSecret(fr.reason || 'unreadable-video')}), so this caption is not measured.`);
+  return out;
+}
+
+// WHEN a caption is written, which is a different question from how.
+//
+// The credit burn was never the daily posting - 18 clips a day is ~46,000 tokens against a
+// 200,000 ceiling. It was captioning an entire folder the moment it landed: 249 rows at ~2,545
+// tokens is three days of budget in one click, and that is what the owner watched happen. The free
+// mode has no tokens to burn, but it does have a per-clip ffmpeg pass, so running it across 249
+// rows at import would be slow for a reason nobody asked for. It runs at post time instead.
+function captionsAtImport(settings) {
+  const s = settings || {};
+  const mode = captionMode(s);
+  if (mode === 'local' || mode === 'off') return false;
+  return !!s.ai_enabled && !!String(s.ai_api_key || '').trim();
+}
+
+// The scheduler's question, one tick before a reel goes out: does this row need the free caption?
+// Paid modes are never composed for here - spending the owner's budget is a thing they ask for, not
+// a thing that happens on the way past. And a caption the owner typed is never overwritten.
+function needsLocalCaption(settings, row) {
+  if (captionMode(settings) !== 'local') return false;
+  return !String((row && row.caption) || '').trim();
+}
+
+// The batch question: of these rows, which may the free writer fill? The same two conditions the
+// post-time hook uses - the page is in the free mode, and the box is genuinely empty - applied to a
+// list. A row carrying the owner's own line is never in the set, whatever button pressed this.
+function freeCaptionTargets(rows, settings) {
+  if (captionMode(settings) !== 'local') return [];
+  return (Array.isArray(rows) ? rows : []).filter((r) => !String((r && r.caption) || '').trim());
+}
+
+// The batch action's candidate list, in one place so the toolbar button and the post-time hook agree
+// on what "still needs a caption" means. A row whose box already has words is never in the set,
+// whoever put them there.
+function freeCaptionTargets(rows, settings) {
+  if (captionMode(settings) !== 'local') return [];
+  return (Array.isArray(rows) ? rows : []).filter((r) => !String((r && r.caption) || '').trim());
+}
+
 async function composeWork(row, settings, deps, opts) {
   const out = blank();
   const s = settings || {};
   const r = row || {};
-  const frames = deps.frames;
-  const model = deps.model;
+  const mode = captionMode(s);
+
+  // `off` is checked before the key, because a page that switched captions off has nothing to
+  // authorise: making it ask for a Groq key would turn a working setting into an error row.
+  if (mode === 'off') {
+    out.reason = 'caption-off';
+    out.detail = 'Captions are switched off for this page. Turn them on in Settings, or type one here.';
+    return out;
+  }
+  // ------------------------------------------------------------------ local mode: no provider at all
+  //
+  // Checked before the API key, for the same reason `off` is: a page that decided to caption on
+  // this machine has nothing to authorise, and asking it for a Groq key would turn a working
+  // setting into an error row. This is the branch that cannot spend a token, because it makes no
+  // request - `model` and `textModel` are never read here.
+  if (mode === 'local') return composeLocalCaption(r, s, deps, opts);
 
   if (!s.ai_api_key) {
     out.reason = 'no-api-key';
     out.detail = 'Add your Groq API key in Settings.';
     return out;
   }
+  // ------------------------------------------------------------------ custom-prompt-only mode
+  if (mode === 'custom') {
+    const textModel = deps.textModel;
+    if (typeof textModel !== 'function') {
+      out.reason = 'provider-error';
+      out.detail = 'caption deps must provide textModel() for the custom-prompt mode';
+      return out;
+    }
+    const brief = customBrief(r, s);
+    if (!brief) {
+      out.reason = 'no-prompt';
+      out.detail = 'This page is set to write captions from the custom prompt, but the prompt box is empty. Write the instructions in Settings, or pick the vision mode.';
+      return out;
+    }
+    let res;
+    try {
+      res = await textModel({ apiKey: s.ai_api_key, model: s.ai_model || undefined, prompt: brief });
+    } catch (e) {
+      out.reason = 'provider-error';
+      out.detail = scrubSecret(`the provider call threw: ${errorText(e)}`);
+      return out;
+    }
+    res = res || {};
+    out.modelNote = scrubSecret(res.modelNote ?? '');
+    out.budget = res.budget || null;
+    if (!res.parsed) {
+      out.reason = transportReason(res.error);
+      out.detail = transportDetail(res.error);
+      return out;
+    }
+    let norm;
+    try { norm = grounding.normaliseCustomParsed(res.parsed); }
+    catch (e) { out.reason = 'not-grounded'; out.detail = scrubSecret(errorText(e)); return out; }
+
+    // Shape only. There is no observation on this path, so a grounding gate would be checking a
+    // caption against nothing - which is how the old gate refused every one of them.
+    const shape = grounding.checkShape(norm.caption, { maxChars: grounding.MAX_CUSTOM_CAPTION_CHARS });
+    if (!shape.caption) {
+      out.reason = 'not-grounded';
+      out.detail = scrubSecret(shape.reasons.join('; '));
+      return out;
+    }
+    if (!shape.ok) out.notes.push(shape.reasons.join('; '));
+    out.caption = grounding.assembleCaption({ caption: shape.caption, tags: norm.tags });
+    out.source = 'custom';
+    out.modelUsed = String(res.modelUsed ?? '');
+    out.ok = true;
+    out.reason = '';
+    return out;
+  }
+
+  // ------------------------------------------------------------------ vision mode
+  const frames = deps.frames;
+  const model = deps.model;
   if (typeof frames !== 'function' || typeof model !== 'function') {
     out.reason = 'provider-error';
     out.detail = 'caption deps must provide frames() and model()';
@@ -147,6 +438,7 @@ async function composeWork(row, settings, deps, opts) {
     out.detail = scrubSecret(fr.note || '');
     return out;
   }
+  const chosen = fr.files.slice(0, frameCount(s, fr.files.length));
 
   // RULING-15: the owner's own words decide whether a tag line is required. They are read here,
   // on the raw text, before anything has rewritten a count in it - neutralizeHashtagDemand caps
@@ -159,7 +451,7 @@ async function composeWork(row, settings, deps, opts) {
     pageName: s.pageName || '',
     ownerNote: ownerNote.trim(),
     customPrompt: customPrompt.trim(),
-    frameCount: fr.files.length,
+    frameCount: chosen.length,
     // RULING-15 again, the other half: the instruction the model is obeying and the floor the
     // caption is judged by are now decided by the SAME boolean. Commanding "exactly 3 to 5
     // hashtags" on a page whose owner refused them spent the owner's tokens on a line the gate
@@ -172,7 +464,7 @@ async function composeWork(row, settings, deps, opts) {
     res = await model({
       apiKey: s.ai_api_key,
       model: s.ai_vision_model || VISION_MODEL,
-      images: fr.files.map(f => (f && f.dataUrl) || ''),
+      images: chosen.map(f => (f && f.dataUrl) || ''),
       promptText: prompt,
       prompt,
     });
@@ -188,17 +480,14 @@ async function composeWork(row, settings, deps, opts) {
   // box - and an owner who pastes a key where a model name goes has only ever been told by this
   // app's own comment that the queue is not the place to find that out. Same scrub, same cap.
   out.modelNote = scrubSecret(res.modelNote ?? '');
+  out.budget = res.budget || null;
   if (!res.parsed) {
-    const err = String(res.error ?? '');
-    // Named here, so the row keeps the distinction between "the owner has no key" and "the
-    // provider is down": both arrive as a transport error and only the prefix says which.
-    // Anything else from the transport is an outage as far as this row cares - except the two
-    // answers above, which are this app's own mistake and are not allowed to borrow the outage
-    // bucket just because they arrive on the same field.
-    out.reason = err.startsWith('no-api-key') ? 'no-api-key'
-      : (err.startsWith('no-frames') || CALLER_FAULT_PREFIXES.some((p) => err.startsWith(p)))
-        ? 'no-frames' : 'provider-error';
-    out.detail = scrubSecret(err.replace(/^provider-error:\s*/, ''));
+    // Named through transportReason, so the row keeps the distinction between "the owner has no
+    // key", "the provider is down" and "today's token budget is spent": all three arrive on the
+    // same field and only its prefix says which. Only `ai-budget` stops a whole batch, because
+    // only that one is still true an hour from now.
+    out.reason = transportReason(res.error);
+    out.detail = transportDetail(res.error);
     return out;
   }
 
@@ -209,19 +498,32 @@ async function composeWork(row, settings, deps, opts) {
 
   // Tags the owner refused are dropped before the gate, so the gate judges the caption that is
   // actually going out: an invented tag nobody is about to post cannot be the reason a real
-  // caption is thrown away, and a page that asked for none is not in breach of a floor it
-  // switched off.
+  // caption is thrown away, and a page that asked for none is not answered with a wall.
   const tags = tagsRequired ? norm.tags : [];
   const check = grounding.checkGrounding({
     seen: norm.seen, caption: norm.caption, tags, ownerNote: ownerNote.trim(), tagsRequired,
   });
-  if (!check.ok) {
+  // The gate's verdict and its repair are both read. `ok` means the reply can go out exactly as
+  // the model wrote it; otherwise `repaired.caption` is the honest best - the observation itself
+  // when the caption claimed things nobody saw. Nothing that arrives as `ok: false` with an empty
+  // repair is a caption at all, and only that case still costs a reel its text.
+  const body = check.ok ? norm.caption : check.repaired.caption;
+  if (!body) {
     out.reason = 'not-grounded';
     out.detail = scrubSecret(check.reasons.join('; '));
     return out;
   }
+  out.notes = check.repaired.notes;
+  out.repaired = !check.ok || check.repaired.changed;
+  // The notes ride in `modelNote`, which is the field the queue already renders as "something
+  // happened to this caption". Without it a repaired caption is indistinguishable from one the
+  // model wrote word for word, and the owner cannot tell that the tag line is not theirs.
+  if (out.notes.length) out.modelNote = scrubSecret([out.modelNote, ...out.notes].filter(Boolean).join(' '));
 
-  out.caption = grounding.assembleCaption({ caption: norm.caption, tags });
+  // The tag line always comes from the repair, never from the reply: `ok` says nothing about the
+  // tags any more, and an unbacked hashtag is dropped whether or not the caption passed.
+  out.caption = grounding.assembleCaption({ caption: body, tags: check.repaired.tags });
+  out.source = 'vision';
   out.ok = true;
   out.reason = '';
   out.modelUsed = String(res.modelUsed ?? '');
@@ -323,10 +625,22 @@ function captionOutcome(row = {}, r = {}) {
     // The observation is kept even on a refusal (that is what the owner reads to explain the clip
     // themselves), and a refusal that saw nothing keeps whatever an earlier pass saw.
     seen: String(r.seen || (row && row.seen) || ''),
-    // 'vision' is only ever reachable from here on `ok`, and `ok` is only ever set by the gate in
-    // composeWork - so the gate stays the only writer of a non-empty AI caption, structurally.
-    source: ok ? 'vision' : String((row && row.caption_source) || ''),
-    grounded: ok ? true : (row && row.caption_grounded) === true,
+    // Which of the four writers owns this text. It used to be a two-way choice - not `custom` means
+    // `vision` - and that default would now file a caption this machine measured as something a
+    // Groq model wrote, on the one path whose entire purpose is that no model was asked. A row may
+    // only ever be stamped with a writer that actually produced it.
+    source: ok ? (CAPTION_WRITERS.includes(r.source) ? r.source : 'vision') : String((row && row.caption_source) || ''),
+    // A custom-prompt caption is NOT grounded: nothing observed was checked against, because the
+    // mode does not look at the clip. Recording it as grounded would be the exact lie this
+    // column exists to prevent, and it would make the owner's own instruction-following text
+    // indistinguishable from a caption the frames vouch for.
+    //
+    // The local mode splits the same way, on the same principle: with a file it restates measured
+    // numbers, which is vouchable; without one it is the page's own words and nothing was observed,
+    // which is not.
+    grounded: ok
+      ? (r.source === 'custom' ? false : (r.source === 'local' ? r.measured === true : true))
+      : (row && row.caption_grounded) === true,
     // A reason outside the known set is a bug upstream, and 'not-grounded' is the honest
     // translation of "we cannot vouch for this": the queue never renders a word it has no
     // sentence for.
@@ -389,7 +703,12 @@ async function writeCaptionOutcome(client, row, r, { userId = '', pageId = '', w
 // one exception, and it is deliberate: the throw means the caller's own write may never have run,
 // so the loop stamps it once with the refusal bucket rather than leaving an unstamped row behind.
 //
-//   report = { done, grounded, refused, failed: [{ id, reason }], ms }
+//   report = { done, grounded, refused, failed: [{ id, reason }], ms, stopped }
+//
+// `stopped` names the reason the run ended early, or ''. Two things end a run: the wall clock,
+// and a daily token ceiling. The first has always been here; the second is new, and it is the
+// difference between a folder import that spent its whole budget discovering that Groq says
+// "200,000 tokens per day" and one that says it on the first clip and stops.
 async function runCaptionBatch(rows, {
   composeOne, refuseOne,
   budgetMs = CAPTION_BATCH_BUDGET_MS,
@@ -398,19 +717,18 @@ async function runCaptionBatch(rows, {
   sleepImpl = sleep,
   now = () => Date.now(),
 } = {}) {
-  const report = { done: 0, grounded: 0, refused: 0, failed: [], ms: 0 };
+  const report = { done: 0, grounded: 0, refused: 0, failed: [], ms: 0, stopped: '' };
   const list = Array.isArray(rows) ? rows : [];
   if (!list.length) return report;
   if (typeof composeOne !== 'function' || typeof refuseOne !== 'function') {
     throw new TypeError('runCaptionBatch needs composeOne() and refuseOne()');
   }
   const started = now();
-  let first = true;
-  for (const row of list) {
+  for (let i = 0; i < list.length; i++) {
+    const row = list[i];
     // Sequential on purpose: 25 parallel vision calls on one account is a rate-limit wall, and
     // the wait between rows is what the loops this replaces already had.
-    if (!first && gapMs > 0) await sleepImpl(gapMs);
-    first = false;
+    if (i > 0 && gapMs > 0) await sleepImpl(gapMs);
     const remaining = budgetMs - (now() - started);
     let result;
     // A row-level throw does not end the run. Both seams are the CALLER's code: composeOne reads
@@ -454,6 +772,29 @@ async function runCaptionBatch(rows, {
     report.done++;
     if (r.ok) report.grounded++;
     else report.failed.push({ id: row && row.id, reason: r.reason || 'not-grounded' });
+
+    // A DAILY ceiling is still true for the next clip, and for the one after that, for hours.
+    // Retrying it across a folder is how 16 of 23 attempts on this machine arrived as "gave up
+    // after retries": the number the owner needed was spent three times over and then thrown away.
+    // So the run stops here, and every row it will never reach is stamped with the same sentence
+    // rather than left with last run's silence.
+    if (r.reason === 'ai-budget') {
+      report.stopped = 'ai-budget';
+      const rest = list.slice(i + 1);
+      for (const row2 of rest) {
+        const skipped = {
+          ...blank(), reason: 'ai-budget',
+          detail: scrubSecret(r.detail || "today's AI word budget is used up"),
+        };
+        report.done++;
+        report.refused++;
+        report.failed.push({ id: row2 && row2.id, reason: 'ai-budget' });
+        try { await refuseOne(row2, skipped); }
+        catch { /* a stamp that failed is reported in `failed` above; one dead row must not cost
+                   the rest of the folder their explanation. */ }
+      }
+      break;
+    }
   }
   report.ms = now() - started;
   return report;
@@ -463,5 +804,7 @@ module.exports = {
   composeCaptionForRow, runCaptionBatch, DEFAULT_DEPS, GROUND_REASONS,
   captionFramesDir, FRAMES_SUBDIR, scrubSecret,
   captionOutcome, ownerCaptionResult, writeCaptionOutcome, CAPTION_OUTCOME_SQL,
+  captionMode, captionRequestMode, frameCount, customBrief, transportReason,
+  captionsAtImport, needsLocalCaption, freeCaptionTargets, composeLocalCaption,
   CAPTION_CLIP_BUDGET_MS, CAPTION_BATCH_BUDGET_MS, CAPTION_ROW_GAP_MS, DETAIL_LIMIT,
 };

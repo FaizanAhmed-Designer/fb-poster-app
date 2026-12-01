@@ -1,8 +1,13 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
-const { DEFAULT_SETTINGS, validTime, validatePattern, validateWeeklyPattern, mergeSettings, planSchedule, slotsForDay, capacityInRange } = require('../scheduling.cjs');
+const { DEFAULT_SETTINGS, validTime, validatePattern, validateWeeklyPattern, mergeSettings, planSchedule, slotsForDay, capacityInRange, jitterOffsetMs } = require('../scheduling.cjs');
 
-const NO_JITTER = { ...DEFAULT_SETTINGS, jitter_min: 0, jitter_max: 0, timezone: null };
+// "No jitter" now means both tiers off: the small windows at zero AND the big tier's draw at
+// 0%. DEFAULT_SETTINGS carries a 10-15-minute big tier at 15%, because the owner asked for post
+// times that do not land on the same minute every day, so a fixture that wants the round clock
+// has to switch that opt-in back off - which is exactly what a page that never wanted jitter
+// would set.
+const NO_JITTER = { ...DEFAULT_SETTINGS, jitter_min: 0, jitter_max: 0, jitter_big_min: 0, jitter_big_max: 0, jitter_big_pct: 0, timezone: null };
 
 test('validTime: strict HH:MM only', () => {
   assert.ok(validTime('09:05'));
@@ -52,10 +57,47 @@ test('mergeSettings: valid values pass through, bad pattern falls back', () => {
     ai_enabled: false, ai_model: 'openai/gpt-oss-120b', ai_vision_model: '', ai_api_key: '', delete_after_post: true,
     weekly_enabled: false, weekly_pattern: null, sync_folder: '',
     timezone: 'Europe/London', ai_prompt: '', import_batch_size: 12,
+    ai_frames: 1, ai_caption_mode: 'vision',
+    jitter_big_min: 20, jitter_big_max: 25, jitter_big_pct: 15, daily_page_cap: null,
   });
   // A missing/garbage window size falls back to the 25-video default.
   assert.strictEqual(mergeSettings({}).import_batch_size, 25);
   assert.strictEqual(mergeSettings({ import_batch_size: 'nonsense' }).import_batch_size, 25);
+});
+
+test('mergeSettings: the two caption modes and the frame dial are stored as the app reads them', () => {
+  assert.equal(mergeSettings({ ai_caption_mode: 'Custom' }).ai_caption_mode, 'custom');
+  assert.equal(mergeSettings({ ai_caption_mode: 'off' }).ai_caption_mode, 'off');
+  assert.equal(mergeSettings({ ai_caption_mode: 'everything' }).ai_caption_mode, 'vision', 'an unknown mode is the default, not a guess');
+  assert.equal(mergeSettings({}).ai_caption_mode, 'vision', 'and no setting at all is what every page does today');
+  // 1..3: the provider takes at most three images, and zero frames is a caption about nothing.
+  for (const [v, want] of [[undefined, 1], [0, 1], [-5, 1], [1, 1], [2, 2], [3, 3], [9, 3], ['two', 1]]) {
+    assert.equal(mergeSettings({ ai_frames: v }).ai_frames, want, `ai_frames ${JSON.stringify(v)}`);
+  }
+  // null is the owner CLEARING the override, which is a different fact from a garbage value.
+  assert.equal(mergeSettings({}).daily_page_cap, null);
+  assert.equal(mergeSettings({ daily_page_cap: null }).daily_page_cap, null);
+  assert.equal(mergeSettings({ daily_page_cap: '' }).daily_page_cap, null);
+  assert.equal(mergeSettings({ daily_page_cap: 'nonsense' }).daily_page_cap, null);
+  assert.equal(mergeSettings({ daily_page_cap: 2 }).daily_page_cap, 2);
+  assert.equal(mergeSettings({ daily_page_cap: 0 }).daily_page_cap, 0, 'an explicit zero is a page parked on purpose');
+});
+
+test('mergeSettings: the big jitter tier is always a window above the small one, and still a window', () => {
+  // A tier that overlaps the small one is not "big", and clamping both of its ends collapses it
+  // to a single fixed offset - which takes the randomness out of the tier it exists to add.
+  const overlapping = mergeSettings({ jitter_min: 5, jitter_max: 20, jitter_big_min: 10, jitter_big_max: 15 });
+  assert.equal(overlapping.jitter_big_min, 20);
+  assert.equal(overlapping.jitter_big_max, 25, 'the same 5-minute width, slid up rather than flattened');
+
+  const reversed = mergeSettings({ jitter_min: 0, jitter_max: 3, jitter_big_min: 40, jitter_big_max: 12 });
+  assert.equal(reversed.jitter_big_min, 12, 'a tier typed high-to-low is ordered, not discarded');
+  assert.equal(reversed.jitter_big_max, 40);
+
+  const off = mergeSettings({ jitter_min: 0, jitter_max: 0, jitter_big_pct: 0 });
+  assert.equal(off.jitter_big_pct, 0, '0% never draws the big tier at all, which is how an owner turns this off');
+  assert.equal(mergeSettings({ jitter_big_pct: 500 }).jitter_big_pct, 100);
+  assert.equal(mergeSettings({ jitter_big_pct: -4 }).jitter_big_pct, 0);
 });
 
 test('mergeSettings: clamps out-of-range numbers', () => {
@@ -79,6 +121,54 @@ test('planSchedule: never pulls a post before its slot (regression: old max-gap 
   const times = planSchedule(s, 2, new Date(2026, 0, 1, 8, 0));
   assert.strictEqual(times[0].getHours(), 12);
   assert.strictEqual(times[1].getHours(), 19); // was 16:00 before the fix
+});
+
+// ---------------------------------------------------------------- the two-tier jitter
+
+test('jitter goes BOTH ways: a one-directional shift is still a clock, just a wider one', () => {
+  const s = { ...NO_JITTER, jitter_min: 2, jitter_max: 3, jitter_big_pct: 0 };
+  // A generator that always says "negative" must actually produce negative offsets; the
+  // old code multiplied the slot forward and could not.
+  const offs = Array.from({ length: 20 }, () => jitterOffsetMs(s, () => 0.1));
+  assert.ok(offs.every(o => o < 0), `always-negative draws must all move earlier: ${offs[0]}`);
+  const both = Array.from({ length: 200 }, () => jitterOffsetMs(s));
+  assert.ok(both.some(o => o < 0) && both.some(o => o > 0), 'half of all posts should land BEFORE their slot');
+  for (const o of both) {
+    const m = Math.abs(o) / 60000;
+    assert.ok(m >= 2 && m < 4, `a 2-3 minute tier stayed inside 2-3 plus seconds: ${m}`);
+  }
+});
+
+test('jitter never lands a post on the wrong day, and never on the exact minute it started from', () => {
+  const s = { ...NO_JITTER, jitter_min: 0, jitter_max: 0, jitter_big_min: 20, jitter_big_max: 25, jitter_big_pct: 100 };
+  // A 00:05 slot with a -20..-25 minute tier would be yesterday's post. The guard mirrors it
+  // onto the round slot rather than silently moving a day of the schedule.
+  const times = planSchedule(s, 1, new Date(2026, 0, 1, 8, 0), { rnd: () => 0.01 });
+  assert.strictEqual(times.length, 1);
+  const d = new Date(times[0]);
+  assert.ok(d.getDate() === 1, `stayed on 1 January: ${d.toString()}`);
+  assert.ok(d >= new Date(2026, 0, 1, 8, 0), 'and never earlier than the moment the plan was made');
+});
+
+test('the big tier fires about as often as the owner set, and the small tier covers the rest', () => {
+  const s = { ...NO_JITTER, jitter_min: 2, jitter_max: 3, jitter_big_min: 10, jitter_big_max: 15, jitter_big_pct: 15 };
+  let big = 0, small = 0, zero = 0;
+  for (let i = 0; i < 20000; i++) {
+    const o = Math.abs(jitterOffsetMs(s)) / 60000;
+    if (o < 2) zero++;
+    else if (o < 10) small++;
+    else big++;
+  }
+  assert.equal(zero, 0, 'a tier that is switched on is never a no-op');
+  const pct = (big / (big + small)) * 100;
+  assert.ok(pct > 12 && pct < 18, `15% asked for, ${pct.toFixed(1)}% drawn`);
+});
+
+test('jitter off is off: no seconds, no drift, the owner\'s exact times', () => {
+  for (const pct of [0, undefined]) {
+    const s = { ...NO_JITTER, jitter_min: 0, jitter_max: 0, jitter_big_pct: pct };
+    for (let i = 0; i < 500; i++) assert.equal(jitterOffsetMs(s), 0, 'a page that never opted in gets the clock it set');
+  }
 });
 
 test('planSchedule: enforces min gap by pushing later', () => {

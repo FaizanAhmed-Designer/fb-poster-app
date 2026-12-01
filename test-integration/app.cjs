@@ -252,6 +252,13 @@ async function start() {
   // test teardown could reach the directory. The harness owns the leak, so the harness
   // wraps the whole body and cleans up in its own catch.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fbinteg-'));
+  // The update check reads two folders (staged package, launcher state). Both live
+  // inside this scratch dir, which cleanup() already removes, so a test can stage a
+  // package without touching the one the owner put there for prod.
+  const updatesDir = path.join(tmp, 'updates');
+  const updateStateDir = path.join(tmp, 'update-state');
+  fs.mkdirSync(updatesDir, { recursive: true });
+  fs.mkdirSync(updateStateDir, { recursive: true });
   let child = null;
   try {
     // Prove this process is on the scratch database before anything is written. The
@@ -286,7 +293,19 @@ async function start() {
     ];
     fs.writeFileSync(envFile, lines.join('\r\n'), 'utf8');
 
-    const childEnv = { ...process.env, DOTENV_CONFIG_PATH: envFile, PG_DATABASE: SCRATCH_DB, PORT: String(PORT) };
+    const childEnv = {
+      ...process.env,
+      DOTENV_CONFIG_PATH: envFile,
+      PG_DATABASE: SCRATCH_DB,
+      PORT: String(PORT),
+      // Same reasoning as UPDATE_FEED_URL above: the update check now also looks at the
+      // local package folder, and on the owner's machine that folder can legitimately
+      // contain a real update.zip staged for prod. A test must not see it - and must
+      // never write its update request into the app root, where the live launcher
+      // watches for one and would act on it.
+      FBPOSTER_UPDATES_DIR: updatesDir,
+      FBPOSTER_UPDATE_STATE_DIR: updateStateDir,
+    };
     child = spawn(process.execPath, ['server.cjs'], { cwd: REPO, env: childEnv });
     const tail = [];
     child.stdout.on('data', d => tail.push(String(d)));
@@ -334,7 +353,7 @@ async function start() {
       return { status: res.status, json, text, headers: res.headers };
     };
 
-    return { base, api, child, tmp, envFile, port: PORT, adminKey: ADMIN_KEY, childEnv, beforeFingerprint: capturedFingerprint, tail: () => tail.join(''), stop: () => stop(child), db: dbClient };
+    return { base, api, child, tmp, envFile, port: PORT, adminKey: ADMIN_KEY, childEnv, updatesDir, updateStateDir, beforeFingerprint: capturedFingerprint, tail: () => tail.join(''), stop: () => stop(child), db: dbClient };
   } catch (err) {
     // stop() first: on Windows a log file the server still holds would make the removal
     // below fail, and this is the path that keeps the cleartext password off the disk.
