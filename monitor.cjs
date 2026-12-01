@@ -4,6 +4,12 @@ const { planSchedule } = require('./scheduling.cjs');
 const { notifyChannels } = require('./notify.cjs');
 const { logInfo, logWarn, logError, recordMonitorEvent } = require('./logger.cjs');
 const { TOKEN_WARN_DAYS, daysUntil, dayKey, shouldWarnToday, warningText } = require('./tokenWatch.cjs');
+const { runtimePort } = require('./config/mode.cjs');
+
+// The self-probe used to be hard-coded to 8081. On a cloud VM the service listens on
+// whatever PORT systemd gave it, so the monitor cried "scheduler down" every minute
+// and spammed webhooks while the app was perfectly healthy.
+const SELF_READY_URL = String(process.env.FBPOSTER_SELF_URL || `http://127.0.0.1:${runtimePort()}/ready`);
 
 const MONITOR_TICK_MS = 60_000;
 const MISSED_THRESHOLD_MS = 30 * 60_000;
@@ -208,7 +214,7 @@ async function checkTokenExpiry() {
 
 async function checkSchedulerHealth() {
   try {
-    const res = await fetch('http://127.0.0.1:8081/ready', { signal: AbortSignal.timeout(5000) });
+    const res = await fetch(SELF_READY_URL, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) {
       logWarn('[MONITOR] scheduler health check failed', { status: res.status });
       notifyChannels('Easy FB Poster', 'Scheduler health check failed — please verify server');

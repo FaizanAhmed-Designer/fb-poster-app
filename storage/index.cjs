@@ -11,8 +11,7 @@ const { cloudinary } = require('./cloudinary.cjs');
 
 // A hosted run is configured by either one CLOUDINARY_URL or the three loose variables it
 // expands to. The URL wins when both are present, so a deployment cannot hold two accounts
-// and land on either one at random. Returns null when neither is complete, which is no
-// longer fatal: storageFor falls back to the local store and warns.
+// and land on either one at random. Returns null when neither is complete.
 function cloudinaryFromEnv(env) {
   const url = String(env.CLOUDINARY_URL || '').trim();
   if (url) return cloudinary({ url });
@@ -27,11 +26,12 @@ function storageFor(env = process.env, { uploadRoot, f } = {}) {
   if (isHosted(env)) {
     const store = cloudinaryFromEnv(env);
     if (store) return store;
-    // Cloud storage is optional. A hosted run with no Cloudinary credentials used to be
-    // refused at boot (server.cjs exit 5), but paid credits were the single point of
-    // failure and once spent they did not come back - so the run falls back to the local
-    // store and says so, instead of refusing to start.
-    console.warn('[FB-POSTER] hosted disabled, falling back to local');
+    // The cloud VM's local disk is ephemeral. Falling back to it meant uploads worked
+    // until the next redeploy and then vanished, while every queue row still pointed at
+    // a missing file. Fail at boot instead: the credentials are a one-time setup step.
+    const err = new Error('Hosted mode needs Cloudinary storage. Set CLOUDINARY_URL (or CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET) before starting; local disk is only for desktop mode.');
+    err.code = 'CLOUD_STORAGE_REQUIRED';
+    throw err;
   }
   return localStorage({ uploadRoot, f });
 }

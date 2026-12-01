@@ -104,6 +104,14 @@ function readFrameText({ framePaths = [], runPowerShell = null, timeoutMs = OCR_
   const frames = frameFiles(framePaths);
   if (!frames.length) return Promise.resolve({ ok: false, reason: 'no-frames', frameText: [], language: '', detail: 'no frame files were given to read' });
 
+  // The Windows OCR engine is reached through PowerShell. On Linux (the cloud VM)
+  // spawning powershell.exe is pointless and, if a binary of that name is present,
+  // dangerous. Answer as a missing tool so the caption composer falls back to its
+  // other facts. An explicitly injected runner is still allowed, for the tests.
+  if (!runPowerShell && process.platform !== 'win32') {
+    return Promise.resolve({ ok: false, reason: 'no-powershell', frameText: [], language: '', detail: 'frame OCR needs Windows PowerShell; captions still work from video facts' });
+  }
+
   const run = runPowerShell || defaultRun;
   return Promise.resolve()
     .then(() => run(SCRIPT, { frames, timeoutMs }))

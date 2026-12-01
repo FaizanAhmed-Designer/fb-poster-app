@@ -6,12 +6,14 @@ const multer = require('multer');
 // quiet: dotenv 17 prints a promotional one-liner to stdout on every load. This process
 // is supervised, its stdout goes into app.log, and a helper script that reads a child's
 // stdout as data would read that line as data.
-// PORT in the shell (before dotenv) is what the caller explicitly asked for. The .env
-// file belongs to the production copy on this machine — its PORT=8081 must not drag a
-// development run onto the port prod is already holding, so development only honours
-// the shell PORT, never the file's.
+// PORT in the shell (before dotenv) is what the caller explicitly asked for. On a cloud
+// VM the service manager (systemd) supplies the real environment, so a stale .env file
+// in the repository must NOT override it — otherwise Windows pg_dump paths and an old
+// PORT=8081 silently replace the production configuration on every restart.
+// override:false: an explicitly set environment variable always wins; the file only
+// fills in what is missing. Development still keeps its own port logic below.
 const SHELL_PORT = process.env.PORT;
-require('dotenv').config({ path: process.env.DOTENV_CONFIG_PATH, override: true, quiet: true });
+require('dotenv').config({ path: process.env.DOTENV_CONFIG_PATH, override: false, quiet: true });
 
 // Which copy of the app this is: 'production' posts for real on 8081/fb_poster,
 // 'development' builds the next feature on 8099/fb_poster_dev. This MUST be decided
@@ -39,18 +41,33 @@ const HOSTED = isHosted();
 const RUNTIME_PORT = APP_ENV === 'development'
   ? (Number(String(SHELL_PORT || '').trim()) || 8099)
   : runtimePort();
+// The monitor probes this process over loopback and reads PORT from the environment.
+// Keep it in step with the port actually chosen, including the dev default.
+process.env.PORT = String(RUNTIME_PORT);
 const { pool, init, acquireInstanceLock, releaseInstanceLock } = require('./localdb.cjs');
 const { stopMonitor } = require('./monitor.cjs');
 const { stopScheduler } = require('./scheduler.cjs');
 
+let shuttingDown = false;
+
+// A supervised cloud process must DIE on a fatal error. Logging and carrying on meant
+// systemd saw a healthy PID while the process held a stale DB lock and a half-finished
+// post; the service could never restart it. We still take the graceful path so the
+// instance lock and the DB pool are released before the exit.
 process.on('uncaughtException', (err) => {
   logError('Uncaught Exception', { error: err.message, stack: err.stack });
+  gracefulShutdown('uncaughtException: ' + err.message).finally(() => process.exit(1));
 });
 process.on('unhandledRejection', (reason) => {
   logError('Unhandled Rejection', { reason: String(reason) });
+  // An unhandled rejection is not always fatal in Node, but on a 24/7 worker it means
+  // a promise chain broke silently. Stop so the supervisor can start a clean process.
+  gracefulShutdown('unhandledRejection: ' + String(reason)).finally(() => process.exit(1));
 });
 
 async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   logWarn(`Received ${signal} — shutting down gracefully`);
   try {
     // A keep-alive socket stuck mid-stream can make server.close() never call
@@ -118,8 +135,44 @@ function sameSecret(a, b) {
   return crypto.timingSafeEqual(ba, bb);
 }
 
+// Basic auth over the public interface is the only gate between the internet and the
+// Facebook pages this app can post to. A wrong password is cheap to guess in a loop, so
+// count failures per client IP and pause repeated guesses. This is deliberately small
+// and in-memory: a restart clears it, and a real reverse proxy can add a stricter rule.
+const AUTH_WINDOW_MS = 60_000;
+const AUTH_MAX_FAILURES = 15;
+const AUTH_PAUSE_MS = 5 * 60_000;
+const authFailures = new Map();
+function clientIp(req) {
+  return String(req.ip || (req.socket && req.socket.remoteAddress) || 'unknown');
+}
+function authFailureState(ip, now) {
+  const s = authFailures.get(ip);
+  if (!s || now - s.windowStart > AUTH_WINDOW_MS) return { failures: 0, windowStart: now, pausedUntil: s ? s.pausedUntil : 0 };
+  return s;
+}
+function authPaused(ip, now) {
+  const s = authFailures.get(ip);
+  if (!s || now >= s.pausedUntil) return false;
+  // Keep the map bounded even if a client keeps rotating source ports.
+  if (authFailures.size > 5000) authFailures.clear();
+  return true;
+}
+function recordAuthFailure(ip, now) {
+  const s = authFailureState(ip, now);
+  s.failures += 1;
+  if (s.failures >= AUTH_MAX_FAILURES) s.pausedUntil = now + AUTH_PAUSE_MS;
+  authFailures.set(ip, s);
+}
+
 app.use((req, res, next) => {
   if (!PUBLIC_BIND || PUBLIC_EXEMPT.has(req.path)) return next();
+  const now = Date.now();
+  const ip = clientIp(req);
+  if (authPaused(ip, now)) {
+    logWarn('[AUTH] too many failed password attempts', { ip, path: req.path });
+    return res.status(429).json({ error: 'Too many failed attempts. Try again shortly.' });
+  }
   const header = String(req.headers.authorization || '');
   const m = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(header);
   if (m) {
@@ -128,8 +181,12 @@ app.use((req, res, next) => {
     const split = decoded.indexOf(':');
     const user = split < 0 ? '' : decoded.slice(0, split);
     const pass = split < 0 ? '' : decoded.slice(split + 1);
-    if (sameSecret(user, PUBLIC_USER) && sameSecret(pass, PUBLIC_PASSWORD)) return next();
+    if (sameSecret(user, PUBLIC_USER) && sameSecret(pass, PUBLIC_PASSWORD)) {
+      authFailures.delete(ip);
+      return next();
+    }
   }
+  recordAuthFailure(ip, now);
   res.set('WWW-Authenticate', 'Basic realm="FB Poster", charset="UTF-8"');
   return res.status(401).json({ error: 'This FB Poster is hosted, so it needs the password set in the app settings.' });
 });
@@ -171,7 +228,13 @@ function failRoute(req, res, err, status = 500) {
     message: err && err.message,
     stack: process.env.NODE_ENV === 'development' ? (err && err.stack) : undefined,
   });
-  if (!res.headersSent) res.status(status).json({ error: (err && err.message) || 'Internal server error' });
+  if (res.headersSent) return;
+  // On a public bind, raw driver / SQL / filesystem messages are an information leak
+  // to whoever finds the URL. The log keeps the full message for the operator.
+  const message = PUBLIC_BIND && status >= 500
+    ? 'Server error. Check the application log.'
+    : ((err && err.message) || 'Internal server error');
+  res.status(status).json({ error: message });
 }
 
 // HTTP server handle, assigned in init().then() so gracefulShutdown can close it.
@@ -598,7 +661,7 @@ const { notifyChannels } = require('./notify.cjs');
 const { resolveFileExistence, classifyQueueHealth } = require('./queueHealth.cjs');
 const { planAdmission } = require('./importWindow.cjs');
 const { captionFromFileName } = require('./nameCaption.cjs');
-const { deleteQueuedVideo, clearPostedVideos } = require('./queueCleanup.cjs');
+const { deleteQueuedVideo, clearPostedVideos, removeSourceFiles } = require('./queueCleanup.cjs');
 
 // There is deliberately no power watcher here any more. It used to spawn a hidden
 // PowerShell that vetoed a shutdown and popped a box when Windows tried to sleep, and its
@@ -1915,8 +1978,15 @@ app.post('/api/queue/bulk-action', async (req, res) => {
       return res.json({ ok: true, retried: eligible.rowCount });
     }
     if (action === 'cancel') {
-      const { rowCount } = await pool.query(`delete from queue where id = ANY($1::uuid[]) and user_id = $2 and page_id = $3 and status in ('queued','failed','duplicate') returning id`, [ids, LOCAL_USER, pageId]);
-      return res.json({ ok: true, deleted: rowCount });
+      const { rows } = await pool.query(`delete from queue where id = ANY($1::uuid[]) and user_id = $2 and page_id = $3 and status in ('queued','failed','duplicate') returning id, file_path, storage_kind, storage_ref`, [ids, LOCAL_USER, pageId]);
+      // A raw delete removed the row but left the Cloudinary asset billed forever.
+      // Use the same cleanup as a single delete, including reporting what could not
+      // be reclaimed so the failure is visible in the log.
+      const cleanup = await removeSourceFiles(rows, UPLOAD_ROOT, false, STORE);
+      if (cleanup.orphaned || cleanup.failed) {
+        logWarn('[CLEANUP] bulk cancel left assets behind', { orphaned: cleanup.orphaned, failed: cleanup.failed, pageId });
+      }
+      return res.json({ ok: true, deleted: rows.length, storageRemoved: cleanup.removed, storageFailed: cleanup.failed + cleanup.orphaned });
     }
     if (action === 'reschedule') {
       const when = req.body?.when ? new Date(req.body.when) : null;
@@ -2349,11 +2419,9 @@ init().then(async () => {
     await pool.end().catch(() => {});
     process.exit(4);
   }
-  // Exit 5, not 4: a missing password and an unusable store are different mistakes, and a
-  // supervisor that restarts on either will loop forever on the one that needs a human to
-  // fix the configuration. Storage no longer refuses over missing cloud credentials - a
-  // hosted run with none falls back to the local store - so this guard is for a store that
-  // genuinely cannot be built, not for a credit that ran out.
+  // Exit 5, not 4: a missing password and an unusable store are different mistakes.
+  // Hosted mode without Cloudinary is a config error caught here, before the socket is
+  // bound, so a restart loop never serves uploads that would vanish on the next deploy.
   if (STORAGE_PROBLEM) {
     console.error('[FB-POSTER] REFUSING TO START: ' + STORAGE_PROBLEM);
     console.error('[FB-POSTER] The store cannot be built, and the first upload is the worst moment to discover it.');

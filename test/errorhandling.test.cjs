@@ -24,9 +24,9 @@ test('/ready reports monitor health (not just the raw snapshot)', () => {
   assert.match(ready, /last_tick_age_ms/, '/ready must compute last_tick_age_ms');
   assert.match(ready, /healthy/, '/ready must compute healthy');
 });
-test('dotenv uses override:true so the provisioned .env wins', () => {
-  // The contract is override:true; other keys (quiet, see test/hosted.test.cjs) may follow.
-  assert.match(s, /config\(\{\s*path:\s*process\.env\.DOTENV_CONFIG_PATH,\s*override:\s*true[^}]*\}\)/);
+test('dotenv uses override:false so the real cloud environment wins', () => {
+  // A repo .env must not replace variables supplied by systemd on the VM.
+  assert.match(s, /config\(\{\s*path:\s*process\.env\.DOTENV_CONFIG_PATH,\s*override:\s*false[^}]*\}\)/);
 });
 test('installed bundle refuses to start without DOTENV_CONFIG_PATH', () => {
   assert.match(s, /!process\.env\.DOTENV_CONFIG_PATH[\s\S]{0,80}runtime[\s\S]{0,320}process\.exit\(2\)/);

@@ -613,14 +613,33 @@ async function runDue() {
 const TICK_MS = 30_000;
 let nextTickAt = Date.now() + TICK_MS;
 let tickHandle = null;
+let watchdogHandle = null;
+
+// Wire a Node-level watchdog: on any long stall force an immediate catch-up. It used
+// to be installed at require time, so even FBPOSTER_AUTOMATION=0 (route tests, or an
+// operator browsing without posting) silently ran due posts every couple of minutes.
+// It now lives and dies with the scheduler itself.
+function startWatchdog() {
+  if (watchdogHandle) return;
+  watchdogHandle = setInterval(() => {
+    if (Date.now() - nextTickAt > 4 * TICK_MS) {
+      logWarn('[SCHED] tick stalled; forcing immediate catch-up');
+      nextTickAt = Date.now() + TICK_MS;
+      runDue().catch(e => logError('[SCHED] loop error on stall recovery', { error: e.message }));
+    }
+  }, TICK_MS);
+  watchdogHandle.unref();
+}
 
 function startScheduler() {
   if (tickHandle) return;
+  nextTickAt = Date.now() + TICK_MS;
   runDue().catch(e => logError('[SCHED] first run error', { error: e.message }));
   tickHandle = setInterval(() => {
     nextTickAt = Date.now() + TICK_MS;
     runDue().catch(e => logError('[SCHED] loop error', { error: e.message }));
   }, TICK_MS);
+  startWatchdog();
   logInfo('[SCHED] scheduler started (30s tick, sleeps/resumes handled; NO auto-retry on failure)');
 }
 
@@ -628,20 +647,14 @@ function stopScheduler() {
   if (tickHandle) {
     clearInterval(tickHandle);
     tickHandle = null;
-    console.log('[SCHED] scheduler stopped');
   }
+  if (watchdogHandle) {
+    clearInterval(watchdogHandle);
+    watchdogHandle = null;
+  }
+  nextTickAt = Date.now() + TICK_MS;
+  console.log('[SCHED] scheduler stopped');
 }
-
-// Wire a Node-level watchdog too: on any long stall (should not happen normally)
-// force an immediate runDue. This runs through our own tick timer rather than a
-// platform-specific power event, so it works the same on every OS.
-setInterval(() => {
-  if (Date.now() - nextTickAt > 4 * TICK_MS) {
-    logWarn('[SCHED] tick stalled; forcing immediate catch-up');
-    nextTickAt = Date.now() + TICK_MS;
-    runDue().catch(e => logError('[SCHED] loop error on stall recovery', { error: e.message }));
-  }
-}, TICK_MS).unref();
 
 async function postNow(rowId, { force = false } = {}) {
   const { rows } = await pool.query('select * from queue where id = $1', [rowId]);

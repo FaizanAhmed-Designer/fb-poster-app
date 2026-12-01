@@ -21,13 +21,11 @@ test('storageFor picks the storage the mode asks for', () => {
   const hosted = storageFor({ APP_MODE: 'hosted', CLOUDINARY_URL: 'cloudinary://k:s@cloud' });
   assert.equal(hosted.kind, 'cloudinary');
 
-  // Cloud storage is optional now: a hosted run with no credentials falls back to the local
-  // store instead of throwing. Paid credits were the single point of failure, and once they
-  // were spent the run would not start at all - so the answer is a working local store.
-  const fell = storageFor({ APP_MODE: 'hosted' });
-  assert.equal(fell.kind, 'local', 'hosted with no cloud credentials lands on the local store');
-  assert.equal(storageFor({ APP_MODE: 'hosted', CLOUDINARY_CLOUD_NAME: 'half' }).kind, 'local',
-    'a partial set of credentials is not a half-configured cloud run - it is a local run');
+  // On a cloud VM the local disk is ephemeral. A hosted run without Cloudinary must
+  // refuse to start, or uploads vanish on the next deploy while rows still point at them.
+  assert.throws(() => storageFor({ APP_MODE: 'hosted' }), /Cloudinary/);
+  assert.throws(() => storageFor({ APP_MODE: 'hosted', CLOUDINARY_CLOUD_NAME: 'half' }), /Cloudinary/,
+    'a partial set of credentials is not a half-configured cloud run');
 });
 
 test('cleanup removes a remote asset by its ref, not by its url', async () => {
@@ -111,15 +109,13 @@ test('/uploads/:id hands a browser to the asset instead of sending a file that i
   assert.match(route, /res\.sendFile/, 'the desktop path is untouched');
 });
 
-test('a hosted start without cloud storage falls back to local before the socket is bound', () => {
+test('a hosted start without cloud storage is refused before the socket is bound', () => {
   const s = read('server.cjs');
   const decide = s.search(/storageFor\(/);
   const listen = s.indexOf('app.listen(PORT, HOST');
   assert.ok(decide > 0, 'the storage decision is made at boot');
   assert.ok(listen > 0);
-  // The local fallback is what a hosted run with no Cloudinary credits gets now. The exit
-  // codes that remain are the public-bind guard and the port-in-use guard - a missing
-  // storage bucket no longer stops the app from starting.
-  assert.ok(decide < listen, 'storage is resolved before the socket is bound, so a fallback is in place before a request can arrive');
-  assert.doesNotMatch(s, /STORAGE_PROBLEM[^;]{0,120}CLOUDINARY/i, 'no cloud-credential refusal remains on the boot path');
+  assert.ok(decide < listen, 'storage is resolved before the socket is bound, so a broken store cannot serve uploads');
+  assert.match(s, /if \(STORAGE_PROBLEM\)[\s\S]{0,240}process\.exit\(5\)/,
+    'a missing cloud store exits 5 before listening, so systemd cannot loop on a config error unseen');
 });
