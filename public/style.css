@@ -469,6 +469,21 @@ main {
 .pause-card.paused { border-color: var(--warning); background: var(--warning-soft); }
 .pause-card.paused #pauseTitle { color: var(--warning); }
 
+/* Storage: the bar is the volume, not this app's rows. A disk that is full stops
+   uploads whether or not the queue is empty, so the two numbers must not be
+   confused on the card. */
+.storage-meter { height: 8px; background: var(--bg-3); border-radius: 999px; overflow: hidden; margin: 10px 0 8px; }
+.storage-meter span { display: block; height: 100%; background: var(--accent); }
+.storage-meter.high span { background: var(--warning); }
+.storage-meter.full span { background: var(--danger); }
+.storage-line { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 12.5px; color: var(--text-3); }
+.storage-line strong { color: var(--text-1); }
+.storage-pages { margin-top: 14px; border-top: 1px solid var(--hairline); }
+.storage-page { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--hairline); font-size: 13px; }
+.storage-page:last-child { border-bottom: 0; }
+.storage-page .name { color: var(--text-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.storage-page .meta { color: var(--text-3); font-size: 12px; white-space: nowrap; }
+
 /* ---------- Inputs ---------- */
 input[type=password],
 input[type=text],

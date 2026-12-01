@@ -1,0 +1,43 @@
+// The storage card is read-only reporting plus one existing cleanup action. These
+// checks pin the parts that would misreport space: the per-page grouping, the disk
+// figures and the fact that the report sits behind the same auth gate as the queue.
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+
+const ROOT = path.join(__dirname, '..');
+const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
+
+test('the storage report sums queue bytes per page', () => {
+  const server = read('server.cjs');
+  const at = server.indexOf("app.get('/api/storage'");
+  assert.ok(at > -1, 'the route exists');
+  const body = server.slice(at, at + 2600);
+  assert.match(body, /group by page_id/, 'the card is per page, not one anonymous total');
+  assert.match(body, /sum\(file_size\) filter \(where storage_kind = 'file'\)/, 'disk bytes exclude cloud assets');
+  assert.match(body, /filter \(where status = 'posted'\)/, 'the card can say what is reclaimable');
+  assert.match(body, /MAX_UPLOAD_FILE_BYTES/, 'limits come from the enforced constants, not a second copy');
+  assert.match(body, /MIN_FREE_DISK_MB/);
+  assert.doesNotMatch(body, /UPLOAD_ROOT\s*[:,}]/, 'the absolute host path is not sent to the browser');
+});
+
+test('storage is behind the hosted auth gate', () => {
+  const server = read('server.cjs');
+  const gate = server.indexOf('if (!PUBLIC_BIND || PUBLIC_EXEMPT.has(req.path)) return next();');
+  const route = server.indexOf("app.get('/api/storage'");
+  assert.ok(gate > 0 && route > gate, 'the report describes the owner\'s content and must require the password');
+});
+
+test('the home card loads on every visit and offers per-page cleanup', () => {
+  const html = read('public/index.html');
+  const js = read('public/app.js');
+  assert.match(html, /id="storageCard"/);
+  assert.match(html, /id="storageBody"/);
+  const home = js.slice(js.indexOf('function showHome()'), js.indexOf('function showPage('));
+  assert.match(home, /loadStorage\(\)/, 'returning to the home view refreshes the figures');
+  const render = js.slice(js.indexOf('function renderStorage('), js.indexOf('async function clearPostedStorage('));
+  assert.match(render, /formatBytes/, 'sizes are human-readable');
+  assert.match(render, /clear-posted|data-clear-page/);
+  assert.match(js, /api\('\/api\/queue\/clear-posted'/, 'cleanup reuses the tested delete path');
+});

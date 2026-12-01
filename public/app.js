@@ -139,6 +139,8 @@ function showHome() {
   stopMonitorPolling();
   renderSidebar();
   renderHomeStatusReport();
+  loadControl();
+  loadStorage();
 }
 function showPage(page) {
   $('homeView').classList.add('hidden');
@@ -497,6 +499,61 @@ async function togglePause() {
     showToast(e.message, 'error');
     // The request failed, so the stored row did not change; put the banner back.
     renderControl({ paused: wasPaused, reason: '' });
+  }
+}
+
+// ---------- Storage ----------
+// The volume is the limit that actually stops uploads; the queue totals say what is
+// worth deleting. Both come from one endpoint so the card cannot show a stale half.
+async function loadStorage() {
+  const body = $('storageBody');
+  if (!body) return;
+  try { renderStorage(await api('/api/storage')); }
+  catch (e) { body.innerHTML = `<div class="status-loading">Could not read storage: ${esc(e.message)}</div>`; }
+}
+
+function storagePageName(id) {
+  const p = state.pages.find(x => x.id === id);
+  return p ? p.name : (id ? id.slice(0, 8) + '…' : 'Unassigned');
+}
+
+function renderStorage(d) {
+  const body = $('storageBody');
+  if (!body) return;
+  const free = Number.isFinite(d.disk?.freeBytes) ? d.disk.freeBytes : null;
+  const total = Number.isFinite(d.disk?.totalBytes) ? d.disk.totalBytes : null;
+  const used = free != null && total != null ? Math.max(0, total - free) : null;
+  const pct = used != null && total ? Math.min(100, Math.round(used / total * 100)) : 0;
+  const meter = pct >= 95 ? 'full' : pct >= 85 ? 'high' : '';
+  const pages = d.pages || [];
+  const rows = pages.map(p => `<div class="storage-page">
+      <span class="name">${esc(storagePageName(p.pageId))}</span>
+      <span class="meta">${p.videos} video(s) · ${formatBytes(p.bytes)}${p.posted ? ` · ${p.posted} posted` : ''}</span>
+      ${p.posted ? `<button class="ghost danger small" data-clear-page="${esc(p.pageId)}"><span class="spinner"></span><span class="btn-text">Clear posted</span></button>` : ''}
+    </div>`).join('');
+  body.innerHTML = `
+    <div class="storage-line"><strong>${free != null ? formatBytes(free) + ' free' : 'Free space unknown'}</strong>
+      <span>${used != null ? formatBytes(used) + ' used of ' + formatBytes(total) : ''}</span></div>
+    <div class="storage-meter ${meter}"><span style="width:${pct}%"></span></div>
+    <div class="storage-line"><span>${pages.length} page(s) · ${d.totals?.videos || 0} video(s) · ${formatBytes(d.totals?.bytes || 0)} stored</span>
+      <span>${d.limits?.reserveMb ? 'Uploads stop ' + d.limits.reserveMb + ' MB before the disk is full' : 'Uploads stop when the disk is full'}</span></div>
+    ${rows ? `<div class="storage-pages">${rows}</div>` : '<p class="sub" style="margin:14px 0 0">No videos on this server yet.</p>'}
+  `;
+  body.querySelectorAll('[data-clear-page]').forEach(btn => { btn.onclick = () => clearPostedStorage(btn.dataset.clearPage, btn); });
+}
+
+async function clearPostedStorage(pageId, btn) {
+  if (!confirm('Delete this page\'s posted videos and their files?\n\nThe posts stay on Facebook; only this app\'s copy and queue history are removed.')) return;
+  btn.disabled = true;
+  btn.classList.add('loading');
+  try {
+    const out = await api('/api/queue/clear-posted', { method: 'POST', body: JSON.stringify({ pageId }) });
+    showToast(`Cleared ${out.cleared || 0} posted video(s)`, 'success');
+    loadStorage();
+  } catch (e) {
+    showToast(e.message, 'error');
+    btn.disabled = false;
+    btn.classList.remove('loading');
   }
 }
 

@@ -382,6 +382,64 @@ app.post('/api/control/pause', async (req, res) => {
   } catch (e) { failRoute(req, res, e, 500); }
 });
 
+// ---------- Storage report ----------
+
+// Answers the two questions the UI cannot: how much room is actually left on the
+// volume uploads land on, and which page's backlog is holding it. Bytes are summed
+// from the queue rather than by walking the folder, so a posted row that still has
+// its file is visible as reclaimable instead of silently inflating the total.
+app.get('/api/storage', async (req, res) => {
+  const free = diskFreeBytes(UPLOAD_ROOT);
+  let total = null;
+  try {
+    const s = fs.statfsSync(UPLOAD_ROOT);
+    total = Number(s.blocks) * Number(s.bsize);
+  } catch { /* free is reported as null below when the volume cannot be read */ }
+  try {
+    const { rows } = await pool.query(
+      `select page_id,
+              count(*)::int as videos,
+              coalesce(sum(file_size), 0)::bigint as bytes,
+              coalesce(sum(file_size) filter (where storage_kind = 'file'), 0)::bigint as disk_bytes,
+              count(*) filter (where status = 'posted')::int as posted,
+              coalesce(sum(file_size) filter (where status = 'posted'), 0)::bigint as posted_bytes
+         from queue
+        where user_id = $1
+        group by page_id
+        order by bytes desc`,
+      [LOCAL_USER]
+    );
+    const pages = rows.map(r => ({
+      pageId: r.page_id,
+      videos: Number(r.videos),
+      bytes: Number(r.bytes),
+      diskBytes: Number(r.disk_bytes),
+      posted: Number(r.posted),
+      postedBytes: Number(r.posted_bytes),
+    }));
+    const totals = pages.reduce((t, p) => ({
+      videos: t.videos + p.videos,
+      bytes: t.bytes + p.bytes,
+      diskBytes: t.diskBytes + p.diskBytes,
+      posted: t.posted + p.posted,
+      postedBytes: t.postedBytes + p.postedBytes,
+    }), { videos: 0, bytes: 0, diskBytes: 0, posted: 0, postedBytes: 0 });
+    res.json({
+      ok: true,
+      storage: STORE ? STORE.kind : 'unavailable',
+      disk: { freeBytes: Number.isFinite(free) ? free : null, totalBytes: total },
+      limits: {
+        maxFiles: MAX_UPLOAD_FILES,
+        maxFileMb: Math.round(MAX_UPLOAD_FILE_BYTES / 1048576),
+        maxBatchMb: Math.round(MAX_UPLOAD_TOTAL_BYTES / 1048576),
+        reserveMb: MIN_FREE_DISK_MB,
+      },
+      pages,
+      totals,
+    });
+  } catch (e) { failRoute(req, res, e, 500); }
+});
+
 app.get('/api/monitor/status', (req, res) => {
   const snap = getMonitorSnapshot();
   const ageMs = snap.last_tick_at ? Date.now() - new Date(snap.last_tick_at).getTime() : null;
