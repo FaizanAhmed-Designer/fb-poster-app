@@ -5,6 +5,7 @@ const { notifyChannels } = require('./notify.cjs');
 const { getUsage24h, getUsage1h, getLastPostAt, antiBurstWaitMs, ANTI_BURST_MIN_MS, GLOBAL_SPACING_MS, postDecision, postedOnZonedDay, getPostedTimesOnPage, pageDailyCapOf } = require('./limits.cjs');
 const { planSchedule, nextFreeStart } = require('./scheduling.cjs');
 const { recordFailure } = require('./postOutcome.cjs');
+const { getControl } = require('./control.cjs');
 
 // The machine is never held awake. An upload that loses to sleep or a shutdown is not lost:
 // the resumable session writes `upload_offset`/`upload_video_id` as it goes, and the next tick
@@ -35,6 +36,10 @@ const { advisoryLockKey } = require('./localdb.cjs');
 // session-scoped on a dedicated client, so a crash releases it when the session dies.
 let postLockClient = null;
 const POST_LOCK_KEY = advisoryLockKey('fb-poster-scheduler-post');
+
+// The tick runs every 30 seconds. Logging "paused" on each one would bury every other
+// line, so only the transition is written.
+let pauseLogged = false;
 async function acquirePostLock() {
   const client = await pool.connect();
   try {
@@ -507,6 +512,26 @@ async function runDue() {
       ? { videoId: row.upload_video_id, offset: Number(row.upload_offset || 0), sessionAt: row.upload_session_at }
       : null;
     await handleFailure(row, err, session);
+  }
+  // The kill switch. Read on every tick rather than cached, so a pause set from the
+  // UI takes effect within one tick even when this process was started before it.
+  // Stuck-row recovery above still runs while paused: it only moves a dead attempt
+  // back to the queue, it never posts.
+  //
+  // A failed read is treated as "not paused". Silencing a healthy install because one
+  // SELECT timed out is worse than one extra tick; the switch is stored durably and the
+  // next tick sees it.
+  const control = await getControl(pool).catch(() => null);
+  if (control && control.paused) {
+    if (!pauseLogged) {
+      logInfo('[SCHED] automation is paused - no videos will post until it is resumed', { reason: control.reason || '' });
+      pauseLogged = true;
+    }
+    return;
+  }
+  if (pauseLogged) {
+    logInfo('[SCHED] automation resumed');
+    pauseLogged = false;
   }
   // Find (user, page) pairs that currently have due videos. Limits and anti-burst
   // spacing are enforced PER PAGE so a busy page never starves or bursts another.

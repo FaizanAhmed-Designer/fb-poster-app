@@ -504,6 +504,22 @@ const MIGRATIONS = [
     // named here at all.
     await p.query(`alter table ai_budget add column if not exists daily_seen_at timestamptz`);
   },
+  async (p) => {
+    // v15 - the kill switch.
+    //
+    // One row for the whole install, not one per page: "stop posting now" is an emergency
+    // lever for a token that is misbehaving, and making the owner visit 28 pages first is
+    // the same as not having the lever. The CHECK pins the table to id = 1 so a second
+    // row cannot make "is it paused?" ambiguous, and the INSERT keeps getControl() from
+    // having to treat a missing row as paused (it would silence a healthy install).
+    await p.query(`create table if not exists app_control (
+      id int primary key default 1 check (id = 1),
+      paused boolean not null default false,
+      reason text not null default '',
+      updated_at timestamptz not null default now()
+    )`);
+    await p.query(`insert into app_control (id) values (1) on conflict (id) do nothing`);
+  },
 ];
 
 async function runMigrations(pool) {

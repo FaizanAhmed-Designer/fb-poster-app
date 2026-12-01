@@ -301,7 +301,9 @@ test('the migration that adds the daily timestamp adds a column and nothing else
   assert.ok(at > -1, 'there is a v14 migration');
   // Read the statements it runs, not the prose around them: a comment that says "no token is
   // touched" is a claim, and only the SQL can prove it.
-  const block = src.slice(at, src.indexOf('],', at));
+  // End at this migration's closing brace, not at the end of the array: a later
+  // migration is a separate block and must not be dragged into this assertion.
+  const block = src.slice(at, src.indexOf('\n  },\n', at));
   const sqls = [...block.matchAll(/p\.query\(`([\s\S]*?)`\)/g)].map((m) => m[1]);
   assert.equal(sqls.length, 1, JSON.stringify(sqls));
   assert.match(sqls[0], /^alter table ai_budget add column if not exists daily_seen_at timestamptz$/i,

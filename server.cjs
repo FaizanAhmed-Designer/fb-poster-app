@@ -50,6 +50,7 @@ process.env.PORT = String(RUNTIME_PORT);
 const { pool, init, acquireInstanceLock, releaseInstanceLock, autoBackup, pgDumpArgs, psqlArgs, pgDumpEnv } = require('./localdb.cjs');
 const { stopMonitor } = require('./monitor.cjs');
 const { stopScheduler } = require('./scheduler.cjs');
+const { getControl, setPaused } = require('./control.cjs');
 
 let shuttingDown = false;
 
@@ -350,6 +351,35 @@ app.get('/api/health', async (req, res) => {
     logWarn('Health queue query failed', { error: e.message });
   }
   res.json(out);
+});
+
+// ---------- Automation kill switch ----------
+
+// The scheduler reads the same row on every tick, so this route is the whole
+// implementation: no in-memory flag has to be kept in step with it.
+app.get('/api/control', async (req, res) => {
+  try {
+    res.json(await getControl(pool));
+  } catch (e) { failRoute(req, res, e, 500); }
+});
+
+app.post('/api/control/pause', async (req, res) => {
+  // Strict boolean: "false", 0 and undefined are the ways a pause button accidentally
+  // resumes posting, so a string is a client bug worth a 400 rather than a coercion.
+  if (typeof req.body?.paused !== 'boolean') {
+    return res.status(400).json({ error: 'paused must be true or false' });
+  }
+  try {
+    const out = await setPaused(pool, req.body.paused, req.body.reason);
+    logInfo('[CONTROL] automation ' + (out.paused ? 'paused' : 'resumed'), { reason: out.reason || '' });
+    notifyChannels(
+      'Easy FB Poster',
+      out.paused
+        ? `Automation paused${out.reason ? ': ' + out.reason : ''} - nothing will post until you resume.`
+        : 'Automation resumed - queued videos will post at their scheduled times.'
+    );
+    res.json({ ok: true, ...out });
+  } catch (e) { failRoute(req, res, e, 500); }
 });
 
 app.get('/api/monitor/status', (req, res) => {

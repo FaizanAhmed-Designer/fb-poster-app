@@ -460,6 +460,15 @@ main {
 
 .sub { font-size: 13px; color: var(--text-3); margin-bottom: 16px; line-height: 1.5; }
 
+/* Kill switch on the home view: the one control that has to be obvious from across
+   the room, and the one state that must not look like an ordinary healthy card. */
+.pause-card { padding: 18px 24px; }
+.pause-card-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.pause-card h2 { margin: 2px 0 0; font-size: 18px; }
+.pause-card .sub { margin: 4px 0 0; }
+.pause-card.paused { border-color: var(--warning); background: var(--warning-soft); }
+.pause-card.paused #pauseTitle { color: var(--warning); }
+
 /* ---------- Inputs ---------- */
 input[type=password],
 input[type=text],

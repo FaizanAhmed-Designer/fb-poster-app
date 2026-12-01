@@ -459,6 +459,47 @@ function switchPage(pageId) {
   refreshPhase2();
 }
 
+// ---------- Kill switch ----------
+// The scheduler owns the decision; this is only the mirror of the stored row.
+async function loadControl() {
+  try { renderControl(await api('/api/control')); } catch { /* keep the default "Running" banner */ }
+}
+
+function renderControl(c) {
+  const paused = !!(c && c.paused);
+  const card = $('pauseCard');
+  const btn = $('pauseBtn');
+  if (!card || !btn) return;
+  card.classList.toggle('paused', paused);
+  $('pauseTitle').textContent = paused ? 'Posting paused' : 'Automation running';
+  $('pauseText').textContent = paused
+    ? `Nothing posts until you resume.${c.reason ? ' Reason: ' + c.reason : ''}`
+    : 'Queued videos post at their scheduled times.';
+  btn.className = (paused ? 'primary' : 'ghost danger') + ' small';
+  btn.querySelector('.btn-text').textContent = paused ? 'Resume posting' : 'Pause all posting';
+  btn.classList.remove('loading');
+  btn.disabled = false;
+}
+
+async function togglePause() {
+  const card = $('pauseCard');
+  const btn = $('pauseBtn');
+  const wasPaused = card.classList.contains('paused');
+  if (!wasPaused && !confirm('Pause all automatic posting?\n\nQueued videos keep their times and nothing is deleted. Manual "Post now" still works. Automatic posting resumes when you click Resume.')) return;
+  const reason = wasPaused ? '' : (prompt('Why are you pausing? (optional)') || '');
+  btn.disabled = true;
+  btn.classList.add('loading');
+  try {
+    const out = await api('/api/control/pause', { method: 'POST', body: JSON.stringify({ paused: !wasPaused, reason }) });
+    renderControl(out);
+    showToast(out.paused ? 'Automatic posting paused' : 'Automatic posting resumed', out.paused ? 'warning' : 'success');
+  } catch (e) {
+    showToast(e.message, 'error');
+    // The request failed, so the stored row did not change; put the banner back.
+    renderControl({ paused: wasPaused, reason: '' });
+  }
+}
+
 async function boot() {
   try {
     const { accounts } = await api('/api/accounts');
@@ -486,8 +527,10 @@ async function boot() {
   } catch (e) { showToast(e.message, 'error'); showHome(); }
   startMonitorPolling();
   renderHomeStatusReport();
+  loadControl();
 }
 boot();
+$('pauseBtn').onclick = togglePause;
 
 // ---------- Monitor UI ----------
 $('monitorRefresh').onclick = () => refreshMonitor();
