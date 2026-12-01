@@ -28,6 +28,22 @@ test('storageFor picks the storage the mode asks for', () => {
     'a partial set of credentials is not a half-configured cloud run');
 });
 
+test('disk storage is chosen explicitly, and only with a writable absolute volume', () => {
+  const os = require('os');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fbdisk-'));
+  try {
+    const disk = storageFor({ APP_MODE: 'hosted', FBPOSTER_STORAGE: 'disk' }, { uploadRoot: tmp });
+    assert.equal(disk.kind, 'local', 'a disk run answers the same interface as the desktop store');
+    assert.equal(disk.uploadRoot, tmp);
+    assert.equal(storageFor({ FBPOSTER_STORAGE: 'disk' }, { uploadRoot: tmp }).kind, 'local',
+      'a desktop run can name the same store explicitly');
+    assert.throws(() => storageFor({ APP_MODE: 'hosted', FBPOSTER_STORAGE: 'disk' }, { uploadRoot: 'relative/uploads' }),
+      /absolute UPLOAD_DIR/, 'a relative path would live inside the container and vanish on redeploy');
+    assert.throws(() => storageFor({ APP_MODE: 'hosted', FBPOSTER_STORAGE: 'tape' }), /auto, cloudinary or disk/,
+      'a typo is a config error, not a silent fallback');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
 test('cleanup removes a remote asset by its ref, not by its url', async () => {
   const calls = [];
   const store = { delete: async (ref) => { calls.push(ref); return { deleted: true, result: 'ok' }; } };
@@ -99,14 +115,23 @@ test('a hosted run refuses the folder features instead of failing them every fiv
   assert.match(s, /hosted run has no folder to watch[\s\S]{0,400}readdirSync/, 'the refusal names the reason: the import reads and renames a local directory');
   assert.match(s, /FOLDER_IMPORT_UNAVAILABLE|folderImportUnavailable|hosted folder import/i,
     'a single answer the UI can show, not a stack trace from readdirSync');
+  assert.match(s, /ALLOW_FOLDER/, 'a self-hosted VM can opt back in to the drop folder');
 });
 
 test('/uploads/:id hands a browser to the asset instead of sending a file that is not there', () => {
   const s = read('server.cjs');
-  const route = s.slice(s.indexOf("app.get('/uploads/:id'"), s.indexOf("// ---------- License", s.indexOf("app.get('/uploads/:id'")));
+  const start = s.indexOf("app.get('/uploads/:id'");
+  const route = s.slice(start, s.indexOf('// ----------', start + 10));
   assert.match(route, /redirect\(/, 'a remote row must send the browser to the URL, or the preview is blank');
   assert.match(route, /storage_kind/, 'and the decision comes from the column, not from parsing the path');
   assert.match(route, /res\.sendFile/, 'the desktop path is untouched');
+});
+
+test('disk storage is never pushed to a remote store, and its file survives the upload', () => {
+  const s = read('server.cjs');
+  assert.match(s, /if \(STORE && STORE\.kind !== 'local'\)/,
+    'the remote upload only runs for a remote driver; disk is already where multer wrote it');
+  assert.match(s, /if \(target\.ref\) fs\.unlink/, 'the staged file is removed only once a remote asset owns the bytes');
 });
 
 test('a hosted start without cloud storage is refused before the socket is bound', () => {

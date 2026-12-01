@@ -511,124 +511,6 @@ $('monitorCsvLink').onclick = async () => {
   $('monitorSearch').addEventListener('input', debounce(loadMonitorEvents, 250));
 });
 
-// ---------- License / server-mode (auth + credits) ----------
-const licenseState = { serverMode: false, loggedIn: false, email: '', credits: 0, authTab: 'login' };
-
-function updateLicenseBadge() {
-  const badge = $('licenseBadge');
-  if (!badge) return;
-  if (!licenseState.serverMode) { badge.classList.add('hidden'); return; }
-  badge.classList.remove('hidden');
-  $('creditsChip').textContent = `⚡ ${licenseState.credits} credits`;
-  $('licenseEmail').textContent = licenseState.loggedIn ? licenseState.email : '';
-  $('licenseAuthBtn').textContent = licenseState.loggedIn ? 'Account' : 'Login';
-}
-
-async function refreshLicense() {
-  try {
-    const s = await api('/api/license/status');
-    licenseState.serverMode = !!s.serverMode;
-    licenseState.loggedIn = !!s.loggedIn;
-    licenseState.email = s.email || '';
-    licenseState.credits = s.credits || 0;
-    if (licenseState.serverMode && licenseState.loggedIn) {
-      try { const m = await api('/api/license/me'); licenseState.credits = m.credits; licenseState.email = m.email; } catch { /* offline server */ }
-    }
-    updateLicenseBadge();
-  } catch { /* endpoint absent = old build */ }
-}
-
-function setLicenseAuthTab(tab) {
-  licenseState.authTab = tab;
-  $('tabLoginBtn').className = tab === 'login' ? 'primary' : 'ghost';
-  $('tabSignupBtn').className = tab === 'signup' ? 'primary' : 'ghost';
-  $('licenseSubmitBtn').querySelector('.btn-text').textContent = tab === 'login' ? 'Login' : 'Create account';
-  $('licenseModalTitle').textContent = tab === 'login' ? 'Sign in' : 'Create account';
-}
-
-function renderLicenseModal() {
-  const authPane = $('licenseAuthPane');
-  const acctPane = $('licenseAccountPane');
-  if (licenseState.loggedIn) {
-    authPane.classList.add('hidden');
-    acctPane.classList.remove('hidden');
-    $('licenseModalTitle').textContent = 'Your account';
-    $('licenseAccountEmail').textContent = licenseState.email;
-    $('licenseAccountCredits').textContent = licenseState.credits;
-  } else {
-    authPane.classList.remove('hidden');
-    acctPane.classList.add('hidden');
-    setLicenseAuthTab(licenseState.authTab);
-  }
-}
-
-function openLicenseModal() { renderLicenseModal(); $('licenseModal').classList.add('open'); trapFocus($('licenseModal')); }
-function closeLicenseModal() { if (!$('licenseModal').classList.contains('open')) return; $('licenseModal').classList.remove('open'); releaseFocus($('licenseModal')); }
-
-if ($('licenseAuthBtn')) {
-  $('licenseAuthBtn').onclick = openLicenseModal;
-  $('creditsChip').onclick = () => { openLicenseModal(); };
-  $('licenseModalClose').onclick = closeLicenseModal;
-  $('licenseModal').onclick = e => { if (e.target === $('licenseModal')) closeLicenseModal(); };
-  $('tabLoginBtn').onclick = () => setLicenseAuthTab('login');
-  $('tabSignupBtn').onclick = () => setLicenseAuthTab('signup');
-
-  $('licenseSubmitBtn').onclick = async () => {
-    const email = $('licenseEmailInput').value.trim();
-    const password = $('licensePassInput').value;
-    if (!email || !password) return showToast('Email and password required', 'error');
-    const btn = $('licenseSubmitBtn');
-    setLoading(btn, true);
-    try {
-      const path = licenseState.authTab === 'signup' ? '/api/license/signup' : '/api/license/login';
-      const r = await api(path, { method: 'POST', body: JSON.stringify({ email, password }) });
-      licenseState.loggedIn = true; licenseState.email = r.email; licenseState.credits = r.credits;
-      $('licensePassInput').value = '';
-      updateLicenseBadge(); renderLicenseModal();
-      showToast(licenseState.authTab === 'signup' ? 'Account created' : 'Logged in', 'success');
-    } catch (e) { showToast(e.message, 'error'); }
-    finally { setLoading(btn, false); }
-  };
-
-  $('licenseLogoutBtn').onclick = async () => {
-    try { await api('/api/license/logout', { method: 'POST' }); } catch { /* ignore */ }
-    licenseState.loggedIn = false; licenseState.email = ''; licenseState.credits = 0;
-    updateLicenseBadge(); renderLicenseModal();
-    showToast('Logged out', 'info');
-  };
-
-  $('licenseConnectBtn').onclick = async () => {
-    const token = $('licenseTokenInput').value.trim();
-    if (!token) return showToast('Paste a token first', 'error');
-    const btn = $('licenseConnectBtn');
-    setLoading(btn, true);
-    try {
-      const r = await api('/api/license/connect', { method: 'POST', body: JSON.stringify({ token }) });
-      $('licenseTokenInput').value = '';
-      const pages = r.pages || [];
-      $('licenseServerPages').textContent = pages.length
-        ? `Connected pages: ${pages.map(p => p.name || p.id).join(', ')}`
-        : 'Token connected (no pages found)';
-      showToast(`Connected ${pages.length} page(s) to server`, 'success');
-    } catch (e) { showToast(e.message, 'error'); }
-    finally { setLoading(btn, false); }
-  };
-
-  document.querySelectorAll('.buyPack').forEach(b => {
-    b.onclick = async () => {
-      try {
-        const r = await api('/api/license/checkout', { method: 'POST', body: JSON.stringify({ priceId: b.dataset.price }) });
-        if (r.url) window.open(r.url, '_blank');
-        else showToast('Checkout unavailable — Stripe not configured', 'error');
-      } catch (e) { showToast(e.message, 'error'); }
-    };
-  });
-
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLicenseModal(); });
-  refreshLicense();
-}
-
-
 function daysLeft(iso) {
   if (!iso) return null;
   const diff = new Date(iso).getTime() - Date.now();
@@ -2413,7 +2295,7 @@ async function refreshReports(range = '7d') {
 async function refreshNotificationSettings() {
   try {
     const s = await api('/api/notifications/settings');
-    const fields = ['discord_webhook','slack_webhook','telegram_bot_token','telegram_chat_id','email_address'];
+    const fields = ['discord_webhook','slack_webhook','telegram_bot_token','telegram_chat_id'];
     for (const k of fields) {
       const el = $(k);
       if (el) el.value = s[k] || '';
@@ -2432,7 +2314,6 @@ async function saveNotificationSettings() {
     slack_webhook: $('slack_webhook')?.value || '',
     telegram_bot_token: $('telegram_bot_token')?.value || '',
     telegram_chat_id: $('telegram_chat_id')?.value || '',
-    email_address: $('email_address')?.value || '',
     notify_on_success: !!$('notify_on_success')?.checked,
     notify_on_failure: !!$('notify_on_failure')?.checked,
     notify_on_rate_limit: !!$('notify_on_rate_limit')?.checked,

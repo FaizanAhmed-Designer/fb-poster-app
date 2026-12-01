@@ -12,6 +12,11 @@ const { runtimePort } = require('./config/mode.cjs');
 const SELF_READY_URL = String(process.env.FBPOSTER_SELF_URL || `http://127.0.0.1:${runtimePort()}/ready`);
 
 const MONITOR_TICK_MS = 60_000;
+// The recovery checks still run every minute. The *history row* does not: 1,440 identical
+// "tick OK" rows a day buries the one event that matters in every report and costs 43k
+// rows a month for nothing. A failure is always recorded.
+const TICK_EVENT_EVERY_MS = Math.max(MONITOR_TICK_MS, Number(process.env.MONITOR_TICK_LOG_MIN || 15) * 60_000);
+let lastTickEventAt = 0;
 const MISSED_THRESHOLD_MS = 30 * 60_000;
 const TOKEN_CHECK_INTERVAL_MS = 6 * 60 * 60_000;
 
@@ -245,12 +250,15 @@ async function monitorTick() {
     await recoverMissedPosts();
     await checkTokenExpiry();
     await checkSchedulerHealth();
-    await recordEvent({
-      kind: 'tick',
-      severity: 'info',
-      title: `Monitor tick #${tickCount} OK`,
-      message: `${MONITOR_TICK_MS / 1000}s cadence · ${Date.now() - tickStart}ms`,
-    });
+    if (tickCount === 1 || Date.now() - lastTickEventAt >= TICK_EVENT_EVERY_MS) {
+      lastTickEventAt = Date.now();
+      await recordEvent({
+        kind: 'tick',
+        severity: 'info',
+        title: `Monitor tick #${tickCount} OK`,
+        message: `${MONITOR_TICK_MS / 1000}s checks · heartbeat every ${TICK_EVENT_EVERY_MS / 60_000}min · ${Date.now() - tickStart}ms`,
+      });
+    }
   } catch (e) {
     lastTickOk = false;
     logError('[MONITOR] tick failed', { error: e.message, tick: tickCount });

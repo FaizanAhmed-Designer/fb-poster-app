@@ -44,10 +44,9 @@ settings, and backups — is stored in `%LOCALAPPDATA%\FBPoster`, **separate fro
 the program files**.
 
 ## 5. Update
-There is **no automatic update**. To update, download the newer installer from
-whoever provided FB Poster and run it — it replaces the program files and
-**keeps all your data**. You may see an "update available" notice inside the app;
-it only means a newer version exists, so get the new installer as above.
+There is **no automatic update** and no in-app update notice. To update, download
+the newer installer from whoever provided FB Poster and run it — it replaces the
+program files and **keeps all your data**.
 
 ## 6. Uninstall
 Uninstall from Windows Settings → Apps → FB Poster. By default your data is

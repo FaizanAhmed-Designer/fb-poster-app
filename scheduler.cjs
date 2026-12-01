@@ -25,7 +25,6 @@ function storage() {
 const { createSingleFlight } = require('./singleflight.cjs');
 const { getUploadStatus, getVideoPermalink } = require('./fb.cjs');
 const { getPageSettings, resolvePageAcrossAccounts } = require('./accounts.cjs');
-const license = require('./licenseClient.cjs');
 const { logInfo, logWarn, logError } = require('./logger.cjs');
 const { advisoryLockKey } = require('./localdb.cjs');
 
@@ -377,19 +376,16 @@ async function doProcessRow(row, opts = {}) {
       return true;
     }
 
-  const serverMode = license.isServerMode();
-
-  let pageToken = null;
-  const pageId = row.page_id;
-  if (!serverMode) {
-    const resolved = await resolvePageAcrossAccounts(row.page_id, row.user_id);
-    if (!resolved) {
-      const err = new Error('page not connected'); err.pageDisconnected = true;
-      await handleFailure(row, err);
-      return true;
-    }
-    pageToken = resolved.pageToken;
+  // Posting always uses the owner's own page token, on this machine or from the CDN.
+  // The retired server/credit path never enters this function.
+  const resolved = await resolvePageAcrossAccounts(row.page_id, row.user_id);
+  if (!resolved) {
+    const err = new Error('page not connected'); err.pageDisconnected = true;
+    await handleFailure(row, err);
+    return true;
   }
+  const pageToken = resolved.pageToken;
+  const pageId = row.page_id;
   // A remote row has no file to lose. The existsSync rule below is what tells a desktop
   // user their folder moved, and it is also what would park every hosted row forever.
   const remote = isRemote(row.file_path);
@@ -414,10 +410,6 @@ async function doProcessRow(row, opts = {}) {
       return true;
     }
     logWarn('[SCHED] could not probe the remote clip, posting anyway', { rowId: row.id, error: String(err.message || err) });
-  }
-
-  if (serverMode) {
-    return postViaServer(row, pageId, videoWarn);
   }
 
   const session = row.upload_video_id ? {
@@ -494,37 +486,6 @@ async function doProcessRow(row, opts = {}) {
     }
     const resume = lastSession || (err?.videoId ? { videoId: err.videoId, offset: err.offset || 0, sessionAt: err.sessionAt || Date.now() } : null);
     await handleFailure(row, err, resume);
-  }
-  return true;
-}
-
-// Server mode: upload the file to the license-server /post proxy. The FB page
-// token lives ONLY on the server (encrypted), so the client cannot post without
-// spending a credit. This upload is non-resumable (unlike the local path).
-async function postViaServer(row, pageId, videoWarn) {
-  const idempotencyKey = row.file_hash ? `${pageId}:${row.file_hash}` : `row:${row.id}`;
-  try {
-    const { postId } = await license.postVideo({
-      pageId,
-      caption: row.caption,
-      filePath: row.file_path,
-      fileHash: row.file_hash,
-      idempotencyKey,
-    });
-    // Server mode holds the page token remotely, so no graph permalink lookup here.
-    const viewUrl = postId ? `https://www.facebook.com/${pageId}/posts/${postId}` : null;
-    await pool.query(
-      `update queue set status = 'posted', fb_post_id = $2, fb_permalink = $3, posted_at = now(),
-       upload_video_id = null, upload_offset = 0, upload_session_at = null
-       where id = $1`,
-      [row.id, postId || null, viewUrl]
-    );
-    notifyChannels('Easy FB Poster', `Posted (server): ${row.file_name}${videoWarn}`);
-    await logPosted(row, viewUrl);
-    await cleanupAfterPost(row);
-  } catch (err) {
-    // classifyFailure already understands 401/402 from the license server.
-    await handleFailure(row, err);
   }
   return true;
 }

@@ -7,7 +7,7 @@ const path = require('path');
 // and queue reference. History tables are last and opt-in - they are diagnostics,
 // not the user's work.
 const TABLE_ORDER = [
-  'accounts', 'fb_profile', 'settings', 'notification_settings', 'license_auth',
+  'accounts', 'fb_profile', 'settings', 'notification_settings',
   'app_config', 'page_settings', 'queue', 'posted_log', 'deleted_log',
 ];
 const HISTORY_TABLES = ['monitor_events', 'webhook_log'];
@@ -19,7 +19,6 @@ const CONFLICT_KEY = {
   fb_profile: 'user_id',
   settings: 'user_id',
   notification_settings: 'user_id',
-  license_auth: 'user_id',
   app_config: 'user_id',
   page_settings: 'user_id, page_id',
   queue: 'id',

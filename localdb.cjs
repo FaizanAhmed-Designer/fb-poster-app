@@ -1,7 +1,7 @@
 const { Pool, Client } = require('pg');
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const { isHosted } = require('./config/mode.cjs');
 
 // Load the env file BEFORE snapshotting PG below. This module reads process.env once,
@@ -95,13 +95,42 @@ function parseDatabaseUrl(url) {
 
 const PG = pgConfigFromEnv();
 
-const pool = new Pool({ ...PG, max: 10, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000, keepAlive: true });
+// Timeouts are the difference between a slow query and a wedged app: without them one
+// statement that waits on a lock pins its pool slot forever, and after ten of those the
+// UI is dead while the process still reports itself alive. 60 s is generous for this
+// schema and still short enough that a supervisor restart fixes the problem.
+const DB_POOL_MAX = Math.max(1, Number(process.env.DB_POOL_MAX || 10) || 10);
+const DB_STATEMENT_TIMEOUT_MS = Math.max(1000, Number(process.env.DB_STATEMENT_TIMEOUT_MS || 60_000) || 60_000);
+const pool = new Pool({
+  ...PG,
+  max: DB_POOL_MAX,
+  idleTimeoutMillis: 30_000,
+  connectionTimeoutMillis: 10_000,
+  keepAlive: true,
+  application_name: 'fb-poster',
+  query_timeout: DB_STATEMENT_TIMEOUT_MS,
+  statement_timeout: DB_STATEMENT_TIMEOUT_MS,
+});
 pool.on('error', (err) => {
   console.error('[DB] pool error', err.message);
 });
 const BACKUP_DIR = process.env.BACKUP_DIR || path.join(__dirname, 'backups');
 const PG_DUMP = process.env.PG_DUMP || 'pg_dump';
 const PG_PSQL = process.env.PG_PSQL || 'psql';
+
+// One description of which database a backup or restore talks to. The admin routes used
+// to rebuild this from PG_* defaults and silently ignored DATABASE_URL, which on a hosted
+// install means dumping the wrong (or a nonexistent) database. These helpers are the only
+// place that decision is made.
+function pgDumpArgs(outFile) {
+  return ['-h', PG.host, '-p', String(PG.port), '-U', PG.user, '-d', PG.database, '-F', 'p', '-f', outFile];
+}
+function psqlArgs(file) {
+  return ['-h', PG.host, '-p', String(PG.port), '-U', PG.user, '-d', PG.database, '-f', file];
+}
+function pgDumpEnv() {
+  return { ...process.env, PGPASSWORD: PG.password };
+}
 
 function ensureBackupDir() {
   try { fs.mkdirSync(BACKUP_DIR, { recursive: true }); } catch {}
@@ -122,19 +151,23 @@ async function autoBackup() {
   if (age < 24 * 60 * 60 * 1000) return;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const outFile = path.join(BACKUP_DIR, `fb_poster-${stamp}.sql`);
-  try {
-    const child = spawnSync(PG_DUMP, [
-      '-h', PG.host, '-p', String(PG.port), '-U', PG.user,
-      '-d', PG.database, '-F', 'p', '-f', outFile,
-    ], { env: { ...process.env, PGPASSWORD: PG.password }, stdio: 'pipe', windowsHide: true });
-    if (child.status === 0) {
-      console.log(`[FB-POSTER] Auto-backup saved: ${path.basename(outFile)}`);
-    } else {
-      console.warn(`[FB-POSTER] Auto-backup FAILED (pg_dump exit ${child.status}): ${String(child.stderr || '').slice(0, 300)}`);
-    }
-  } catch (e) {
-    console.warn(`[FB-POSTER] Auto-backup ERROR: ${e && e.message}`);
-  }
+  // spawn, not spawnSync: a dump of a large queue table blocks the event loop for
+  // seconds, and after boot that means /health stops answering while the app is fine.
+  await new Promise((resolve) => {
+    let stderr = '';
+    const child = spawn(PG_DUMP, pgDumpArgs(outFile), { env: pgDumpEnv(), stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    child.stderr.on('data', (d) => { if (stderr.length < 2000) stderr += String(d); });
+    child.on('error', (e) => { console.warn(`[FB-POSTER] Auto-backup ERROR: ${e && e.message}`); resolve(); });
+    child.on('close', (status) => {
+      if (status === 0) {
+        console.log(`[FB-POSTER] Auto-backup saved: ${path.basename(outFile)}`);
+      } else {
+        try { fs.unlinkSync(outFile); } catch { /* partial file is just noise */ }
+        console.warn(`[FB-POSTER] Auto-backup FAILED (pg_dump exit ${status}): ${stderr.slice(0, 300)}`);
+      }
+      resolve();
+    });
+  });
 }
 
 async function ensureDatabase() {
@@ -315,14 +348,6 @@ const MIGRATIONS = [
       primary key (user_id, page_id, file_hash)
     )`);
     await p.query(`create index if not exists deleted_log_page_idx on deleted_log (user_id, page_id)`);
-
-    await p.query(`create table if not exists license_auth (
-      user_id text primary key,
-      jwt text not null,
-      email text not null default '',
-      credits integer not null default 0,
-      updated_at timestamptz not null default now()
-    )`);
   },
   async (p) => {
     await p.query(`alter table queue add column if not exists account_id uuid`);
@@ -493,7 +518,8 @@ async function runMigrations(pool) {
 
 async function init() {
   await ensureDatabase();
-  autoBackup();
+  // The backup no longer runs here: it used to hold boot (and therefore the listening
+  // socket) behind a synchronous pg_dump. server.cjs starts it after listen instead.
   await runMigrations(pool);
 }
 
@@ -536,4 +562,7 @@ async function releaseInstanceLock(handle) {
   try { handle.client.release(); } catch { /* already gone */ }
 }
 
-module.exports = { pool, init, advisoryLockKey, acquireInstanceLock, releaseInstanceLock, parseDatabaseUrl };
+module.exports = {
+  pool, init, advisoryLockKey, acquireInstanceLock, releaseInstanceLock, parseDatabaseUrl,
+  autoBackup, pgDumpArgs, psqlArgs, pgDumpEnv, PG,
+};

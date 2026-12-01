@@ -19,6 +19,7 @@ poster-jwt.cjs
 *.dump
 *.sql.bak
 backups/
+hash-cache.json
 tools/bin/
 _archive/
 .superpowers/

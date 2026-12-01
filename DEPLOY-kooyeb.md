@@ -58,11 +58,10 @@ starts; they live in the database, not in the image.
 docker build -t fb-poster-hosted .
 ```
 
-`Dockerfile` copies `*.cjs`, `public/`, and the two legal pages. `.dockerignore` excludes
-`.env`, `uploads/`, `backups/`, `logs/`, `frames/`, `tools/`, `installer/`,
-`license-server/`, `test*/` and `.git/` — the credentials file and the owner's local state
-never enter a published image, and neither does the licence-server operator backend, which
-has no business running in a public container.
+`Dockerfile` copies `*.cjs`, `public/`, `config/`, `storage/` and the two legal pages.
+`.dockerignore` excludes `.env`, `uploads/`, `backups/`, `logs/`, `frames/`, `tools/`,
+`installer/`, `test*/` and `.git/` — credentials, local state and test tooling never
+enter a published image.
 
 Two options on Koyeb, from their *Build and deploy* docs:
 

@@ -1,11 +1,9 @@
-// APP_MODE is read in two places today (licenseClient) and is about to be read in more
-// (server bind, storage, power). One accessor, and it must answer lazily: localdb.cjs
-// snapshots process.env at require time and that exact pattern once wiped a real database.
+// APP_MODE is the one deployment question. Two answers exist now: a desktop run and a
+// hosted run. The retired 'server' value and any typo must both fall back to 'local',
+// because local is the behaviour that only ever touches this machine.
 const test = require('node:test');
 const assert = require('node:assert');
-const path = require('path');
 
-const ROOT = path.join(__dirname, '..');
 const withEnv = (value, fn) => {
   const had = Object.prototype.hasOwnProperty.call(process.env, 'APP_MODE');
   const before = process.env.APP_MODE;
@@ -23,7 +21,8 @@ test('config/mode.cjs answers the deployment question for every APP_MODE value',
   assert.equal(withEnv('local', m.currentMode), 'local');
   assert.equal(withEnv('hosted', m.currentMode), 'hosted');
   assert.equal(withEnv(' HOSTED ', m.currentMode), 'hosted', 'case and spaces are not a config error');
-  assert.equal(withEnv('server', m.currentMode), 'server');
+  assert.equal(withEnv('server', m.currentMode), 'local',
+    'the retired selling mode is a desktop install, not a public server');
   assert.equal(withEnv('teleport', m.currentMode), 'local',
     'a typo must not put the desktop app into cloud behaviour');
 });
@@ -33,7 +32,7 @@ test('isHosted and isLocal are the same question asked twice', () => {
   for (const [value, hosted] of [[undefined, false], ['local', false], ['server', false], ['hosted', true]]) {
     withEnv(value, () => {
       assert.equal(m.isHosted(), hosted, `APP_MODE=${value}`);
-      assert.equal(m.isLocal(), !hosted, 'isLocal is exactly !isHosted, so local covers local+server');
+      assert.equal(m.isLocal(), !hosted, 'isLocal is exactly !isHosted, so local covers local+retired');
     });
   }
 });
@@ -65,14 +64,9 @@ test('a hosted run with no HOST listens where the platform can reach it', () => 
   assert.equal(m.bindAddress({ HOST: ' 0.0.0.0 ' }), '0.0.0.0');
 });
 
-test('licenseClient still asks its own question the same way it always did', () => {
-  // getMode() decides whether posting goes through the license server. 'hosted' must NOT
-  // route there: a hosted run posts with the owner's own tokens, straight to Graph.
-  const lc = require('../licenseClient.cjs');
-  for (const [value, expected] of [[undefined, 'local'], ['local', 'local'], ['server', 'server'], ['hosted', 'local']]) {
-    withEnv(value, () => {
-      assert.equal(lc.getMode(), expected, `APP_MODE=${value}`);
-      assert.equal(lc.isServerMode(), expected === 'server');
-    });
-  }
+test('the retired mode name is gone from the source', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const mode = fs.readFileSync(path.join(__dirname, '..', 'config', 'mode.cjs'), 'utf8');
+  assert.equal(/licenseClient/.test(mode), false, 'no selling-mode client is consulted');
 });

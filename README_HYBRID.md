@@ -6,13 +6,14 @@ One codebase, two ways to run it, picked by `APP_MODE`:
 |---|---|---|
 | Where it runs | Windows desktop (installer / `npm start`) | Any Docker host (HF Space, Koyeb, …) |
 | Database | Portable PostgreSQL on `127.0.0.1:5433` | `DATABASE_URL` (Neon, free 0.5 GB, scales to zero) |
-| Videos | A folder on this PC (`FolderSync`) | Cloudinary (free 25 GB, no card) |
+| Videos | A folder on this PC (`FolderSync`) | Cloudinary, or a persistent disk volume (`FBPOSTER_STORAGE=disk`) |
 | Bind address | `127.0.0.1:8081` | `0.0.0.0:$PORT` |
 | Auth | none needed (loopback only) | HTTP Basic via `PUBLIC_USER`/`PUBLIC_PASSWORD` |
 | AI key | Settings screen (or `GROQ_API_KEY` env) | `GROQ_API_KEY` env → falls back to `settings.ai_api_key` |
 
-Nothing in the desktop path changes: same install, same portable PG, same FolderSync,
-same keep-awake. `APP_MODE=server` (selling mode) is untouched as well.
+Nothing in the desktop path changes: same install, same portable PG, same FolderSync.
+The old `APP_MODE=server` selling mode has been removed; that value now behaves as local,
+so an old install will keep working with its own Facebook tokens.
 
 ## Env vars (hosted)
 
@@ -20,12 +21,14 @@ Set these in the container/Space settings — never commit them:
 
 | Var | Required | Notes |
 |---|---|---|
-| `APP_MODE=hosted` | yes | anything else (`local`, `server`) stays desktop |
+| `APP_MODE=hosted` | yes | anything else stays desktop |
 | `DATABASE_URL` | yes | `postgres://user:pass@host/db?sslmode=require` — Neon's pooled URL, percent-encode `@` in the password |
 | `PORT` | yes | the platform's port (HF Space: 7860, Koyeb: 8080) |
 | `PUBLIC_USER` | no | defaults to `admin` |
 | `PUBLIC_PASSWORD` | yes | the app **refuses to start (exit 4)** on a public bind without it |
-| `CLOUDINARY_URL` | yes | `cloudinary://api_key:api_secret@cloud_name` — free plan, no card |
+| `CLOUDINARY_URL` | one of | `cloudinary://api_key:api_secret@cloud_name` — free plan, no card |
+| `FBPOSTER_STORAGE` | one of | `disk` keeps videos on the VM; needs an absolute `UPLOAD_DIR` on a persistent volume |
+| `FBPOSTER_ALLOW_FOLDER` | no | `1` re-enables folder import on a self-hosted VM (e.g. an SFTP inbox) |
 | `GROQ_API_KEY` | no | env fallback; a key saved in Settings wins over it |
 | `DATABASE_SSL_NO_VERIFY` | no | `1` only if your provider's cert fails Node's verify. Default is **verify ON** |
 

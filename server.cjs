@@ -38,13 +38,16 @@ const { storageFor } = require('./storage/index.cjs');
 // Read once, after dotenv has loaded: this decides the bind default, the storage, and
 // which of the Windows-only helpers are worth starting.
 const HOSTED = isHosted();
+// The drop folder is a desktop feature. A self-hosted VM can opt back in: the videos are
+// already on its persistent volume, and SFTP is the fastest way to move a backlog there.
+const ALLOW_FOLDER = /^(1|true|yes)$/i.test(String(process.env.FBPOSTER_ALLOW_FOLDER || '').trim());
 const RUNTIME_PORT = APP_ENV === 'development'
   ? (Number(String(SHELL_PORT || '').trim()) || 8099)
   : runtimePort();
 // The monitor probes this process over loopback and reads PORT from the environment.
 // Keep it in step with the port actually chosen, including the dev default.
 process.env.PORT = String(RUNTIME_PORT);
-const { pool, init, acquireInstanceLock, releaseInstanceLock } = require('./localdb.cjs');
+const { pool, init, acquireInstanceLock, releaseInstanceLock, autoBackup, pgDumpArgs, psqlArgs, pgDumpEnv } = require('./localdb.cjs');
 const { stopMonitor } = require('./monitor.cjs');
 const { stopScheduler } = require('./scheduler.cjs');
 
@@ -56,23 +59,26 @@ let shuttingDown = false;
 // instance lock and the DB pool are released before the exit.
 process.on('uncaughtException', (err) => {
   logError('Uncaught Exception', { error: err.message, stack: err.stack });
-  gracefulShutdown('uncaughtException: ' + err.message).finally(() => process.exit(1));
+  gracefulShutdown('uncaughtException: ' + err.message, 1).finally(() => process.exit(1));
 });
 process.on('unhandledRejection', (reason) => {
   logError('Unhandled Rejection', { reason: String(reason) });
   // An unhandled rejection is not always fatal in Node, but on a 24/7 worker it means
   // a promise chain broke silently. Stop so the supervisor can start a clean process.
-  gracefulShutdown('unhandledRejection: ' + String(reason)).finally(() => process.exit(1));
+  gracefulShutdown('unhandledRejection: ' + String(reason), 1).finally(() => process.exit(1));
 });
 
-async function gracefulShutdown(signal) {
+// code is the process exit status: 0 for a requested stop, non-zero for a fatal error.
+// The supervisor's whole job is to tell those two apart, so the status must not be the
+// same constant on every path (it used to exit 0 even after an uncaught exception).
+async function gracefulShutdown(signal, code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   logWarn(`Received ${signal} — shutting down gracefully`);
   try {
     // A keep-alive socket stuck mid-stream can make server.close() never call
     // back; unref'd, this only fires when shutdown would otherwise wedge.
-    const force = setTimeout(() => process.exit(0), 5000); force.unref();
+    const force = setTimeout(() => process.exit(code), 5000); force.unref();
     stopScheduler();
     hashCache.flush();
     await releaseInstanceLock(instanceLock);
@@ -87,7 +93,7 @@ async function gracefulShutdown(signal) {
   } catch (e) {
     logError('Shutdown error', { error: e.message });
   } finally {
-    process.exit(0);
+    process.exit(code);
   }
 }
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
@@ -95,6 +101,20 @@ process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGHUP', () => gracefulShutdown('SIGHUP'));
 
 const app = express();
+app.disable('x-powered-by');
+// Behind Caddy every request arrives from the proxy's address. Without this the auth
+// limiter sees one client (so one attacker locks out everybody) and every log line
+// claims the same IP. TRUST_PROXY=1 trusts the last hop; a number trusts that many.
+// Never enabled by default: on a desktop a forged header must not become an identity.
+function trustProxySetting(raw) {
+  const v = String(raw || '').trim();
+  if (!v || v === '0' || /^false$/i.test(v)) return false;
+  if (/^\d+$/.test(v)) return Number(v);
+  if (/^(true|yes|on)$/i.test(v)) return 1;
+  return v;
+}
+const TRUST_PROXY = trustProxySetting(process.env.TRUST_PROXY);
+if (TRUST_PROXY !== false) app.set('trust proxy', TRUST_PROXY);
 app.use(express.json({ limit: '2mb' }));
 
 // ---------------------------------------------------------------------------
@@ -200,7 +220,7 @@ const FOLDER_IMPORT_UNAVAILABLE = {
   code: 'FOLDER_IMPORT_UNAVAILABLE',
 };
 function hostedFolderBlocked(req, res) {
-  if (!HOSTED) return false;
+  if (!HOSTED || ALLOW_FOLDER) return false;
   res.status(409).json(FOLDER_IMPORT_UNAVAILABLE);
   return true;
 }
@@ -296,17 +316,41 @@ app.get('/ready', async (req, res) => {
     const { rows } = await pool.query('select 1');
     res.json({ ok: rows.length === 1, db: true, monitor });
   } catch (e) {
-    res.status(503).json({ ok: false, db: false, error: e.message });
+    logError('Readiness check failed', { error: e.message });
+    // /ready is auth-exempt, so its body must not name the host, user or SQL error.
+    res.status(503).json({ ok: false, db: false, error: PUBLIC_BIND ? 'database unavailable' : e.message });
   }
 });
-app.get('/api/health', (req, res) => res.json({
-  ok: true,
-  service: 'fb-poster',
-  version: APP_VERSION,
-  channel: APP_CHANNEL,
-  env: APP_ENV,
-  now: new Date().toISOString(),
-}));
+app.get('/api/health', async (req, res) => {
+  const free = diskFreeBytes(UPLOAD_ROOT);
+  const out = {
+    ok: true,
+    service: 'fb-poster',
+    version: APP_VERSION,
+    channel: APP_CHANNEL,
+    env: APP_ENV,
+    mode: HOSTED ? 'hosted' : 'local',
+    storage: STORE ? STORE.kind : 'unavailable',
+    folderImport: ALLOW_FOLDER,
+    uptimeSec: Math.round(process.uptime()),
+    rssMb: Math.round(process.memoryUsage().rss / 1048576),
+    diskFreeMb: Number.isFinite(free) ? Math.round(free / 1048576) : null,
+    pool: { total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount },
+    now: new Date().toISOString(),
+  };
+  try {
+    const { rows } = await pool.query(
+      "select count(*)::int as videos, count(*) filter (where status='queued')::int as queued, count(*) filter (where status='failed')::int as failed from queue where user_id=$1",
+      [LOCAL_USER]
+    );
+    out.db = true;
+    out.queue = rows[0];
+  } catch (e) {
+    out.db = false;
+    logWarn('Health queue query failed', { error: e.message });
+  }
+  res.json(out);
+});
 
 app.get('/api/monitor/status', (req, res) => {
   const snap = getMonitorSnapshot();
@@ -467,7 +511,6 @@ const { getUsage24h, getUsage1h } = require('./limits.cjs');
 // GROUND_REASONS inside captionCompose.cjs, next to the statement that stores it.
 const { composeCaptionForRow, runCaptionBatch, writeCaptionOutcome, ownerCaptionResult, captionFramesDir, scrubSecret, captionMode, captionRequestMode, captionsAtImport, needsLocalCaption, freeCaptionTargets, DEFAULT_DEPS: DEFAULT_CAPTION_DEPS } = require('./captionCompose.cjs');
 const accounts = require('./accounts.cjs');
-const license = require('./licenseClient.cjs');
 const { notifyChannels } = require('./notify.cjs');
 const { resolveFileExistence, classifyQueueHealth } = require('./queueHealth.cjs');
 const { planAdmission } = require('./importWindow.cjs');
@@ -1893,20 +1936,19 @@ app.post('/api/notifications/settings', async (req, res) => {
   const b = req.body || {};
   try {
     await pool.query(
-      `insert into notification_settings (user_id, discord_webhook, slack_webhook, telegram_bot_token, telegram_chat_id, email_address, notify_on_success, notify_on_failure, notify_on_rate_limit, notify_on_summary)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+      `insert into notification_settings (user_id, discord_webhook, slack_webhook, telegram_bot_token, telegram_chat_id, notify_on_success, notify_on_failure, notify_on_rate_limit, notify_on_summary)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9)
        on conflict (user_id) do update set
          discord_webhook = excluded.discord_webhook,
          slack_webhook = excluded.slack_webhook,
          telegram_bot_token = excluded.telegram_bot_token,
          telegram_chat_id = excluded.telegram_chat_id,
-         email_address = excluded.email_address,
          notify_on_success = excluded.notify_on_success,
          notify_on_failure = excluded.notify_on_failure,
          notify_on_rate_limit = excluded.notify_on_rate_limit,
          notify_on_summary = excluded.notify_on_summary,
          updated_at = now()`,
-      [LOCAL_USER, String(b.discord_webhook || ''), String(b.slack_webhook || ''), String(b.telegram_bot_token || ''), String(b.telegram_chat_id || ''), String(b.email_address || ''), !!b.notify_on_success, !!b.notify_on_failure, !!b.notify_on_rate_limit, !!b.notify_on_summary]
+      [LOCAL_USER, String(b.discord_webhook || ''), String(b.slack_webhook || ''), String(b.telegram_bot_token || ''), String(b.telegram_chat_id || ''), !!b.notify_on_success, !!b.notify_on_failure, !!b.notify_on_rate_limit, !!b.notify_on_summary]
     );
     res.json({ ok: true });
   } catch (e) { failRoute(req, res, e, 500); }
@@ -1928,13 +1970,75 @@ app.post('/api/notifications/send-test', async (req, res) => {
 
 // ---------- Manual upload (dropzone fallback) ----------
 
+// A batch upload used to be bounded only by multer's per-file limit: 200 files of 500 MB
+// each, straight onto the same volume as the database. On a 100 GB VPS that is a full
+// disk, a dead Postgres and a queue of rows pointing at half-written files. These are
+// the guard rails, all overridable from the environment.
+function intEnv(name, fallback) {
+  const n = Number(String(process.env[name] || '').trim());
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+const MAX_UPLOAD_FILES = intEnv('MAX_UPLOAD_FILES', 100);
+const MAX_UPLOAD_FILE_BYTES = intEnv('MAX_UPLOAD_FILE_MB', 500) * 1024 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES = intEnv('MAX_UPLOAD_TOTAL_MB', 4096) * 1024 * 1024;
+const MIN_FREE_DISK_BYTES = intEnv('MIN_FREE_DISK_MB', 2048) * 1024 * 1024;
+
+function diskFreeBytes(dir) {
+  try { const s = fs.statfsSync(dir); return Number(s.bavail) * Number(s.bsize); }
+  catch { return Infinity; }
+}
+
+function uploadRefusal(message, status, code) {
+  const e = new Error(message); e.statusCode = status; e.code = code; return e;
+}
+
+function requireUploadRoom(bytes) {
+  const free = diskFreeBytes(UPLOAD_ROOT);
+  if (Number.isFinite(free) && free - bytes < MIN_FREE_DISK_BYTES) {
+    throw uploadRefusal(`Not enough disk space: ${Math.round(free / 1048576)} MB free, ${Math.round(bytes / 1048576)} MB needed, ${Math.round(MIN_FREE_DISK_BYTES / 1048576)} MB kept in reserve.`, 507, 'INSUFFICIENT_STORAGE');
+  }
+}
+
+// Content-Length is checked before a byte is written, so an oversized batch is refused
+// without filling the volume first. The real sizes are checked again after multer.
+function preflightUpload(req, res, next) {
+  try {
+    const declared = Number(req.headers['content-length'] || 0);
+    if (!Number.isFinite(declared) || declared < 0) throw uploadRefusal('Invalid Content-Length', 400, 'BAD_UPLOAD');
+    if (declared > MAX_UPLOAD_TOTAL_BYTES) {
+      throw uploadRefusal(`Upload is ${Math.round(declared / 1048576)} MB; the limit is ${Math.round(MAX_UPLOAD_TOTAL_BYTES / 1048576)} MB.`, 413, 'UPLOAD_TOO_LARGE');
+    }
+    requireUploadRoom(declared);
+    next();
+  } catch (e) { res.status(e.statusCode || 500).json({ error: e.message, code: e.code || 'UPLOAD_REFUSED' }); }
+}
+
+function discardStaged(files) {
+  for (const f of files || []) { try { fs.unlink(f.path, () => {}); } catch { /* already gone */ } }
+}
+
+
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, UPLOAD_ROOT),
   filename: (req, file, cb) => cb(null, `${Date.now()}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`),
 });
-const upload = multer({ storage, limits: { fileSize: 500 * 1024 * 1024 } });
+const upload = multer({ storage, limits: { fileSize: MAX_UPLOAD_FILE_BYTES, files: MAX_UPLOAD_FILES + 1 } });
 
-app.post('/api/upload', upload.fields([{ name: 'files', maxCount: 200 }, { name: 'metadata', maxCount: 1 }]), async (req, res) => {
+app.post('/api/upload', preflightUpload, upload.fields([{ name: 'files', maxCount: MAX_UPLOAD_FILES }, { name: 'metadata', maxCount: 1 }]), async (req, res) => {
+  const staged = (req.files && req.files.files) || [];
+  const totalBytes = staged.reduce((n, f) => n + Number(f.size || 0), 0);
+  try {
+    if (staged.length > MAX_UPLOAD_FILES) {
+      throw uploadRefusal(`Too many files: ${staged.length}. The limit is ${MAX_UPLOAD_FILES} per upload.`, 413, 'TOO_MANY_FILES');
+    }
+    if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
+      throw uploadRefusal(`Batch is ${Math.round(totalBytes / 1048576)} MB; the limit is ${Math.round(MAX_UPLOAD_TOTAL_BYTES / 1048576)} MB.`, 413, 'UPLOAD_TOO_LARGE');
+    }
+    requireUploadRoom(totalBytes);
+  } catch (e) {
+    discardStaged(staged);
+    return res.status(e.statusCode || 500).json({ error: e.message, code: e.code || 'UPLOAD_REFUSED' });
+  }
   const pageId = String(req.body?.pageId || '');
   const page = await validPageId(pageId);
   if (!page) return res.status(400).json({ error: 'Invalid page — connect Facebook first' });
@@ -1968,7 +2072,9 @@ app.post('/api/upload', upload.fields([{ name: 'files', maxCount: 200 }, { name:
     // happens; hosted, the same file is pushed to storage and the row points at the URL,
     // because the container's own disk is gone by the next deploy.
     let target = { path: f.path, kind: 'file', ref: '' };
-    if (HOSTED) {
+    // Disk storage is the desktop behaviour: multer already wrote the bytes where they
+    // live, so the row points at the staged path and nothing is copied or moved.
+    if (STORE && STORE.kind !== 'local') {
       try {
         const up = await STORE.upload(f.path, { folder: `fb-poster/${LOCAL_USER}/${pageId}` });
         target = { path: up.url, kind: STORE.kind, ref: up.ref };
@@ -2030,70 +2136,6 @@ app.get('/uploads/:id', async (req, res) => {
   res.sendFile(rows[0].file_path, err => { if (err && !res.headersSent) res.status(404).json({ error: 'File missing' }); });
 });
 
-// ---------- License / server-mode (credits + auth proxy) ----------
-// These endpoints back the front-end login/credits UI. In LOCAL mode the app
-// works without any of this; in SERVER mode posting goes through the license
-// server's credit-gated /post proxy (see scheduler.postViaServer).
-
-app.get('/api/license/status', async (req, res) => {
-  try {
-    const serverMode = license.isServerMode();
-    const session = await license.getSession();
-    res.json({
-      serverMode,
-      serverUrl: license.serverUrl(),
-      loggedIn: !!session?.jwt,
-      email: session?.email || '',
-      credits: session ? session.credits : 0,
-    });
-  } catch (e) { failRoute(req, res, e, 500); }
-});
-
-app.post('/api/license/signup', async (req, res) => {
-  const email = String(req.body?.email || '').trim();
-  const password = String(req.body?.password || '');
-  if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
-  try { res.json({ ok: true, ...(await license.signup(email, password)) }); }
-  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
-});
-
-app.post('/api/license/login', async (req, res) => {
-  const email = String(req.body?.email || '').trim();
-  const password = String(req.body?.password || '');
-  if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
-  try { res.json({ ok: true, ...(await license.login(email, password)) }); }
-  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
-});
-
-app.post('/api/license/logout', async (req, res) => {
-  try { await license.logout(); res.json({ ok: true }); }
-  catch (e) { failRoute(req, res, e, 500); }
-});
-
-app.get('/api/license/me', async (req, res) => {
-  try { res.json({ ok: true, ...(await license.me()) }); }
-  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
-});
-
-app.post('/api/license/connect', async (req, res) => {
-  const token = String(req.body?.token || '').trim();
-  if (!token) return res.status(400).json({ error: 'Token required' });
-  try { res.json({ ok: true, ...(await license.connectFbToken(token)) }); }
-  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
-});
-
-app.get('/api/license/pages', async (req, res) => {
-  try { res.json({ ok: true, ...(await license.listServerPages()) }); }
-  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
-});
-
-app.post('/api/license/checkout', async (req, res) => {
-  const priceId = String(req.body?.priceId || '').trim();
-  if (!priceId) return res.status(400).json({ error: 'priceId required' });
-  try { res.json({ ok: true, ...(await license.checkout(priceId)) }); }
-  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
-});
-
 function adminOnly(req, res, next) {
   // Fail closed: an unset key must never mean "open", and there is no header
   // value that can match an empty string.
@@ -2108,19 +2150,17 @@ app.post('/api/admin/backup', adminOnly, async (req, res) => {
     const pgDump = process.env.PG_DUMP || 'pg_dump';
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const outFile = path.join(BACKUP_ROOT, `fb_poster-${timestamp}.sql`);
-    const args = [
-      '-h', process.env.PG_HOST || '127.0.0.1',
-      '-p', String(Number(process.env.PG_PORT || 5433)),
-      '-U', process.env.PG_USER || 'outreachpro',
-      '-d', process.env.PG_DATABASE || 'fb_poster',
-      '-F', 'p',
-      '-f', outFile,
-    ];
-    const child = require('child_process').spawnSync(pgDump, args, {
-      env: { ...process.env, PGPASSWORD: process.env.PG_PASSWORD || 'outreachpro' },
+    // pgDumpArgs follows DATABASE_URL when that is how the app is configured. Building
+    // the connection from PG_* defaults here is how a hosted backup silently dumped a
+    // local database that did not exist.
+    const child = require('child_process').spawnSync(pgDump, pgDumpArgs(outFile), {
+      env: pgDumpEnv(),
       stdio: 'pipe',
       windowsHide: true,
     });
+    if (child.error) {
+      return res.status(503).json({ error: `pg_dump could not be started (${child.error.code || child.error.message}). Install the PostgreSQL client or set PG_DUMP.` });
+    }
     if (child.status !== 0) {
       const msg = (child.stderr && child.stderr.toString()) || 'pg_dump failed';
       return res.status(500).json({ error: msg.slice(0, 1000) });
@@ -2156,18 +2196,14 @@ app.post('/api/admin/restore', adminOnly, async (req, res) => {
     const src = path.join(BACKUP_ROOT, path.basename(String(file)));
     if (!fs.existsSync(src)) return res.status(404).json({ error: 'backup not found' });
     const psql = process.env.PG_PSQL || 'psql';
-    const args = [
-      '-h', process.env.PG_HOST || '127.0.0.1',
-      '-p', String(Number(process.env.PG_PORT || 5433)),
-      '-U', process.env.PG_USER || 'outreachpro',
-      '-d', process.env.PG_DATABASE || 'fb_poster',
-      '-f', src,
-    ];
-    const child = require('child_process').spawnSync(psql, args, {
-      env: { ...process.env, PGPASSWORD: process.env.PG_PASSWORD || 'outreachpro' },
+    const child = require('child_process').spawnSync(psql, psqlArgs(src), {
+      env: pgDumpEnv(),
       stdio: 'pipe',
       windowsHide: true,
     });
+    if (child.error) {
+      return res.status(503).json({ error: `psql could not be started (${child.error.code || child.error.message}). Install the PostgreSQL client or set PG_PSQL.` });
+    }
     if (child.status !== 0) {
       const msg = (child.stderr && child.stderr.toString()) || 'psql restore failed';
       return res.status(500).json({ error: msg.slice(0, 1000) });
@@ -2194,7 +2230,12 @@ app.use((err, req, res, next) => {
   const status = err.statusCode || err.httpStatus || err.status || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
   const code = err.code || (status === 413 ? 'PAYLOAD_TOO_LARGE' : status === 404 ? 'NOT_FOUND' : 'INTERNAL_ERROR');
   logError('HTTP error', { status, code, method: req.method, path: req.path, message: err.message, stack: process.env.NODE_ENV === 'development' ? err.stack : undefined });
-  res.status(status).json({ error: err.message || 'Internal server error', code });
+  // Same rule as failRoute: a public bind never returns a driver, SQL or filesystem
+  // message. 4xx messages are the app's own wording and stay useful.
+  const message = PUBLIC_BIND && status >= 500
+    ? 'Server error. Check the application log.'
+    : (err.message || 'Internal server error');
+  res.status(status).json({ error: message, code });
 });
 
 // APP_ENV picks the default (production 8081, development 8099); an explicit PORT in
@@ -2239,6 +2280,13 @@ init().then(async () => {
     await pool.end().catch(() => {});
     process.exit(5);
   }
+  if (HOSTED && ALLOW_FOLDER) {
+    console.warn('[FB-POSTER] folder import is ON (FBPOSTER_ALLOW_FOLDER=1): paths are read on this VM, not on your desktop.');
+  }
+  console.log(`[FB-POSTER] storage=${STORE ? STORE.kind : 'unavailable'}`);
+  // After listen, and asynchronous: a dump must never hold the socket closed or the
+  // event loop busy. It self-gates to one run per 24 h, so restarts do not spam dumps.
+  autoBackup().catch((e) => logWarn('Auto-backup could not start', { error: e.message }));
   httpServer = app.listen(PORT, HOST, () => {
     console.log(`[FB-POSTER] listening on http://127.0.0.1:${PORT}  (bound to ${HOST})`);
     if (PUBLIC_BIND) {
@@ -2276,8 +2324,12 @@ init().then(async () => {
   // failure explains itself instead of silently restart-looping.
   console.error('\n[FB-POSTER] ===== STARTUP FAILED =====');
   console.error('[FB-POSTER] DB init failed:', e.message);
-  const host = process.env.PG_HOST || '127.0.0.1';
-  const port = process.env.PG_PORT || 5433;
+  // Named from the connection the app actually tried, not from PG_* defaults: with
+  // DATABASE_URL set, telling the operator to check a host they never configured is
+  // worse than saying nothing.
+  const { PG } = require('./localdb.cjs');
+  const host = PG.host;
+  const port = PG.port;
   if (e.code === 'ECONNREFUSED' || e.code === 'ETIMEDOUT') {
     console.error(`[FB-POSTER] Cause : PostgreSQL is not reachable at ${host}:${port}.`);
     console.error('[FB-POSTER] Fix   : Start the PostgreSQL service, or check PG_HOST / PG_PORT in your .env.');
@@ -2406,7 +2458,7 @@ function startRetention() {
 function startFolderSync() {
   // The routes above refuse a folder in this mode; the timer must refuse it too, or it retries
   // a directory that will never exist on a schedule and fills the log with the same failure.
-  if (HOSTED) { logWarn('[FB-POSTER] folder auto-sync is off: a hosted run has no folder on this machine'); return; }
+  if (HOSTED && !ALLOW_FOLDER) { logWarn('[FB-POSTER] folder auto-sync is off: a hosted run has no folder to watch unless FBPOSTER_ALLOW_FOLDER=1'); return; }
   const tick = async () => {
     try {
       const { rows } = await pool.query(

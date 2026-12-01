@@ -23,19 +23,19 @@ async function sendWebhook(channel, url, body) {
   if (!url) return;
   const payload = JSON.stringify(body);
   try {
-    if (channel === 'email') {
-      await pool.query(`insert into webhook_log (user_id, channel, status, payload, response) values ($1,$2,'sent',$3,$4)`, [LOCAL_USER, channel, body, 'mailto link prepared']);
-      return;
-    }
     const https = require('https');
     const urlObj = new URL(url);
     const options = { hostname: urlObj.hostname, port: urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80), path: urlObj.pathname + urlObj.search, method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } };
     const result = await new Promise((resolve, reject) => {
-      const req = https.request(options, (res) => {
+      // Without a timeout a webhook that accepts the connection and then says nothing
+      // leaves a request (and its socket) open forever. Ten seconds is longer than any
+      // of these APIs needs and short enough not to matter to the poster.
+      const req = https.request({ ...options, timeout: 10_000 }, (res) => {
         let data = '';
         res.on('data', chunk => data += chunk);
         res.on('end', () => resolve({ status: res.statusCode, body: data }));
       });
+      req.on('timeout', () => req.destroy(new Error('notification timed out after 10 s')));
       req.on('error', reject);
       req.write(payload);
       req.end();
@@ -55,15 +55,16 @@ async function notifyChannels(title, message) {
     const s = rows[0];
     if (!s) return;
     const text = `${title}: ${message}`;
-    if (s.discord_webhook) sendWebhook('discord', s.discord_webhook, { text });
-    if (s.slack_webhook) sendWebhook('slack', s.slack_webhook, { text });
+    const sends = [];
+    if (s.discord_webhook) sends.push(sendWebhook('discord', s.discord_webhook, { text }));
+    if (s.slack_webhook) sends.push(sendWebhook('slack', s.slack_webhook, { text }));
     if (s.telegram_bot_token && s.telegram_chat_id) {
       const tgUrl = `https://api.telegram.org/bot${s.telegram_bot_token}/sendMessage`;
-      sendWebhook('telegram', tgUrl, { chat_id: s.telegram_chat_id, text });
+      sends.push(sendWebhook('telegram', tgUrl, { chat_id: s.telegram_chat_id, text }));
     }
-    if (s.email_address) {
-      sendWebhook('email', `mailto:${s.email_address}`, { text });
-    }
+    // allSettled, so one broken channel cannot stop the others, and the send-test route
+    // can answer only after the attempts actually finished.
+    await Promise.allSettled(sends);
   } catch (e) { console.error('[NOTIFY] channel notify failed', e.message); }
 }
 

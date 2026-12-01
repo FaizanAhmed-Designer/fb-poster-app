@@ -69,3 +69,52 @@ test('public auth throttles guesses and hosted errors do not leak internals', ()
   assert.match(server, /Server error\. Check the application log\./, 'raw errors stay in the log on a public bind');
   assert.match(server, /PUBLIC_BIND && status >= 500/, 'local desktop errors keep their detail');
 });
+test('a fatal error exits non-zero, while a requested stop exits zero', () => {
+  assert.match(server, /gracefulShutdown\('uncaughtException: ' \+ err\.message, 1\)/, 'the crash path asks for status 1');
+  assert.match(server, /async function gracefulShutdown\(signal, code = 0\)/, 'one shutdown path, explicit status');
+  assert.match(server, /finally \{\s*process\.exit\(code\);/, 'the status it was given is the status the process exits with');
+  assert.doesNotMatch(server.slice(server.indexOf('async function gracefulShutdown'), server.indexOf('process.on(\'SIGINT\'')), /process\.exit\(0\)/,
+    'no unconditional zero-exit left behind to hide a crash');
+});
+
+test('proxy headers are trusted only when the operator says so', () => {
+  assert.match(server, /function trustProxySetting\(raw\)/);
+  assert.match(server, /const TRUST_PROXY = trustProxySetting\(process\.env\.TRUST_PROXY\)/);
+  assert.match(server, /if \(TRUST_PROXY !== false\) app\.set\('trust proxy', TRUST_PROXY\)/,
+    'default off: a forged X-Forwarded-For must not become an identity on a desktop');
+  assert.match(server, /app\.disable\('x-powered-by'\)/);
+});
+
+test('an upload cannot fill the volume before the first byte is processed', () => {
+  assert.match(server, /MAX_UPLOAD_TOTAL_BYTES/);
+  assert.match(server, /MIN_FREE_DISK_BYTES/);
+  assert.match(server, /function preflightUpload\(req, res, next\)/, 'Content-Length is refused before multer writes');
+  assert.match(server, /requireUploadRoom\(declared\)/);
+  assert.match(server, /app\.post\('\/api\/upload', preflightUpload, upload\.fields/);
+  assert.match(server, /discardStaged\(staged\)/, 'a refused batch leaves no staged files behind');
+  assert.match(server, /507, 'INSUFFICIENT_STORAGE'/, 'a full disk is 507, not a generic 500');
+});
+
+test('backups and restores use the same database the app connected to', () => {
+  const db = read('localdb.cjs');
+  assert.match(db, /function pgDumpArgs\(outFile\)/);
+  assert.match(db, /function psqlArgs\(file\)/);
+  assert.match(db, /await runMigrations\(pool\);\s*\n\}/, 'boot no longer waits on a synchronous dump');
+  assert.doesNotMatch(server, /PG_HOST \|\| '127\.0\.0\.1'/, 'the admin routes must not rebuild the connection from defaults');
+  assert.match(server, /spawnSync\(pgDump, pgDumpArgs\(outFile\)/);
+  assert.match(server, /spawnSync\(psql, psqlArgs\(src\)/);
+  assert.match(server, /autoBackup\(\)\.catch/, 'the scheduled dump is fire-and-forget after listen');
+});
+
+test('the pool has timeouts, and the monitor stops writing a row every minute', () => {
+  const db = read('localdb.cjs');
+  assert.match(db, /statement_timeout: DB_STATEMENT_TIMEOUT_MS/);
+  assert.match(db, /query_timeout: DB_STATEMENT_TIMEOUT_MS/);
+  const monitor = read('monitor.cjs');
+  assert.match(monitor, /MONITOR_TICK_LOG_MIN/);
+  assert.match(monitor, /TICK_EVENT_EVERY_MS/);
+  assert.match(monitor, /if \(tickCount === 1 \|\| Date\.now\(\) - lastTickEventAt >= TICK_EVENT_EVERY_MS\)/,
+    'a failure is still recorded every tick; only the OK heartbeat is throttled');
+  assert.match(read('notify.cjs'), /timeout: 10_000/);
+  assert.match(read('notify.cjs'), /Promise\.allSettled\(sends\)/);
+});

@@ -21,9 +21,7 @@ the server ever exits it is back within 5 seconds.
 - Shortcuts: `node tools/create-desktop-app.cjs` (add `--dry-run` to preview what it would write).
 - Stop: `stop-app.bat`. Add `--with-db` to stop PostgreSQL too — that is opt-in because the cluster is shared with dev.
 - Start at Windows login: `install-autostart.cmd` (off by default) / `uninstall-autostart.cmd`.
-- Update: the app tells you. Put `update.zip` + `latest.json` in `D:\FB-Poster-Updates` and a
-  banner appears at the top of the page with **Update to v…** — one press, and the launcher
-  restarts onto the new version. See [UPDATE.md](UPDATE.md).
+- Update: there is no self-update. Install a newer build over the top — your data is kept.
 - Prefer a source checkout? See [Local Run](#local-run).
 
 ## Local Run

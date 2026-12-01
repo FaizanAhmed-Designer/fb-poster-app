@@ -17,11 +17,6 @@
       <h1>Easy FB Poster</h1>
     </div>
     <div class="header-status">
-      <span id="licenseBadge" class="hidden" style="display:inline-flex;align-items:center;gap:10px;margin-right:14px;">
-        <span id="creditsChip" class="chip" style="background:#1e3a8a;color:#fff;cursor:pointer;" title="Buy more credits">⚡ 0 credits</span>
-        <span id="licenseEmail" class="sub" style="font-size:12px;"></span>
-        <button id="licenseAuthBtn" class="ghost" style="padding:4px 10px;font-size:12px;">Login</button>
-      </span>
       <span class="status-dot" id="statusDot"></span>
       <span id="statusText">Checking...</span>
       <span id="heartbeatChip" class="chip heartbeat" style="margin-left:10px;" title="System monitor heartbeat">Monitor stopped</span>
@@ -531,9 +526,6 @@
             <label>Telegram Chat ID
               <input type="text" id="telegram_chat_id" placeholder="@channel or 123456789" autocomplete="off">
             </label>
-            <label>Email Address
-              <input type="email" id="email_address" placeholder="you@example.com" autocomplete="off">
-            </label>
           </div>
           <div class="row-between" style="margin-top:12px;flex-wrap:wrap;gap:10px;">
             <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="notify_on_success"> Notify on success</label>
@@ -592,55 +584,6 @@
   </div>
 
   <div id="toasts" role="status" aria-live="polite" aria-atomic="false"></div>
-
-  <!-- License / server-mode auth + credits modal -->
-  <div class="modal-overlay" id="licenseModal">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="licenseModalTitle" style="max-width:460px;">
-      <div class="modal-header">
-        <h3 id="licenseModalTitle">Sign in</h3>
-        <button class="modal-close" id="licenseModalClose" type="button" aria-label="Close sign in dialog">✕</button>
-      </div>
-      <div id="licenseModalBody" style="padding:18px;display:flex;flex-direction:column;gap:14px;">
-
-        <div id="licenseAuthPane">
-          <div class="tabs" style="display:flex;gap:8px;margin-bottom:12px;">
-            <button id="tabLoginBtn" class="primary" style="flex:1;">Login</button>
-            <button id="tabSignupBtn" class="ghost" style="flex:1;">Sign up</button>
-          </div>
-          <label style="display:block;font-size:13px;margin-bottom:4px;">Email</label>
-          <input type="email" id="licenseEmailInput" placeholder="you@example.com" autocomplete="username" style="width:100%;margin-bottom:10px;">
-          <label style="display:block;font-size:13px;margin-bottom:4px;">Password</label>
-          <input type="password" id="licensePassInput" placeholder="••••••••" autocomplete="current-password" style="width:100%;margin-bottom:14px;">
-          <button id="licenseSubmitBtn" class="primary" style="width:100%;"><span class="spinner"></span><span class="btn-text">Login</span></button>
-        </div>
-
-        <div id="licenseAccountPane" class="hidden">
-          <div class="card" style="padding:14px;margin-bottom:12px;">
-            <div style="font-size:13px;color:#64748b;">Signed in as</div>
-            <div id="licenseAccountEmail" style="font-weight:600;"></div>
-            <div style="margin-top:8px;font-size:15px;">⚡ <b id="licenseAccountCredits">0</b> credits</div>
-          </div>
-
-          <div style="font-size:13px;margin:6px 0;font-weight:600;">Connect a Facebook token to the server</div>
-          <p class="sub" style="font-size:12px;margin-bottom:6px;">In server mode your page token is stored on the license server and never on this machine, so posting always spends a credit.</p>
-          <textarea id="licenseTokenInput" placeholder="Paste Facebook user token (pages_manage_posts, publish_video)" rows="2" aria-label="Facebook user token" style="width:100%;margin-bottom:8px;"></textarea>
-          <button id="licenseConnectBtn" class="primary" style="width:100%;margin-bottom:14px;"><span class="spinner"></span><span class="btn-text">Connect token</span></button>
-          <div id="licenseServerPages" class="sub" style="font-size:12px;margin-bottom:14px;"></div>
-
-          <div style="font-size:13px;margin:6px 0;font-weight:600;">Buy credits</div>
-          <div style="display:flex;gap:8px;margin-bottom:14px;">
-            <button class="ghost buyPack" data-price="100" style="flex:1;">100</button>
-            <button class="ghost buyPack" data-price="500" style="flex:1;">500</button>
-            <button class="ghost buyPack" data-price="1000" style="flex:1;">1000</button>
-          </div>
-
-          <button id="licenseLogoutBtn" class="ghost" style="width:100%;">Log out</button>
-        </div>
-
-      </div>
-    </div>
-  </div>
-
 
   <div class="modal-overlay" id="videoModal">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">

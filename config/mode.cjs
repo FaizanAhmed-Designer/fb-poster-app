@@ -1,11 +1,9 @@
 // The one place APP_MODE is parsed.
 //
-// Two questions get asked of that variable and they are not the same question, so they
-// live here as two named functions instead of each caller re-reading the env:
-//   isHosted()  - is this a deployment with no local disk and a public bind?
-//   licenseMode() - should posting go through the license server (selling mode)?
-// A hosted run answers yes to the first and no to the second: it posts with the owner's
-// own page tokens, straight to Graph, with no credits involved.
+// Only two modes exist now: a desktop run and a hosted run. The hosted answer is the
+// one callers need: no local disk, a public bind, and posting with the owner's own
+// page tokens straight to Graph. Everything else is treated as local so a typo can
+// never turn a desktop install into a public server.
 //
 // Everything reads the env at call time, through an optional parameter. Freezing
 // process.env at require time is the bug that once pointed a "scratch" harness at a real
@@ -16,26 +14,19 @@ function raw(env) {
   return String((env || process.env).APP_MODE || 'local').trim().toLowerCase();
 }
 
-// 'local' (the desktop app), 'server' (selling mode, posting via license server), or
-// 'hosted'. Anything unrecognised is 'local': the desktop behaviour is the one that is
-// known to work and known to be safe, so a typo must not silently put someone's machine
-// into cloud behaviour.
+// 'hosted' is the only special value. Anything unrecognised - including the retired
+// 'server' value from old installs - is 'local': the desktop behaviour is the one that
+// is known to work and known to be safe, so a typo must not silently put someone's
+// machine into cloud behaviour.
 function currentMode(env) {
-  const m = raw(env);
-  if (m === 'hosted') return 'hosted';
-  if (m === 'server') return 'server';
-  return 'local';
+  return raw(env) === 'hosted' ? 'hosted' : 'local';
 }
 
 function isHosted(env) { return currentMode(env) === 'hosted'; }
 
-// Local covers both desktop flavours. Naming it after what it is for - the app is allowed
-// to touch a folder on this machine's disk - keeps callers from testing != 'hosted' and
-// wondering why server mode also matched.
+// Local means the app is allowed to touch a folder on this machine's disk. It is exactly
+// the opposite of hosted, so callers never have to wonder about a third mode.
 function isLocal(env) { return !isHosted(env); }
-
-// licenseClient's long-standing answer: 'server' or 'local', nothing else.
-function licenseMode(env) { return currentMode(env) === 'server' ? 'server' : 'local'; }
 
 // Where to bind. An explicit HOST always wins, because that is the knob the desktop app
 // already documents and the installed .env writes.
@@ -82,4 +73,4 @@ function runtimeDatabase(env) {
   return isDevelopment(env) ? 'fb_poster_dev' : 'fb_poster';
 }
 
-module.exports = { currentMode, isHosted, isLocal, licenseMode, bindAddress, appEnv, isDevelopment, devPort, runtimePort, runtimeDatabase };
+module.exports = { currentMode, isHosted, isLocal, bindAddress, appEnv, isDevelopment, devPort, runtimePort, runtimeDatabase };
