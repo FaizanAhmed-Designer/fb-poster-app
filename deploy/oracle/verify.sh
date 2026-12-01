@@ -4,10 +4,15 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 
-set -a
-# shellcheck disable=SC1091
-. ./.env
-set +a
+[ -f .env ] || { echo "verify: .env is missing in $PWD" >&2; exit 1; }
+
+# Read values instead of sourcing the file: a password containing $ must stay literal.
+envval() { sed -n "s/^$1=//p" .env | head -n1 | sed 's/^"//' | sed 's/"$//'; }
+DOMAIN="$(envval DOMAIN)"
+PUBLIC_USER="$(envval PUBLIC_USER)"
+PUBLIC_PASSWORD="$(envval PUBLIC_PASSWORD)"
+POSTGRES_USER="$(envval POSTGRES_USER)"
+POSTGRES_DB="$(envval POSTGRES_DB)"
 
 fails=0
 pass() { printf '  ok   %s\n' "$1"; }

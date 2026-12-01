@@ -93,6 +93,8 @@ test('backup verifies the archive and protects it from other users', () => {
   assert.match(backup, /gzip -t/, 'a truncated dump must be detected before it is kept');
   assert.match(backup, /chmod 600/, 'dumps contain Facebook tokens');
   assert.match(backup, /-mtime \+7 -delete/, 'old dumps must be pruned');
+  assert.match(backup, /envval\(\)/, 'values are read, not sourced');
+  assert.doesNotMatch(backup, /^\s*\.\s+\.\/\.env/m, 'sourcing expands $ and backticks in a password');
 });
 
 test('the watchdog restarts only after three failures and warns on disk', () => {

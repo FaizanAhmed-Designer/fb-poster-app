@@ -7,11 +7,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-set -a
-# shellcheck disable=SC1091
-. ./.env
-set +a
+[ -f .env ] || { echo "backup: .env is missing in $PWD" >&2; exit 1; }
 
+# Read values instead of sourcing the file: a password containing $ or a backtick must
+# stay literal, not be expanded by the shell (or executed).
+envval() { sed -n "s/^$1=//p" .env | head -n1 | sed 's/^"//' | sed 's/"$//'; }
+
+POSTGRES_USER="$(envval POSTGRES_USER)"
+POSTGRES_DB="$(envval POSTGRES_DB)"
+POSTGRES_PASSWORD="$(envval POSTGRES_PASSWORD)"
 : "${POSTGRES_USER:?POSTGRES_USER missing from .env}"
 : "${POSTGRES_DB:?POSTGRES_DB missing from .env}"
 

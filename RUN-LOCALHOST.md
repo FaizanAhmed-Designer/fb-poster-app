@@ -19,8 +19,10 @@ set `FBPOSTER_AUTOMATION=0` before starting.
 
 ## Hosted run
 
-Use `APP_MODE=hosted` with `DATABASE_URL`, `PUBLIC_PASSWORD` and `CLOUDINARY_URL`.
-See [README_HYBRID.md](README_HYBRID.md) and [DEPLOY.md](DEPLOY.md).
+Use `APP_MODE=hosted` with `DATABASE_URL`, `PUBLIC_PASSWORD`, and videos either in
+Cloudinary (`CLOUDINARY_URL`) or on a persistent disk (`FBPOSTER_STORAGE=disk`).
+See [README_HYBRID.md](README_HYBRID.md), [DEPLOY.md](DEPLOY.md), and — for a 24/7 VM —
+[ORACLE.md](ORACLE.md).
 
 ## Verification
 

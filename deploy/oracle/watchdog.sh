@@ -7,12 +7,9 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 
-if [ -f .env ]; then
-  set -a
-  # shellcheck disable=SC1091
-  . ./.env
-  set +a
-fi
+envval() { sed -n "s/^$1=//p" .env 2>/dev/null | head -n1 | sed 's/^"//' | sed 's/"$//'; }
+DOMAIN="$(envval DOMAIN)"
+HEALTHCHECKS_PING_URL="$(envval HEALTHCHECKS_PING_URL)"
 
 state="${WATCHDOG_STATE:-/tmp/fb-poster-watchdog.failures}"
 fails=0
