@@ -91,8 +91,17 @@ test('an upload cannot fill the volume before the first byte is processed', () =
   assert.match(server, /function preflightUpload\(req, res, next\)/, 'Content-Length is refused before multer writes');
   assert.match(server, /requireUploadRoom\(declared\)/);
   assert.match(server, /app\.post\('\/api\/upload', preflightUpload, upload\.fields/);
-  assert.match(server, /discardStaged\(staged\)/, 'a refused batch leaves no staged files behind');
+  assert.match(server, /discardStaged\(\[\.\.\.staged/, 'a refused batch leaves no staged files behind');
   assert.match(server, /507, 'INSUFFICIENT_STORAGE'/, 'a full disk is 507, not a generic 500');
+});
+
+test('space is charged once, and every early return cleans up', () => {
+  assert.match(server, /function requireUploadRoom\(bytes = 0\)/, 'the post-multer check needs no size');
+  assert.match(server, /Already on disk: only the reserve has to survive now\.\s*\n\s*requireUploadRoom\(\);/,
+    'subtracting the batch again deletes a valid upload after it lands');
+  assert.doesNotMatch(server, /requireUploadRoom\(totalBytes\)/);
+  assert.match(server, /if \(!page\) \{\s*\/\/[^\n]*\n\s*discardStaged\(Object\.values\(req\.files \|\| \{\}\)\.flat\(\)\);/,
+    'an invalid page must not leave the uploaded bytes behind');
 });
 
 test('backups and restores use the same database the app connected to', () => {

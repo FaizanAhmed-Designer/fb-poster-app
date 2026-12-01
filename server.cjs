@@ -1992,10 +1992,14 @@ function uploadRefusal(message, status, code) {
   const e = new Error(message); e.statusCode = status; e.code = code; return e;
 }
 
-function requireUploadRoom(bytes) {
+// `bytes` is the space this request is about to consume. After multer has already written
+// the files, pass 0: the bytes are gone from the free count by then, and subtracting them
+// twice is how a valid 4 GB batch gets deleted right after it lands.
+function requireUploadRoom(bytes = 0) {
   const free = diskFreeBytes(UPLOAD_ROOT);
   if (Number.isFinite(free) && free - bytes < MIN_FREE_DISK_BYTES) {
-    throw uploadRefusal(`Not enough disk space: ${Math.round(free / 1048576)} MB free, ${Math.round(bytes / 1048576)} MB needed, ${Math.round(MIN_FREE_DISK_BYTES / 1048576)} MB kept in reserve.`, 507, 'INSUFFICIENT_STORAGE');
+    const need = bytes > 0 ? `${Math.round(bytes / 1048576)} MB needed, ` : '';
+    throw uploadRefusal(`Not enough disk space: ${Math.round(free / 1048576)} MB free, ${need}${Math.round(MIN_FREE_DISK_BYTES / 1048576)} MB kept in reserve.`, 507, 'INSUFFICIENT_STORAGE');
   }
 }
 
@@ -2034,14 +2038,19 @@ app.post('/api/upload', preflightUpload, upload.fields([{ name: 'files', maxCoun
     if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
       throw uploadRefusal(`Batch is ${Math.round(totalBytes / 1048576)} MB; the limit is ${Math.round(MAX_UPLOAD_TOTAL_BYTES / 1048576)} MB.`, 413, 'UPLOAD_TOO_LARGE');
     }
-    requireUploadRoom(totalBytes);
+    // Already on disk: only the reserve has to survive now.
+    requireUploadRoom();
   } catch (e) {
-    discardStaged(staged);
+    discardStaged([...staged, ...(req.files?.metadata || [])]);
     return res.status(e.statusCode || 500).json({ error: e.message, code: e.code || 'UPLOAD_REFUSED' });
   }
   const pageId = String(req.body?.pageId || '');
   const page = await validPageId(pageId);
-  if (!page) return res.status(400).json({ error: 'Invalid page — connect Facebook first' });
+  if (!page) {
+    // Multer has already written the bytes; without this they stay forever.
+    discardStaged(Object.values(req.files || {}).flat());
+    return res.status(400).json({ error: 'Invalid page — connect Facebook first' });
+  }
   const uploaded = (req.files?.files || []);
   const files = uploaded.filter(f => /\.mp4$/i.test(f.originalname));
   const skipped = uploaded.filter(f => !/\.mp4$/i.test(f.originalname)).map(f => f.originalname);
