@@ -71,7 +71,7 @@ test('every container has a healthcheck whose probe is cheap', () => {
 });
 
 test('.env.example carries every required key and no secret value', () => {
-  for (const key of ['DOMAIN=', 'POSTGRES_PASSWORD=', 'PUBLIC_PASSWORD=', 'FBPOSTER_STORAGE=disk', 'TZ=']) {
+  for (const key of ['DOMAIN=', 'POSTGRES_PASSWORD=', 'PUBLIC_PASSWORD=', 'FBPOSTER_STORAGE=disk', 'TZ=', 'BACKUP_PASSPHRASE=', 'BACKUP_REMOTE=']) {
     assert.ok(envExample.includes(key), `missing ${key}`);
   }
   assert.doesNotMatch(envExample, /POSTGRES_PASSWORD=\S+/, 'the example must not ship a password');
@@ -97,6 +97,43 @@ test('backup verifies the archive and protects it from other users', () => {
   assert.doesNotMatch(backup, /^\s*\.\s+\.\/\.env/m, 'sourcing expands $ and backticks in a password');
 });
 
+test('backups are encrypted before the plaintext is deleted', () => {
+  const backup = script('backup.sh');
+  assert.match(backup, /BACKUP_PASSPHRASE/, 'the passphrase is read from .env');
+  assert.match(backup, /openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt/);
+  assert.match(backup, /-pass env:BACKUP_PASSPHRASE/, 'the secret must not appear in argv');
+  assert.match(backup, /export BACKUP_PASSPHRASE/, '-pass env: only reads exported variables');
+  const decryptCheck = backup.indexOf('openssl enc -d');
+  const removePlain = backup.indexOf('rm -f "$out"');
+  assert.ok(decryptCheck > 0 && removePlain > decryptCheck, 'the plaintext goes only after the ciphertext verifies');
+  assert.match(backup.slice(decryptCheck, decryptCheck + 260), /gzip -t/, 'verification decrypts the whole archive');
+  assert.match(backup, /-lt 16/, 'a short passphrase is refused rather than silently accepted');
+});
+
+test('a configured remote is copied off the VM and never silently skipped', () => {
+  const backup = script('backup.sh');
+  assert.match(backup, /BACKUP_REMOTE/, 'the remote is read from .env');
+  assert.match(backup, /rclone copyto --retries 3 --contimeout 15s/);
+  assert.match(backup, /command -v rclone/, 'a missing rclone fails instead of pretending the backup left');
+  assert.match(backup, /name 'fb_poster-\*\.sql\.gz\.enc'/, 'encrypted dumps are pruned too');
+});
+
+test('the host installs the tools the encrypted backup needs', () => {
+  const install = script('install.sh');
+  assert.match(install, /openssl/, 'encryption needs openssl');
+  assert.match(install, /rclone/, 'off-box copies need rclone');
+  assert.match(script('verify.sh'), /rclone lsd/, 'verify proves the remote is reachable');
+  assert.match(script('verify.sh'), /BACKUP_PASSPHRASE/, 'verify rejects plaintext backups');
+});
+
+test('the runbook explains decrypting a restore', () => {
+  const oracle = fs.readFileSync(path.join(ROOT, 'ORACLE.md'), 'utf8');
+  assert.match(oracle, /BACKUP_PASSPHRASE/);
+  assert.match(oracle, /BACKUP_REMOTE/);
+  assert.match(oracle, /openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000/);
+  assert.match(oracle, /rclone config/, 'creating the remote is a step, not an assumption');
+});
+
 test('the watchdog restarts only after three failures and warns on disk', () => {
   const watchdog = script('watchdog.sh');
   assert.match(watchdog, /-ge 3/, 'one slow probe must not restart a healthy app');
@@ -112,6 +149,14 @@ test('update backs up first and refuses success without readiness', () => {
   assert.match(update, /git pull --ff-only/, 'a merge on the server is not a deploy');
   assert.match(update, /\/ready/, 'readiness is the only success signal');
   assert.match(update, /exit 1/);
+});
+
+test('update refuses a bundle-only origin before doing anything else', () => {
+  const update = script('update.sh');
+  assert.match(update, /git -C \.\.\/\.\. remote get-url origin/);
+  assert.ok(update.indexOf('get-url origin') < update.indexOf('./backup.sh'), 'origin check must precede the backup');
+  assert.match(update, /https:\/\/\*\|http:\/\/\*\|ssh:\/\/\*\|git@\*/, 'network remotes must be allowed');
+  assert.match(read(path.join(ROOT, 'ORACLE.md')), /git remote set-url origin/, 'the runbook must set the real remote after cloning');
 });
 
 test('verify asserts the auth boundary and the schema', () => {

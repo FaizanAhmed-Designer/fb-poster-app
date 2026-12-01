@@ -14,7 +14,7 @@ fi
 
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
-  docker.io docker-compose-v2 iptables-persistent curl ca-certificates
+  docker.io docker-compose-v2 iptables-persistent curl ca-certificates openssl rclone
 
 systemctl enable --now docker
 

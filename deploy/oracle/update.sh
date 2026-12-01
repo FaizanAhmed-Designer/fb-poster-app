@@ -4,6 +4,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# A clone made from a git bundle has its origin set to the bundle file. The fetch would
+# then find nothing and the server would silently stay on old code, so refuse up front.
+origin="$(git -C ../.. remote get-url origin 2>/dev/null || true)"
+case "$origin" in
+  https://*|http://*|ssh://*|git@*|*@*:*) ;;
+  *) echo "[update] origin is '$origin', which is not a network remote. Run: git remote set-url origin <repo-url>" >&2; exit 1 ;;
+esac
+
 ./backup.sh
 
 cd ../..

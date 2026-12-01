@@ -13,6 +13,8 @@ PUBLIC_USER="$(envval PUBLIC_USER)"
 PUBLIC_PASSWORD="$(envval PUBLIC_PASSWORD)"
 POSTGRES_USER="$(envval POSTGRES_USER)"
 POSTGRES_DB="$(envval POSTGRES_DB)"
+BACKUP_PASSPHRASE="$(envval BACKUP_PASSPHRASE)"
+BACKUP_REMOTE="$(envval BACKUP_REMOTE)"
 
 fails=0
 pass() { printf '  ok   %s\n' "$1"; }
@@ -25,6 +27,22 @@ mode="$(stat -c '%a' .env 2>/dev/null || echo '?')"
 case "$mode" in 600|400) pass ".env is mode $mode" ;; *) fail ".env is mode $mode (want 600)" ;; esac
 [ -n "${PUBLIC_PASSWORD:-}" ] && pass "PUBLIC_PASSWORD is set" || fail "PUBLIC_PASSWORD is empty (the app will exit 4)"
 if [ -d inbox ]; then pass "inbox directory exists"; else fail "inbox directory missing"; fi
+if [ -n "${BACKUP_PASSPHRASE:-}" ]; then
+  if [ "${#BACKUP_PASSPHRASE}" -ge 16 ]; then pass "backup encryption is on"; else fail "BACKUP_PASSPHRASE is shorter than 16 characters"; fi
+else
+  fail "BACKUP_PASSPHRASE is empty (dumps would be plaintext)"
+fi
+if [ -n "${BACKUP_REMOTE:-}" ]; then
+  if ! command -v rclone >/dev/null 2>&1; then
+    fail "BACKUP_REMOTE is set but rclone is not installed"
+  elif timeout 20 rclone lsd "$BACKUP_REMOTE" >/dev/null 2>&1; then
+    pass "off-box target $BACKUP_REMOTE is reachable"
+  else
+    fail "cannot list $BACKUP_REMOTE (run rclone config, then rclone lsd $BACKUP_REMOTE)"
+  fi
+else
+  fail "BACKUP_REMOTE is empty (a backup on the same disk dies with the VM)"
+fi
 
 say "containers"
 for svc in db app caddy; do

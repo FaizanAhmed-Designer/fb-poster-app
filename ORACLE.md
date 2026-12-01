@@ -77,7 +77,14 @@ scp fb-poster.bundle ubuntu@<ip>:
 sudo mkdir -p /opt/fb-poster && sudo chown "$USER" /opt/fb-poster
 git clone ~/fb-poster.bundle /opt/fb-poster
 cd /opt/fb-poster && git checkout agent/oracle-always-free
+
+# The clone's origin is the bundle file, so updates would have nowhere to pull from.
+# Point it at the real repository (push the branch there first). A private repo needs
+# a read-only deploy key or a fine-grained token in the git credential helper.
+git remote set-url origin https://github.com/<you>/fb-poster-app.git
 ```
+
+`update.sh` refuses to run while origin is a local path.
 
 ## 5. Configure the environment
 
@@ -175,8 +182,27 @@ right tool when the VM can reach both databases directly.
 ## 10. Backups
 
 `backup.sh` runs `pg_dump` inside the database container, gzips it, verifies the archive,
-writes mode 600, and deletes dumps older than 7 days. It contains Facebook tokens — treat
-it like the `.env`.
+encrypts it when `BACKUP_PASSPHRASE` is set, writes mode 600, copies it off the VM when
+`BACKUP_REMOTE` is set, and deletes local dumps older than 7 days. A dump contains
+Facebook page tokens — treat it like the `.env`.
+
+Encryption matters because the off-box copy sits in someone else's storage. Keep the
+passphrase in a password manager: `.env` alone dies with the VM.
+
+```bash
+# once, as root (the user that owns the crontab); install.sh already installs rclone
+rclone config                    # create a remote, e.g. "r2" for Cloudflare R2
+rclone lsd r2:                   # proves the remote works
+
+# deploy/oracle/.env
+# BACKUP_PASSPHRASE: openssl rand -base64 32   (store it in a password manager)
+# BACKUP_REMOTE:     r2:fb-poster-backups      (the bucket must already exist)
+```
+
+The encrypted file is `fb_poster-<stamp>.sql.gz.enc`. The plaintext is deleted only after
+the ciphertext decrypts back through `gzip -t`, so a truncated write cannot destroy the
+last good copy. Without `BACKUP_PASSPHRASE` the old plaintext `.sql.gz` behaviour is kept;
+`verify.sh` fails until encryption and an off-box target are configured.
 
 ```bash
 crontab -e
@@ -186,20 +212,23 @@ crontab -e
 */5 * * * * /opt/fb-poster/deploy/oracle/watchdog.sh >> /var/log/fb-poster-watchdog.log 2>&1
 ```
 
-Restore drill (do it once before you need it):
+Restore drill (do it once before you need it). Encrypted dump:
 
 ```bash
 cd /opt/fb-poster/deploy/oracle
 docker compose stop app
 docker compose exec -T db psql -U fbposter -d postgres \
   -c 'drop database if exists fb_poster;' -c 'create database fb_poster owner fbposter;'
-gunzip -c ../../backups/fb_poster-<stamp>.sql.gz | docker compose exec -T db psql -U fbposter -d fb_poster
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+  -in ../../backups/fb_poster-<stamp>.sql.gz.enc \
+  | gunzip -c | docker compose exec -T db psql -U fbposter -d fb_poster
 docker compose start app
 bash verify.sh
 ```
 
-Copy backups off the VM (`scp`, or an object store) — a backup on the same disk does not
-survive losing the instance.
+A plaintext dump uses `gunzip -c ../../backups/fb_poster-<stamp>.sql.gz | ...` instead.
+`scp` to another machine is an acceptable off-box target; the point is that at least one
+copy leaves this disk.
 
 ## 11. Updates
 
@@ -265,8 +294,9 @@ docker system df
 - Basic auth is the only gate. It is safe here **because Caddy terminates TLS**; never
   publish 8081 or 5432 to the internet to "check something quickly".
 - Restrict SSH (22) to your own IP in the Security List.
-- `.env` is mode 600; backups are mode 600; both contain Facebook page tokens in
-  plaintext. Rotate `PUBLIC_PASSWORD` if it leaks and re-run `docker compose up -d`.
+- `.env` is mode 600; backups are mode 600. Both contain Facebook page tokens: set
+  `BACKUP_PASSPHRASE` so dumps are encrypted, and keep the passphrase off this VM.
+  Rotate `PUBLIC_PASSWORD` if it leaks and re-run `docker compose up -d`.
 - The app runs as the unprivileged `node` user, read-only except `/data` and `/tmp`, with
   all capabilities dropped.
 - Keep the host patched: `sudo apt-get update && sudo apt-get upgrade -y` (or enable
@@ -280,7 +310,7 @@ docker system df
 | `Caddyfile` | TLS, security headers, reverse proxy, access log |
 | `.env.example` | every setting the stack reads |
 | `install.sh` | Docker + guest firewall (run once) |
-| `backup.sh` | nightly verified `pg_dump`, 7-day retention |
+| `backup.sh` | nightly verified `pg_dump`, encrypted, optional rclone upload, 7-day retention |
 | `watchdog.sh` | restarts a hung app, warns on low disk, optional external ping |
 | `update.sh` | backup → pull → rebuild → readiness gate |
 | `verify.sh` | post-deploy checks |
