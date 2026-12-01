@@ -3,6 +3,10 @@
 The reader of this file has already read [README_HYBRID.md](README_HYBRID.md) for the
 architecture. This is the operational checklist.
 
+> Running 24/7 on your own VM? Use **[ORACLE.md](ORACLE.md)** instead: one Docker Compose
+> stack (app + PostgreSQL + Caddy) with automatic TLS, persistent video storage, backups
+> and a watchdog. The managed-platform steps below remain valid for HuggingFace/Kooyeb.
+
 > Build verification on this dev machine could not run `docker build` (no Docker
 > here). The image layout it documents is asserted by `test/hosted.test.cjs` (COPY
 > list, USER node, no `COPY .`), and the exit-4 guard is asserted directly on the

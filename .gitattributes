@@ -9,3 +9,10 @@ installer/FBPoster.iss text eol=crlf
 # is under the same rule as the installer copy. Without it a checkout that normalises
 # line endings leaves the app unlaunchable by double-click.
 /start-hidden.vbs text eol=crlf
+
+# The Oracle deployment scripts run on Linux and must never be checked out with CRLF:
+# a bash script with CRLF fails with "bad interpreter: /usr/bin/env bash^M".
+deploy/**/*.sh text eol=lf
+deploy/oracle/Caddyfile text eol=lf
+deploy/oracle/docker-compose.yml text eol=lf
+deploy/oracle/.env.example text eol=lf

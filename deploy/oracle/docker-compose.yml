@@ -1,0 +1,119 @@
+# FB Poster on one Oracle Cloud Always Free ARM VM.
+#
+# Three containers: PostgreSQL (never published), the app (published on loopback only so
+# the watchdog and backups can reach it), and Caddy (80/443, automatic TLS). The app runs
+# read-only except for its /data volume and /tmp; the database and the videos live in
+# named volumes, so a redeploy or reboot keeps them.
+name: fb-poster
+
+services:
+  db:
+    image: postgres:15-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-fb_poster}
+      POSTGRES_USER: ${POSTGRES_USER:-fbposter}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/oracle/.env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    command:
+      - postgres
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - max_connections=50
+      - -c
+      - log_min_duration_statement=3000
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    networks: [internal]
+
+  app:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      APP_MODE: hosted
+      HOST: 0.0.0.0
+      PORT: "8081"
+      # sslmode=disable is correct only because this connection stays inside the
+      # private compose network; the app would refuse plaintext to a remote host.
+      DATABASE_URL: "postgres://${POSTGRES_USER:-fbposter}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/oracle/.env}@db:5432/${POSTGRES_DB:-fb_poster}?sslmode=disable"
+      FBPOSTER_STORAGE: ${FBPOSTER_STORAGE:-disk}
+      UPLOAD_DIR: /data/uploads
+      BACKUP_DIR: /data/backups
+      LOG_DIR: /data/logs
+      FBPOSTER_DATA_DIR: /data
+      HASH_CACHE_FILE: /data/hash-cache.json
+      FBPOSTER_ALLOW_FOLDER: ${FBPOSTER_ALLOW_FOLDER:-1}
+      TRUST_PROXY: "1"
+      TZ: ${TZ:-Asia/Karachi}
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - fb_data:/data
+      # SFTP an inbox of videos here; folder sync re-links queue rows by hash.
+      - ${INBOX_DIR:-./inbox}:/data/inbox
+    # Loopback only: Caddy reaches the app over the compose network. Publishing 8081
+    # on 0.0.0.0 would bypass TLS and the password.
+    ports:
+      - "127.0.0.1:8081:8081"
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1536m
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8081/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    networks: [internal, edge]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in deploy/oracle/.env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    networks: [edge]
+
+volumes:
+  pgdata:
+  fb_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  edge:
+  internal:
+    internal: true

@@ -20,6 +20,8 @@ poster-jwt.cjs
 *.sql.bak
 backups/
 hash-cache.json
+deploy/oracle/inbox/*
+!deploy/oracle/inbox/.gitkeep
 tools/bin/
 _archive/
 .superpowers/

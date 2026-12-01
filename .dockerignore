@@ -31,6 +31,8 @@ test-integration/
 installer/build/
 docs/
 _archive/
+# Deployment scripts and the SFTP inbox are host-side, not part of the image.
+deploy/
 .git/
 .gitignore
 *.md

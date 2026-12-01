@@ -1,0 +1,27 @@
+# Caddy terminates TLS with Let's Encrypt and is the only public entry point.
+# DOMAIN comes from deploy/oracle/.env: either your own hostname or <reserved-ip>.sslip.io.
+{
+	admin off
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy app:8081
+
+	log {
+		output file /data/access.log {
+			roll_size 10MiB
+			roll_keep 3
+		}
+		format console
+	}
+}
