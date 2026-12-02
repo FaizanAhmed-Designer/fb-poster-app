@@ -525,6 +525,10 @@ function renderStorage(d) {
   const used = free != null && total != null ? Math.max(0, total - free) : null;
   const pct = used != null && total ? Math.min(100, Math.round(used / total * 100)) : 0;
   const meter = pct >= 95 ? 'full' : pct >= 85 ? 'high' : '';
+  // A hosted bucket has a ceiling of its own, and it is the one that can cost money.
+  const remote = d.remote && d.remote.quotaBytes > 0 ? d.remote : null;
+  const rPct = remote ? Math.min(100, Math.round(remote.bytes / remote.quotaBytes * 100)) : 0;
+  const rMeter = rPct >= 95 ? 'full' : rPct >= 85 ? 'high' : '';
   const pages = d.pages || [];
   const rows = pages.map(p => `<div class="storage-page">
       <span class="name">${esc(storagePageName(p.pageId))}</span>
@@ -535,6 +539,10 @@ function renderStorage(d) {
     <div class="storage-line"><strong>${free != null ? formatBytes(free) + ' free' : 'Free space unknown'}</strong>
       <span>${used != null ? formatBytes(used) + ' used of ' + formatBytes(total) : ''}</span></div>
     <div class="storage-meter ${meter}"><span style="width:${pct}%"></span></div>
+    ${remote ? `<div class="storage-line"><strong>${formatBytes(remote.bytes)} of ${formatBytes(remote.quotaBytes)} in the bucket</strong>
+      <span>${remote.objects || 0} file(s) · ${remote.measured === 'bucket' ? 'measured from the bucket' : 'estimated from the queue'}</span></div>
+    <div class="storage-meter ${rMeter}"><span style="width:${rPct}%"></span></div>
+    <div class="storage-line"><span>Uploads stop at the quota, before anything is billed</span><span>STORAGE_QUOTA_GB</span></div>` : ''}
     <div class="storage-line"><span>${pages.length} page(s) · ${d.totals?.videos || 0} video(s) · ${formatBytes(d.totals?.bytes || 0)} stored</span>
       <span>${d.limits?.reserveMb ? 'Uploads stop ' + d.limits.reserveMb + ' MB before the disk is full' : 'Uploads stop when the disk is full'}</span></div>
     ${rows ? `<div class="storage-pages">${rows}</div>` : '<p class="sub" style="margin:14px 0 0">No videos on this server yet.</p>'}

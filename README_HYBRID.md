@@ -6,7 +6,7 @@ One codebase, two ways to run it, picked by `APP_MODE`:
 |---|---|---|
 | Where it runs | Windows desktop (installer / `npm start`) | Any Docker host (HF Space, Koyeb, …) |
 | Database | Portable PostgreSQL on `127.0.0.1:5433` | `DATABASE_URL` (Neon, free 0.5 GB, scales to zero) |
-| Videos | A folder on this PC (`FolderSync`) | Cloudinary, or a persistent disk volume (`FBPOSTER_STORAGE=disk`) |
+| Videos | A folder on this PC (`FolderSync`) | Cloudinary, an S3-compatible bucket (`FBPOSTER_STORAGE=s3`), or a persistent disk volume (`FBPOSTER_STORAGE=disk`) |
 | Bind address | `127.0.0.1:8081` | `0.0.0.0:$PORT` |
 | Auth | none needed (loopback only) | HTTP Basic via `PUBLIC_USER`/`PUBLIC_PASSWORD` |
 | AI key | Settings screen (or `GROQ_API_KEY` env) | `GROQ_API_KEY` env → falls back to `settings.ai_api_key` |
@@ -27,7 +27,9 @@ Set these in the container/Space settings — never commit them:
 | `PUBLIC_USER` | no | defaults to `admin` |
 | `PUBLIC_PASSWORD` | yes | the app **refuses to start (exit 4)** on a public bind without it |
 | `CLOUDINARY_URL` | one of | `cloudinary://api_key:api_secret@cloud_name` — free plan, no card |
-| `FBPOSTER_STORAGE` | one of | `disk` keeps videos on the VM; needs an absolute `UPLOAD_DIR` on a persistent volume |
+| `S3_ENDPOINT` `S3_BUCKET` `S3_KEY` `S3_SECRET` `S3_PUBLIC_BASE` | one of | any S3-compatible bucket (Cloudflare R2, Backblaze B2, MinIO). `S3_PUBLIC_BASE` is the bucket's public url (`https://pub-….r2.dev`), because a row stores the video's url and a post can run days later |
+| `FBPOSTER_STORAGE` | one of | `s3` or `disk`; `auto` picks Cloudinary, then the bucket. `disk` keeps videos on the VM and needs an absolute `UPLOAD_DIR` on a persistent volume |
+| `STORAGE_QUOTA_GB` | no | cap on hosted storage, default **10** for `s3` (R2's free tier) and off elsewhere. An upload that would cross it is refused with HTTP 507 before a byte is stored; `0` disables the cap. The home page's Storage card shows the same number |
 | `FBPOSTER_ALLOW_FOLDER` | no | `1` re-enables folder import on a self-hosted VM (e.g. an SFTP inbox) |
 | `GROQ_API_KEY` | no | env fallback; a key saved in Settings wins over it |
 | `DATABASE_SSL_NO_VERIFY` | no | `1` only if your provider's cert fails Node's verify. Default is **verify ON** |

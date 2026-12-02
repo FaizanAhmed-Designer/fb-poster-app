@@ -39,7 +39,7 @@ test('disk storage is chosen explicitly, and only with a writable absolute volum
       'a desktop run can name the same store explicitly');
     assert.throws(() => storageFor({ APP_MODE: 'hosted', FBPOSTER_STORAGE: 'disk' }, { uploadRoot: 'relative/uploads' }),
       /absolute UPLOAD_DIR/, 'a relative path would live inside the container and vanish on redeploy');
-    assert.throws(() => storageFor({ APP_MODE: 'hosted', FBPOSTER_STORAGE: 'tape' }), /auto, cloudinary or disk/,
+    assert.throws(() => storageFor({ APP_MODE: 'hosted', FBPOSTER_STORAGE: 'tape' }), /auto, cloudinary, disk or s3/,
       'a typo is a config error, not a silent fallback');
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });

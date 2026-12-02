@@ -41,3 +41,11 @@ test('the home card loads on every visit and offers per-page cleanup', () => {
   assert.match(render, /clear-posted|data-clear-page/);
   assert.match(js, /api\('\/api\/queue\/clear-posted'/, 'cleanup reuses the tested delete path');
 });
+
+test('a capped bucket gets its own meter, separate from the disk one', () => {
+ const js = read('public/app.js');
+ const render = js.slice(js.indexOf('function renderStorage('), js.indexOf('async function clearPostedStorage('));
+ assert.match(render, /d\.remote && d\.remote\.quotaBytes > 0/, 'only a store with a cap shows the second line');
+ assert.match(render, /in the bucket/, 'the number is labelled as the bucket, not the disk');
+ assert.match(render, /measured from the bucket/, 'and the card says how the figure was measured');
+});

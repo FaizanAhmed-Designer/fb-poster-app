@@ -35,6 +35,7 @@ if (!process.env.DOTENV_CONFIG_PATH && fs.existsSync(path.join(__dirname, 'runti
 const { logInfo, logWarn, logError } = require('./logger.cjs');
 const { bindAddress, isHosted, runtimePort } = require('./config/mode.cjs');
 const { storageFor } = require('./storage/index.cjs');
+const { quotaBytes, fitsQuota, quotaRefusal } = require('./storage/quota.cjs');
 // Read once, after dotenv has loaded: this decides the bind default, the storage, and
 // which of the Windows-only helpers are worth starting.
 const HOSTED = isHosted();
@@ -270,6 +271,13 @@ let STORE = null;
 let STORAGE_PROBLEM = '';
 try { STORE = storageFor(process.env, { uploadRoot: UPLOAD_ROOT }); }
 catch (e) { STORAGE_PROBLEM = e.message; }
+// The bucket's free allowance as a refusal point. Read once, like the store itself: an
+// upload that only discovers the ceiling at the end has already been billed for it.
+const STORAGE_QUOTA_BYTES = (() => {
+  if (!STORE) return 0;
+  try { return quotaBytes(process.env, STORE.kind); }
+  catch (e) { STORAGE_PROBLEM = STORAGE_PROBLEM || e.message; return 0; }
+})();
 const BACKUP_ROOT = process.env.BACKUP_DIR || path.join(__dirname, 'backups');
 fs.mkdirSync(BACKUP_ROOT, { recursive: true });
 const MAX_FOLDER_VIDEO_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
@@ -384,6 +392,33 @@ app.post('/api/control/pause', async (req, res) => {
 
 // ---------- Storage report ----------
 
+// What a hosted store actually holds. The bucket is the honest measure: a row can be
+// deleted while its object lingers, and a failed delete is invisible to the queue. When
+// the API token is not allowed to list the bucket, the queue's own sum is the fallback -
+// a rough ceiling is better than none, and the report says which number it used.
+let remoteUsageCache = { at: 0, value: null };
+async function remoteUsage({ fresh = false } = {}) {
+  if (!STORE || STORE.kind === 'local') return { bytes: 0, objects: 0, measured: 'none' };
+  if (!fresh && remoteUsageCache.value && Date.now() - remoteUsageCache.at < 30_000) return remoteUsageCache.value;
+  let value = null;
+  if (typeof STORE.usage === 'function') {
+    try {
+      const u = await STORE.usage();
+      value = { bytes: Number(u.bytes) || 0, objects: Number(u.objects) || 0, measured: 'bucket' };
+    } catch { value = null; }
+  }
+  if (!value) {
+    const { rows } = await pool.query(
+      `select coalesce(sum(file_size), 0)::bigint as bytes, count(*)::int as objects
+       from queue where user_id = $1 and storage_kind <> 'file'`,
+      [LOCAL_USER]
+    );
+    value = { bytes: Number(rows[0].bytes) || 0, objects: Number(rows[0].objects) || 0, measured: 'queue' };
+  }
+  remoteUsageCache = { at: Date.now(), value };
+  return value;
+}
+
 // Answers the two questions the UI cannot: how much room is actually left on the
 // volume uploads land on, and which page's backlog is holding it. Bytes are summed
 // from the queue rather than by walking the folder, so a posted row that still has
@@ -424,10 +459,13 @@ app.get('/api/storage', async (req, res) => {
       posted: t.posted + p.posted,
       postedBytes: t.postedBytes + p.postedBytes,
     }), { videos: 0, bytes: 0, diskBytes: 0, posted: 0, postedBytes: 0 });
+    // A hosted store has its own ceiling, and it is the one that costs money.
+    const remote = await remoteUsage();
     res.json({
       ok: true,
       storage: STORE ? STORE.kind : 'unavailable',
       disk: { freeBytes: Number.isFinite(free) ? free : null, totalBytes: total },
+      remote: { ...remote, quotaBytes: STORAGE_QUOTA_BYTES },
       limits: {
         maxFiles: MAX_UPLOAD_FILES,
         maxFileMb: Math.round(MAX_UPLOAD_FILE_BYTES / 1048576),
@@ -2159,6 +2197,18 @@ app.post('/api/upload', preflightUpload, upload.fields([{ name: 'files', maxCoun
     }
   } catch { /* ignore */ }
   if (metaFile) fs.unlink(metaFile.path, () => {});
+  // The bucket's free allowance is a hard ceiling, not a rounding error. Checked while the
+  // batch is still staged on local disk, so nothing is billed for a video that would only
+  // be deleted again, and the refusal names the number instead of a provider invoice.
+  if (STORAGE_QUOTA_BYTES > 0) {
+    const used = await remoteUsage({ fresh: true });
+    const incoming = files.reduce((n, f) => n + Number(f.size || 0), 0);
+    if (!fitsQuota({ used: used.bytes, quota: STORAGE_QUOTA_BYTES, incoming })) {
+      discardStaged([...staged, ...(req.files?.metadata || [])]);
+      const refusal = quotaRefusal({ used: used.bytes, quota: STORAGE_QUOTA_BYTES, incoming });
+      return res.status(507).json({ error: refusal.message, code: refusal.code });
+    }
+  }
   const queued = [], duplicates = [];
   for (const f of files) {
     const hash = await hashFile(f.path);
@@ -2200,6 +2250,8 @@ app.post('/api/upload', preflightUpload, upload.fields([{ name: 'files', maxCoun
     // The staged copy has served its purpose once the asset is stored.
     if (target.ref) fs.unlink(f.path, () => {});
   }
+  // The bucket changed: the next report should list it rather than trust a cached total.
+  remoteUsageCache = { at: 0, value: null };
   const s = await getSettings(pageId);
   let scheduled = 0;
   if (s.auto_schedule && queued.length) {
