@@ -2403,10 +2403,18 @@ init().then(async () => {
   const { rows } = await pool.query('select current_database() as db');
   instanceLock = await acquireInstanceLock(rows[0].db);
   if (!instanceLock.acquired) {
-    console.error('[FB-POSTER] Another FB Poster is already using this database (' + rows[0].db + ').');
-    console.error('[FB-POSTER] Close that one first - running two would post the same video twice.');
-    await pool.end().catch(() => {});
-    process.exit(3);
+    // A hosted platform overlaps the old and the new container for the length of a
+    // deploy, so the old one still holds this lock while the new one boots. Exiting
+    // here would fail every rollout - and the health check that would stop the old
+    // container can never pass. Desktop installs keep the hard refusal: one PC, one
+    // copy, and no way for a second window to post the same reel twice.
+    if (!HOSTED) {
+      console.error('[FB-POSTER] Another FB Poster is already using this database (' + rows[0].db + ').');
+      console.error('[FB-POSTER] Close that one first - running two would post the same video twice.');
+      await pool.end().catch(() => {});
+      process.exit(3);
+    }
+    console.warn('[FB-POSTER] Another instance still holds the database lock (' + rows[0].db + '); starting anyway because the host runs one container per service.');
   }
   console.log('[FB-POSTER] DB init OK, starting HTTP server...');
   console.log(`[FB-POSTER] APP_ENV=${APP_ENV}  DB=${rows[0].db}  PORT=${PORT}  v${APP_VERSION} (${APP_CHANNEL})`);

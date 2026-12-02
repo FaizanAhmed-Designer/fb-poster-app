@@ -49,6 +49,14 @@ test('a second instance is stopped by a database lock, before it can post', () =
   assert.match(ldb, /const client = await pool\.connect\(\);/, 'the session holding the lock must outlive the call');
 });
 
+test('a hosted rollout may outlive the instance that still holds the lock', () => {
+ const at = s.indexOf('instanceLock = await acquireInstanceLock');
+ const block = s.slice(at, at + 1200);
+ assert.match(block, /if \(!HOSTED\) \{/, 'the hard refusal is local-only - a deploy overlaps two containers by design');
+ assert.match(block, /process\.exit\(3\)/, 'a desktop install still refuses to run beside another copy');
+ assert.match(block, /one container per service/, 'the hosted warning says why it is safe to continue');
+});
+
 test('retention runs daily and its destructive parts are guarded', () => {
   assert.match(s, /async function runRetention\(\)/);
   assert.match(s, /startRetention\(\);/, 'must actually be started');

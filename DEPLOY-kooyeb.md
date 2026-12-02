@@ -83,7 +83,7 @@ one.
 |---|---|---|
 | Port | `8081` | The image sets `PORT=8081` and `HOST=0.0.0.0`. Koyeb routes its public domain to the port the service listens on — confirm the port you declare matches `8081`. |
 | Health check | HTTP, path `/health` | Use the platform's HTTP probe on `/health` if it offers one. The `HEALTHCHECK` line in the Dockerfile is a Docker-level instruction and is not what a platform's liveness probe necessarily reads. |
-| Instances | 1 | Two instances against one database are refused by design (`acquireInstanceLock` takes a `pg_try_advisory_lock`). Do not scale this app out; scale the posting hours instead. |
+| Instances | 1 | `acquireInstanceLock` still takes a `pg_try_advisory_lock`, but a hosted boot no longer exits when a deploy overlaps the outgoing container (it warns and starts; Render keeps the old one until `/health` passes). Do not scale this app out; scale the posting hours instead. |
 
 ### Environment variables
 
