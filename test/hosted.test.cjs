@@ -168,3 +168,12 @@ test('the container runs unprivileged, installs ffmpeg, and probes a path that n
   assert.match(d, /^ENV[^\n]*HOST=0\.0\.0\.0/m, 'inside a container loopback would be unreachable from the platform');
   assert.doesNotMatch(d, /COPY \. \//, 'a blanket copy would pull .env and uploads into a published image');
 });
+
+test('a cancelled browser login explains itself instead of showing a blank page', () => {
+ const s = read('server.cjs');
+ assert.match(s, /function unauthorizedPage\(req\)/, 'the 401 body is chosen per client');
+ assert.ok(s.includes('text\\/html/i.test'), 'a document request is detected from its Accept header');
+ assert.match(s, /!req\.path\.startsWith\('\/api\/'\)/, 'API clients keep JSON');
+ assert.match(s, /unauthorizedPage\(req\)[\s\S]{0,140}json\(\{ error: 'This FB Poster is hosted/, 'the JSON refusal survives for everything that is not a page');
+ assert.match(s, /PUBLIC_PASSWORD<\/code> value from the Render dashboard/, 'the page names where the password lives');
+});

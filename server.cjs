@@ -187,6 +187,35 @@ function recordAuthFailure(ip, now) {
   authFailures.set(ip, s);
 }
 
+
+// A browser that cancels the password dialog renders whatever the 401 carries. A one-line
+// JSON error is indistinguishable from a blank page at that size, and the reason is lost -
+// so a document request gets a page that names the username, where the password lives, and
+// why the first load can look stuck. API clients and probes keep the JSON.
+function unauthorizedPage(req) {
+  const wantsPage = /text\/html/i.test(String(req.headers.accept || '')) && !req.path.startsWith('/api/');
+  if (!wantsPage) return null;
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FB Poster - password required</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;background:#f6f7f9;color:#15181d}
+main{max-width:34rem;margin:24px;padding:26px 28px;background:#fff;border:1px solid #e3e6eb;border-radius:14px}
+h1{font-size:19px;margin:0 0 12px}
+p{margin:0 0 10px;color:#4a5058}
+code{background:#eef1f5;border-radius:5px;padding:1px 6px;font-size:14px}
+a{display:inline-block;margin-top:12px;padding:9px 14px;border-radius:8px;background:#15181d;color:#fff;text-decoration:none;font-weight:600}
+@media (prefers-color-scheme:dark){body{background:#0f1216;color:#e8eaee}main{background:#171b21;border-color:#262c34}p{color:#a8b0ba}code{background:#232a33}}
+</style></head><body><main>
+<h1>FB Poster is password protected</h1>
+<p>The browser asked for a username and password, and that login did not go through.</p>
+<p>Reload the page and use username <code>admin</code> with the <code>PUBLIC_PASSWORD</code> value from the Render dashboard.</p>
+<p>On the free plan the first load after a quiet spell can take up to a minute while the service wakes up - wait, then reload.</p>
+<a href="/">Try again</a>
+</main></body></html>`;
+}
+
 app.use((req, res, next) => {
   if (!PUBLIC_BIND || PUBLIC_EXEMPT.has(req.path)) return next();
   const now = Date.now();
@@ -210,6 +239,9 @@ app.use((req, res, next) => {
   }
   recordAuthFailure(ip, now);
   res.set('WWW-Authenticate', 'Basic realm="FB Poster", charset="UTF-8"');
+  res.set('Cache-Control', 'no-store');
+  const page = unauthorizedPage(req);
+  if (page) return res.status(401).type('html').send(page);
   return res.status(401).json({ error: 'This FB Poster is hosted, so it needs the password set in the app settings.' });
 });
 
