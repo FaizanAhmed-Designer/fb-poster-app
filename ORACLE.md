@@ -32,6 +32,18 @@ If creation fails with **"Out of host capacity"**, try the other availability do
 the 1 OCPU / 6 GB shape, or retry later. This is an Oracle capacity limit, not a
 configuration mistake.
 
+To let the retry run itself, open **Cloud Shell** (the terminal icon in the console
+top right, where the `oci` CLI is already installed and authenticated) and run:
+
+```bash
+bash deploy/oracle/launch-instance.sh
+```
+
+It creates the instance itself, rotating over the availability domains until an
+ARM host frees up, and reserves the public IP so it survives a stop/start. Run it
+from a clone of this repository, or paste the script (Cloud Shell has no checkout
+yet); `DRY_RUN=1` prints what it would run without creating anything.
+
 ## 2. Open the ports — both firewalls
 
 **OCI Security List** (Networking → VCN → Security Lists → default):
@@ -278,7 +290,7 @@ docker system df
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `Out of host capacity` | A1 capacity in that AD | another AD, 1/6 shape, retry |
+| `Out of host capacity` | A1 capacity in that AD | another AD, 1/6 shape, retry (`deploy/oracle/launch-instance.sh` retries for you) |
 | Caddy cannot get a certificate | DNS not pointing at the IP, or 80 blocked | `dig +short $DOMAIN`; Security List; `sudo iptables -L INPUT -n` |
 | 502 from Caddy | app not healthy yet or crashed | `docker compose logs app`; `docker compose ps` |
 | app exits 4 | public bind with no `PUBLIC_PASSWORD` | set it in `.env`, `docker compose up -d` |
@@ -314,4 +326,5 @@ docker system df
 | `watchdog.sh` | restarts a hung app, warns on low disk, optional external ping |
 | `update.sh` | backup → pull → rebuild → readiness gate |
 | `verify.sh` | post-deploy checks |
+| `launch-instance.sh` | retries the A1 launch until OCI has host capacity (run in Cloud Shell) |
 | `inbox/` | host directory mounted at `/data/inbox` for SFTP imports |
