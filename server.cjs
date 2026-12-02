@@ -470,7 +470,7 @@ app.get('/api/storage', async (req, res) => {
         maxFiles: MAX_UPLOAD_FILES,
         maxFileMb: Math.round(MAX_UPLOAD_FILE_BYTES / 1048576),
         maxBatchMb: Math.round(MAX_UPLOAD_TOTAL_BYTES / 1048576),
-        reserveMb: MIN_FREE_DISK_MB,
+        reserveMb: Math.round(MIN_FREE_DISK_BYTES / 1048576),
       },
       pages,
       totals,

@@ -18,7 +18,7 @@ test('the storage report sums queue bytes per page', () => {
   assert.match(body, /sum\(file_size\) filter \(where storage_kind = 'file'\)/, 'disk bytes exclude cloud assets');
   assert.match(body, /filter \(where status = 'posted'\)/, 'the card can say what is reclaimable');
   assert.match(body, /MAX_UPLOAD_FILE_BYTES/, 'limits come from the enforced constants, not a second copy');
-  assert.match(body, /MIN_FREE_DISK_MB/);
+  assert.match(body, /reserveMb: Math\.round\(MIN_FREE_DISK_BYTES \/ 1048576\)/, 'the reserve is computed from the enforced constant, not a name that does not exist');
   assert.doesNotMatch(body, /UPLOAD_ROOT\s*[:,}]/, 'the absolute host path is not sent to the browser');
 });
 
@@ -48,4 +48,12 @@ test('a capped bucket gets its own meter, separate from the disk one', () => {
  assert.match(render, /d\.remote && d\.remote\.quotaBytes > 0/, 'only a store with a cap shows the second line');
  assert.match(render, /in the bucket/, 'the number is labelled as the bucket, not the disk');
  assert.match(render, /measured from the bucket/, 'and the card says how the figure was measured');
+});
+
+test('every storage constant the report uses is defined', () => {
+ const server = read('server.cjs');
+ const defined = new Set([...server.matchAll(/const (MIN_FREE_DISK_[A-Z_]+)\b/g)].map(m => m[1]));
+ const used = [...server.matchAll(/(?<![A-Za-z_'"])MIN_FREE_DISK_[A-Z_]+(?![A-Za-z_'"])/g)].map(m => m[0]);
+ const missing = [...new Set(used)].filter(name => !defined.has(name));
+ assert.deepEqual(missing, [], `used but never defined: ${missing.join(', ')}`);
 });
