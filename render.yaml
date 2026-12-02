@@ -1,0 +1,56 @@
+# Render blueprint for the hosted copy of FB Poster.
+#
+# One free web service and nothing else. The database is Neon (Render's own free Postgres
+# expires after 30 days) and the videos live in a Cloudflare R2 bucket, because a free
+# container has no persistent disk and its own filesystem is gone by the next deploy.
+#
+# The free plan sleeps after 15 minutes without traffic, so a scheduled post runs at the
+# next wake unless something pings /health. /health answers without the password exactly
+# so a keep-alive monitor can use it.
+#
+# Deploy: Render Dashboard -> New -> Blueprint -> pick this repo. Every value marked
+# sync: false is asked for once in the dashboard and never committed.
+services:
+  - type: web
+    name: fb-poster
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      # Hosted mode is the switch for everything below it: public bind, DATABASE_URL,
+      # basic auth, and no local folder expectations.
+      - key: APP_MODE
+        value: hosted
+      # Neon's pooled connection string, ending in ?sslmode=require.
+      - key: DATABASE_URL
+        sync: false
+      - key: PUBLIC_USER
+        value: admin
+      - key: PUBLIC_PASSWORD
+        sync: false
+      # The bucket, not the container, holds queued videos. STORAGE_QUOTA_GB keeps the
+      # free 10 GB allowance from becoming a bill: the upload that would cross it is
+      # refused before anything is stored.
+      - key: FBPOSTER_STORAGE
+        value: s3
+      - key: S3_ENDPOINT
+        sync: false
+      - key: S3_BUCKET
+        value: fb-poster-videos
+      - key: S3_REGION
+        value: auto
+      - key: S3_KEY
+        sync: false
+      - key: S3_SECRET
+        sync: false
+      # The bucket's public url (https://pub-<id>.r2.dev). A queue row stores the video's
+      # url and a post can run days later, so a signed url with an expiry would not work.
+      - key: S3_PUBLIC_BASE
+        sync: false
+      - key: STORAGE_QUOTA_GB
+        value: "10"
+      # Optional: AI captions. Without it, captions fall back to the templates.
+      - key: GROQ_API_KEY
+        sync: false

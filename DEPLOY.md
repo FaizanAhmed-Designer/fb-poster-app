@@ -6,6 +6,10 @@ architecture. This is the operational checklist.
 > Running 24/7 on your own VM? Use **[ORACLE.md](ORACLE.md)** instead: one Docker Compose
 > stack (app + PostgreSQL + Caddy) with automatic TLS, persistent video storage, backups
 > and a watchdog. The managed-platform steps below remain valid for HuggingFace/Kooyeb.
+>
+> On **Render**? Use **[DEPLOY-RENDER.md](DEPLOY-RENDER.md)** instead: one free web
+> service, Neon for the database and a Cloudflare R2 bucket for the videos, with the exact
+> env list and first-deploy checks. `render.yaml` deploys it as a blueprint.
 
 > Build verification on this dev machine could not run `docker build` (no Docker
 > here). The image layout it documents is asserted by `test/hosted.test.cjs` (COPY
